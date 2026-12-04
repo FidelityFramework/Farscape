@@ -1,0 +1,55 @@
+[library]
+module = "Farscape.Generated.Sqlite3"
+name = "sqlite3"
+target = "x86_64-unknown-linux-gnu"
+headers = ["sqlite3.h"]
+functions = [
+  "sqlite3_open",
+  "sqlite3_close_v2",
+  "sqlite3_exec",
+  "sqlite3_prepare_v2",
+  "sqlite3_step",
+  "sqlite3_finalize",
+  "sqlite3_column_bytes",
+  "sqlite3_column_int",
+  "sqlite3_column_text"
+]
+
+[handles]
+sqlite3 = "SqliteDb"
+sqlite3_stmt = "SqliteStmt"
+
+[functions.sqlite3_open.params.ppDb]
+by_ref = "WriteOnly"
+clef_type = "option<CHandle<SqliteDb>> array"
+
+[functions.sqlite3_exec]
+fixed = ["4:OpaqueHandle:0"]
+
+[functions.sqlite3_exec.params.callback]
+callback = "OpaqueHandle, Sint32, OpaqueHandle, OpaqueHandle, Ret = Sint32"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> int -> CHandle<unit> -> CHandle<unit> -> int>>"
+
+[functions.sqlite3_exec.params.arg3]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.sqlite3_prepare_v2]
+fixed = ["4:OpaqueHandle:0"]
+
+[functions.sqlite3_prepare_v2.params.zSql]
+counted_by = "nByte"
+clef_type = "ReadOnlyView<byte>"
+
+[functions.sqlite3_prepare_v2.params.ppStmt]
+by_ref = "WriteOnly"
+clef_type = "option<CHandle<SqliteStmt>> array"
+
+[functions.sqlite3_column_text]
+borrowed_from = "arg0"
+companion = "sqlite3_column_bytes"
+companion_args = ["arg0", "iCol"]
+invalidated_by = ["sqlite3_step", "sqlite3_finalize"]
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<byte>>"

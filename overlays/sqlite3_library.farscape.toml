@@ -1,0 +1,32 @@
+[library]
+module = "Fidelity.SQLite.Library"
+name = "sqlite3"
+target = "x86_64-unknown-linux-gnu"
+headers = ["sqlite3.h"]
+open_modules = ["Fidelity.SQLite.Types"]
+emit_handles = false
+functions = [
+  "sqlite3_libversion",
+  "sqlite3_sourceid",
+  "sqlite3_libversion_number",
+  "sqlite3_threadsafe",
+  "sqlite3_initialize",
+  "sqlite3_shutdown",
+  "sqlite3_free",
+  "sqlite3_errstr"
+]
+
+[functions.sqlite3_libversion]
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<byte>>"
+
+[functions.sqlite3_sourceid]
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<byte>>"
+
+[functions.sqlite3_errstr]
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<byte>>"

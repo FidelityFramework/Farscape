@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Farscape</AssemblyName>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>farscape</ToolCommandName>
+    <Version>0.2.0</Version>
+    <Optimize>true</Optimize>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(BAREWireProject)" />
+    <ProjectReference Include="$(FidelityPsgProject)" />
+    <Compile Include="Overlay.fs" />
+    <Compile Include="HeaderIngest.fs" />
+    <Compile Include="ContractBuilder.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>
