@@ -295,7 +295,11 @@ let main _ =
     printfn "\n--- 1. End-to-End Overlay Pipeline (All Overlays) ---"
 
     let expectedOverlays = [|
+        "bzlib.farscape.toml"
+        "expat.farscape.toml"
         "libc.farscape.toml"
+        "math.farscape.toml"
+        "pcre2.farscape.toml"
         "pthread.farscape.toml"
         "wayland_core.farscape.toml"
         "sqlite3.farscape.toml"
@@ -304,6 +308,7 @@ let main _ =
         "sqlite3_function.farscape.toml"
         "sqlite3_library.farscape.toml"
         "time_struct.farscape.toml"
+        "zlib.farscape.toml"
     |]
 
     runTest "overlays directory matches expected complete overlay set" (fun () ->
@@ -336,6 +341,33 @@ let main _ =
                         if zoneField.Name <> "Zone" || zoneField.CarrierTag <> BoundaryCarrierTag.OpaqueHandle || zoneField.Offset <> 48 then
                             Error $"BrokenDownTime.Zone PHG field mismatch: name={zoneField.Name}, tag={zoneField.CarrierTag}, off={zoneField.Offset}"
                         else Ok ()
+                elif fileName = "libc.farscape.toml" then
+                    if gen.StructCount <> 3 then Error $"Expected 3 structs (TimeSpec, DivT, LDivT) in libc, got {gen.StructCount}"
+                    elif not (gen.ClefSource.Contains("Ret = Struct(\"DivT\")", StringComparison.Ordinal)) then
+                        Error "Expected c_div to emit Ret = Struct(\"DivT\")"
+                    elif not (gen.ClefSource.Contains("Ret = Struct(\"LDivT\")", StringComparison.Ordinal)) then
+                        Error "Expected c_ldiv to emit Ret = Struct(\"LDivT\")"
+                    else Ok ()
+                elif fileName = "zlib.farscape.toml" then
+                    if gen.FunctionCount <> 6 then Error $"Expected 6 externs in zlib, got {gen.FunctionCount}"
+                    elif not (gen.ClefSource.Contains("FidelityExtern(\"z\", \"compressBound\", Ret = Uint64)", StringComparison.Ordinal)) then
+                        Error "Expected compressBound typedef uLong to desugar to Ret = Uint64"
+                    else Ok ()
+                elif fileName = "expat.farscape.toml" then
+                    if gen.FunctionCount <> 8 then Error $"Expected 8 externs in expat, got {gen.FunctionCount}"
+                    elif gen.Store.CallbackCount <> 3 then Error $"Expected 3 callback sigs in expat, got {gen.Store.CallbackCount}"
+                    elif not (gen.ClefSource.Contains("FidelityExtern(\"expat\", \"XML_Parse\", Ret = Sint32)", StringComparison.Ordinal)) then
+                        Error "Expected XML_Parse enum XML_Status to emit Ret = Sint32"
+                    elif not (gen.ClefSource.Contains("CHandle<XmlParser>", StringComparison.Ordinal)) then
+                        Error "Expected XML_Parser typedef to resolve to CHandle<XmlParser>"
+                    else Ok ()
+                elif fileName = "pcre2.farscape.toml" then
+                    if gen.FunctionCount <> 6 then Error $"Expected 6 externs in pcre2, got {gen.FunctionCount}"
+                    elif not (gen.ClefSource.Contains("OwnedReturn(\"pcre2_code_free_8\")", StringComparison.Ordinal)) then
+                        Error "Expected pcre2_compile_8 OwnedReturn"
+                    elif not (gen.ClefSource.Contains("CHandle<Pcre2Code>", StringComparison.Ordinal)) then
+                        Error "Expected pcre2_code_8 to resolve to CHandle<Pcre2Code>"
+                    else Ok ()
                 else Ok ())
 
     // -------------------------------------------------------------------------
@@ -370,6 +402,8 @@ let main _ =
             Library = "c"
             TargetTriple = "x86_64-unknown-linux-gnu"
             Headers = [| "sys/uio.h" |]
+            Defines = Array.empty
+            IncludeDirs = Array.empty
             OpenModules = Array.empty
             EmitHandles = true
             IncludeFunctions = [| "readv" |]
@@ -410,6 +444,8 @@ let main _ =
             Library = "c"
             TargetTriple = "x86_64-unknown-linux-gnu"
             Headers = [| "signal.h" |]
+            Defines = Array.empty
+            IncludeDirs = Array.empty
             OpenModules = Array.empty
             EmitHandles = true
             IncludeFunctions = [| "raise" |]
@@ -466,6 +502,8 @@ let main _ =
                 Library = "c"
                 TargetTriple = "x86_64-unknown-linux-gnu"
                 Headers = [| "stdlib.h" |]
+                Defines = Array.empty
+                IncludeDirs = Array.empty
                 OpenModules = Array.empty
                 EmitHandles = true
                 IncludeFunctions = Array.empty
@@ -515,6 +553,8 @@ let main _ =
                 Library = "c"
                 TargetTriple = "x86_64-unknown-linux-gnu"
                 Headers = [| "stdlib.h" |]
+                Defines = Array.empty
+                IncludeDirs = Array.empty
                 OpenModules = Array.empty
                 EmitHandles = true
                 IncludeFunctions = Array.empty
@@ -538,6 +578,8 @@ let main _ =
             Library = "c"
             TargetTriple = "x86_64-unknown-linux-gnu"
             Headers = [| "stdlib.h" |]
+            Defines = Array.empty
+            IncludeDirs = Array.empty
             OpenModules = Array.empty
             EmitHandles = true
             IncludeFunctions = [| "farscape_definitely_missing_c_symbol_42" |]
@@ -637,6 +679,8 @@ let main _ =
             Library = "c"
             TargetTriple = "x86_64-unknown-linux-gnu"
             Headers = [| "stdlib.h" |]
+            Defines = Array.empty
+            IncludeDirs = Array.empty
             OpenModules = Array.empty
             EmitHandles = true
             IncludeFunctions = Array.empty
@@ -717,6 +761,16 @@ let main _ =
         | None ->
             let clean = "module Clean\n[<FidelityExtern(\"c\", \"qsort\")>]\nlet c_qsort ([<ByRef(ReadWrite); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] n: int) (cb: FnPtr<CHandle<unit> -> int>) : unit = NativeDefault.zeroed ()\n"
             ContractBuilder.lintClefSurface clean)
+
+    // -------------------------------------------------------------------------
+    // 4. Adversarial C Header & Implicit-Conversion Hardening Suite
+    // -------------------------------------------------------------------------
+    Farscape.Tests.AdversarialTests.run runTest
+
+    // -------------------------------------------------------------------------
+    // 5. Live Multi-C-Lib Runtime & Fuzz Execution Suite (WSL2 Linux x86_64 ELFs)
+    // -------------------------------------------------------------------------
+    Farscape.Tests.LiveMultiCLibFuzzTests.run overlaysDir runTest
 
     printfn "\n=== Farscape.Tests Summary: %d passed, %d failed (total %d) ===" passed failed (passed + failed)
     if failed = 0 then 0 else 1

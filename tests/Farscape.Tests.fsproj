@@ -11,6 +11,11 @@
     <ProjectReference Include="..\src\Farscape\Farscape.fsproj" />
     <ProjectReference Include="$(BAREWireProject)" />
     <ProjectReference Include="$(FidelityPhgProject)" />
+    <ProjectReference Include="$(ClefArenaProject)" />
+    <ProjectReference Include="$(ClefCompilerServiceProject)" />
+    <ProjectReference Include="$(AlexProject)" />
+    <Compile Include="AdversarialTests.fs" />
+    <Compile Include="LiveMultiCLibFuzzTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <Target Name="CheckFarscapeTestsSourceContract" BeforeTargets="CoreCompile">

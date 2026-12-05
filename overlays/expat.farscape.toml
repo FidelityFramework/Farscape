@@ -1,0 +1,55 @@
+[library]
+module = "Farscape.Generated.Expat"
+name = "expat"
+target = "x86_64-unknown-linux-gnu"
+headers = ["expat.h"]
+functions = [
+  "XML_ExpatVersion",
+  "XML_ParserCreate",
+  "XML_SetElementHandler",
+  "XML_SetCharacterDataHandler",
+  "XML_SetUserData",
+  "XML_Parse",
+  "XML_GetErrorCode",
+  "XML_ParserFree"
+]
+
+[handles]
+XML_ParserStruct = "XmlParser"
+
+[functions.XML_ExpatVersion]
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+
+[functions.XML_ParserCreate]
+owned_return = "XML_ParserFree"
+ret_nullable = true
+ret_clef_type = "option<CHandle<XmlParser>>"
+
+[functions.XML_ParserCreate.params.encoding]
+nullable = true
+clef_type = "option<string>"
+
+[functions.XML_SetElementHandler.params.start]
+callback = "OpaqueHandle, OpaqueHandle, OpaqueHandle, Ret = Void"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> CHandle<unit> -> CHandle<unit> -> unit>>"
+
+[functions.XML_SetElementHandler.params.end]
+callback = "OpaqueHandle, OpaqueHandle, Ret = Void"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> CHandle<unit> -> unit>>"
+
+[functions.XML_SetCharacterDataHandler.params.handler]
+callback = "OpaqueHandle, OpaqueHandle, Sint32, Ret = Void"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> CHandle<unit> -> int -> unit>>"
+
+[functions.XML_SetUserData.params.userData]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.XML_Parse.params.s]
+counted_by = "len"
+clef_type = "ReadOnlyView<int>"

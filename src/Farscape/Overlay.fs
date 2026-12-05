@@ -55,6 +55,8 @@ type FarscapeOverlay = {
     Library: string
     TargetTriple: string
     Headers: string[]
+    Defines: string[]
+    IncludeDirs: string[]
     OpenModules: string[]
     EmitHandles: bool
     IncludeFunctions: string[]
@@ -165,6 +167,8 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
         let mutable library = ""
         let mutable targetTriple = "x86_64-unknown-linux-gnu"
         let headers = ResizeArray<string>()
+        let defines = ResizeArray<string>()
+        let includeDirs = ResizeArray<string>()
         let openModules = ResizeArray<string>()
         let mutable emitHandles = true
         let includeFns = ResizeArray<string>()
@@ -222,6 +226,8 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
                                 | "name" -> library <- unquote value
                                 | "target" -> targetTriple <- unquote value
                                 | "headers" -> for h in parseStringArray value do headers.Add(h)
+                                | "defines" -> for d in parseStringArray value do defines.Add(d)
+                                | "include_dirs" -> for inc in parseStringArray value do includeDirs.Add(inc)
                                 | "open_modules" -> for m in parseStringArray value do openModules.Add(m)
                                 | "emit_handles" -> emitHandles <- value.Equals("true", StringComparison.OrdinalIgnoreCase)
                                 | "functions" -> for f in parseStringArray value do includeFns.Add(f)
@@ -287,11 +293,16 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
                                             // Format: `fixed = ["4:OpaqueHandle:0"]`
                                             for spec in parseStringArray value do
                                                 let parts = spec.Split(':')
-                                                if parts.Length >= 3 then
+                                                if parts.Length = 3 then
                                                     match Int32.TryParse(parts.[0].Trim()), Int64.TryParse(parts.[2].Trim()) with
-                                                    | (true, slot), (true, v) ->
+                                                    | (true, slot), (true, v) when not (String.IsNullOrWhiteSpace (parts.[1].Trim())) ->
                                                         fn.FixedSlots.Add({ CSlot = slot; Carrier = parts.[1].Trim(); Value = v })
-                                                    | _ -> ()
+                                                    | _ ->
+                                                        if syntaxErr.IsNone then
+                                                            syntaxErr <- Some $"Malformed TOML in '{path}': invalid fixed slot spec '{spec}' (expected 'slot:Carrier:value')"
+                                                else
+                                                    if syntaxErr.IsNone then
+                                                        syntaxErr <- Some $"Malformed TOML in '{path}': invalid fixed slot spec '{spec}' (expected 'slot:Carrier:value')"
                                             fn
                                         | _ -> fn
                                     functions.[fnName] <- updated
@@ -306,6 +317,8 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
                 Library = library
                 TargetTriple = targetTriple
                 Headers = headers.ToArray()
+                Defines = defines.ToArray()
+                IncludeDirs = includeDirs.ToArray()
                 OpenModules = openModules.ToArray()
                 EmitHandles = emitHandles
                 IncludeFunctions = includeFns.ToArray()

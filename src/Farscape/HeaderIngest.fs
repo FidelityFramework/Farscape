@@ -46,9 +46,10 @@ type MeasuredStruct = {
     Fields: MeasuredField[]
 }
 
-let private runTool (fileName: string) (args: string) (stdinText: string option) : Result<string, string> =
+let private runToolArgs (fileName: string) (args: string[]) (stdinText: string option) : Result<string, string> =
     try
-        let psi = ProcessStartInfo(fileName, args)
+        let psi = ProcessStartInfo(fileName)
+        for a in args do psi.ArgumentList.Add(a)
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.RedirectStandardOutput <- true
@@ -64,7 +65,7 @@ let private runTool (fileName: string) (args: string) (stdinText: string option)
         let stderrTask = p.StandardError.ReadToEndAsync()
         if not (p.WaitForExit(60000)) then
             try p.Kill(true) with _ -> ()
-            Error $"Tool timed out: {fileName} {args}"
+            Error $"Tool timed out: {fileName}"
         else
             let outStr = stdoutTask.GetAwaiter().GetResult()
             let errStr = stderrTask.GetAwaiter().GetResult()
@@ -73,12 +74,50 @@ let private runTool (fileName: string) (args: string) (stdinText: string option)
     with ex ->
         Error $"Failed to launch '{fileName}': {ex.Message}"
 
+let private toWslPath (winPath: string) : string =
+    let full = Path.GetFullPath(winPath).Replace('\\', '/')
+    if full.Length >= 2 && full.[1] = ':' then
+        let drive = Char.ToLowerInvariant(full.[0])
+        sprintf "/mnt/%c%s" drive (full.Substring(2))
+    else full
+
+let private formatIncludeFlags (isWin: bool) (includeDirs: string[]) : string =
+    if includeDirs.Length = 0 then ""
+    else
+        let sb = StringBuilder()
+        for dir in includeDirs do
+            if not (String.IsNullOrWhiteSpace dir) then
+                let mapped =
+                    if isWin && not (dir.StartsWith("/", StringComparison.Ordinal)) then toWslPath dir
+                    else dir
+                let escaped = mapped.Replace("'", "'\"'\"'")
+                sb.Append(" -I'").Append(escaped).Append('\'') |> ignore
+        sb.ToString()
+
+let private appendOverlayPreamble (overlay: FarscapeOverlay) (sb: StringBuilder) =
+    for def in overlay.Defines do
+        let t = def.Trim()
+        if not (String.IsNullOrEmpty t) then
+            let eq = t.IndexOf('=')
+            if eq > 0 then
+                let nm = t.Substring(0, eq).Trim()
+                let vl = t.Substring(eq + 1).Trim()
+                sb.Append("#define ").Append(nm).Append(' ').AppendLine(vl) |> ignore
+            else
+                sb.Append("#define ").AppendLine(t) |> ignore
+    for h in overlay.Headers do
+        let t = h.Trim()
+        if t.StartsWith("\"", StringComparison.Ordinal) && t.EndsWith("\"", StringComparison.Ordinal) then
+            sb.Append("#include ").AppendLine(t) |> ignore
+        else
+            sb.Append("#include <").Append(t).AppendLine(">") |> ignore
+
 let private runClangInEnv (clangArgs: string) (stdinText: string option) : Result<string, string> =
     if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
         let bashCmd = $"clang {clangArgs}"
-        runTool "wsl.exe" $"-d Ubuntu -- bash -lc \"{bashCmd}\"" stdinText
+        runToolArgs "wsl.exe" [| "-d"; "Ubuntu"; "--exec"; "bash"; "-lc"; bashCmd |] stdinText
     else
-        runTool "clang" clangArgs stdinText
+        runToolArgs "bash" [| "-lc"; $"clang {clangArgs}" |] stdinText
 
 let private extractReturnFromFnQualType (fnType: string) : string =
     let idx = fnType.IndexOf('(')
@@ -99,28 +138,63 @@ let private getQualAndDesugared (el: JsonElement) : struct (string * string) =
         struct (q, if String.IsNullOrEmpty d then q else d)
     else struct ("", "")
 
+let rec private resolveTypedef (typedefMap: Dictionary<string, string>) (depth: int) (rawTy: string) : string =
+    let t = rawTy.Replace("restrict", "").Replace("volatile", "").Trim()
+    if depth >= 12 || String.IsNullOrEmpty t || t.Contains("(*)") then t
+    else
+        match typedefMap.TryGetValue(t) with
+        | true, target when not (String.IsNullOrEmpty target) && target <> t ->
+            resolveTypedef typedefMap (depth + 1) target
+        | _ ->
+            if t.EndsWith("* const", StringComparison.Ordinal) then
+                let inner = t.Substring(0, t.Length - "* const".Length).Trim()
+                let resolvedInner = resolveTypedef typedefMap (depth + 1) inner
+                resolvedInner + " * const"
+            elif t.EndsWith("*", StringComparison.Ordinal) then
+                let inner = t.Substring(0, t.Length - 1).Trim()
+                let resolvedInner = resolveTypedef typedefMap (depth + 1) inner
+                if resolvedInner.EndsWith("*", StringComparison.Ordinal) then resolvedInner + "*"
+                else resolvedInner + " *"
+            elif t.StartsWith("const ", StringComparison.Ordinal) then
+                let inner = t.Substring("const ".Length).Trim()
+                let resolvedInner = resolveTypedef typedefMap (depth + 1) inner
+                if resolvedInner.StartsWith("const ", StringComparison.Ordinal) then resolvedInner
+                else "const " + resolvedInner
+            else
+                t
+
 /// Parse requested C function declarations using offline `clang -Xclang -ast-dump=json -fsyntax-only`.
 /// Zero hand-rolled C parser or `XParsec` hacks!
 let ingestFunctions (overlay: FarscapeOverlay) : Result<Dictionary<string, CFunctionDecl>, string> =
     let wanted = HashSet<string>(overlay.IncludeFunctions, StringComparer.Ordinal)
     for kv in overlay.Functions do wanted.Add(kv.Key) |> ignore
     let sb = StringBuilder()
-    for h in overlay.Headers do
-        sb.Append("#include <").Append(h).AppendLine(">") |> ignore
-    match runClangInEnv "-x c -Xclang -ast-dump=json -fsyntax-only -" (Some (sb.ToString())) with
+    appendOverlayPreamble overlay sb
+    let isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+    let incFlags = formatIncludeFlags isWin overlay.IncludeDirs
+    match runClangInEnv $"-x c{incFlags} -Xclang -ast-dump=json -fsyntax-only -" (Some (sb.ToString())) with
     | Error e -> Error $"Offline clang AST dump failed: {e}"
     | Ok json ->
         let result = Dictionary<string, CFunctionDecl>(StringComparer.Ordinal)
+        let typedefMap = Dictionary<string, string>(StringComparer.Ordinal)
         use doc = JsonDocument.Parse(json)
         let mutable inner = Unchecked.defaultof<JsonElement>
         if doc.RootElement.TryGetProperty("inner", &inner) && inner.ValueKind = JsonValueKind.Array then
+            // First pass: collect Clang AST TypedefDecl aliases so `uLong`, `Bytef *`, `XML_Parser`, `PCRE2_SPTR8`, etc. desugar faithfully.
+            for decl in inner.EnumerateArray() do
+                if tryGetStringProp decl "kind" = "TypedefDecl" then
+                    let tdName = tryGetStringProp decl "name"
+                    if not (String.IsNullOrEmpty tdName) then
+                        let struct (_, tdDesug) = getQualAndDesugared decl
+                        if not (String.IsNullOrEmpty tdDesug) && tdDesug <> tdName then
+                            typedefMap.[tdName] <- tdDesug
             for decl in inner.EnumerateArray() do
                 if tryGetStringProp decl "kind" = "FunctionDecl" then
                     let name = tryGetStringProp decl "name"
                     if not (String.IsNullOrEmpty name) && (wanted.Count = 0 || wanted.Contains(name)) then
                         let struct (qFn, dFn) = getQualAndDesugared decl
                         let retQ = extractReturnFromFnQualType qFn
-                        let retD = extractReturnFromFnQualType dFn
+                        let retD = extractReturnFromFnQualType dFn |> resolveTypedef typedefMap 0
                         let isVariadic = qFn.Contains("...")
                         let pList = ResizeArray<CParamDecl>()
                         let mutable children = Unchecked.defaultof<JsonElement>
@@ -131,7 +205,8 @@ let ingestFunctions (overlay: FarscapeOverlay) : Result<Dictionary<string, CFunc
                                     let rawNm = tryGetStringProp ch "name"
                                     let pName = if String.IsNullOrEmpty rawNm then $"arg{pIdx}" else rawNm
                                     let struct (pq, pd) = getQualAndDesugared ch
-                                    pList.Add({ Name = pName; QualType = pq; DesugaredType = pd })
+                                    let resolvedPd = resolveTypedef typedefMap 0 pd
+                                    pList.Add({ Name = pName; QualType = pq; DesugaredType = resolvedPd })
                                     pIdx <- pIdx + 1
                         result.[name] <- {
                             Name = name
@@ -286,8 +361,7 @@ let probeAndValidateStructs (overlay: FarscapeOverlay) : Result<MeasuredStruct[]
         sb.AppendLine("#include <stddef.h>") |> ignore
         sb.AppendLine("#include <stdio.h>") |> ignore
         sb.AppendLine("#include <stdbool.h>") |> ignore
-        for h in overlay.Headers do
-            sb.Append("#include <").Append(h).AppendLine(">") |> ignore
+        appendOverlayPreamble overlay sb
         sb.AppendLine("#define FARSCAPE_FIELD_KIND(expr) \\") |> ignore
         sb.AppendLine("  _Generic((expr), \\") |> ignore
         sb.AppendLine("    _Bool: \"bool\", \\") |> ignore
@@ -321,10 +395,12 @@ let probeAndValidateStructs (overlay: FarscapeOverlay) : Result<MeasuredStruct[]
                 sb.Append("  printf(\"FIELD|").Append(s.CName).Append("|").Append(cField).Append("|%zu|%zu|%zu|%s\\n\", offsetof(").Append(s.CName).Append(", ").Append(cField).Append("), sizeof(").Append(fieldExpr).Append("), _Alignof(").Append(fieldExpr).Append("), FARSCAPE_FIELD_KIND(").Append(fieldExpr).AppendLine("));") |> ignore
         sb.AppendLine("  return 0;\n}") |> ignore
 
+        let isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+        let incFlags = formatIncludeFlags isWin overlay.IncludeDirs
         let probeExec =
-            if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
-                let cmd = "tmp=$(mktemp -d) && cat > \"$tmp/probe.c\" && clang -O0 \"$tmp/probe.c\" -o \"$tmp/probe\" && \"$tmp/probe\" ; rc=$?; rm -rf \"$tmp\"; exit $rc"
-                runTool "wsl.exe" $"-d Ubuntu -- bash -lc '{cmd}'" (Some (sb.ToString()))
+            if isWin then
+                let cmd = $"tmp=$(mktemp -d) && cat > \"$tmp/probe.c\" && clang -O0{incFlags} \"$tmp/probe.c\" -o \"$tmp/probe\" && \"$tmp/probe\" ; rc=$?; rm -rf \"$tmp\"; exit $rc"
+                runToolArgs "wsl.exe" [| "-d"; "Ubuntu"; "--exec"; "bash"; "-lc"; cmd |] (Some (sb.ToString()))
             else
                 let tmpDir = Path.Combine(Path.GetTempPath(), "farscape_probe_" + Guid.NewGuid().ToString("N"))
                 Directory.CreateDirectory(tmpDir) |> ignore
@@ -332,9 +408,9 @@ let probeAndValidateStructs (overlay: FarscapeOverlay) : Result<MeasuredStruct[]
                     let cPath = Path.Combine(tmpDir, "probe.c")
                     let exePath = Path.Combine(tmpDir, "probe")
                     File.WriteAllText(cPath, sb.ToString())
-                    match runTool "clang" $"-O0 \"{cPath}\" -o \"{exePath}\"" None with
+                    match runToolArgs "bash" [| "-lc"; $"clang -O0{incFlags} \"{cPath}\" -o \"{exePath}\"" |] None with
                     | Error e -> Error e
-                    | Ok _ -> runTool exePath "" None
+                    | Ok _ -> runToolArgs exePath Array.empty None
                 finally
                     try Directory.Delete(tmpDir, true) with _ -> ()
 

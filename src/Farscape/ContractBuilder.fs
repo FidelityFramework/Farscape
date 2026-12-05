@@ -119,8 +119,9 @@ let lintClefSurface (clefSource: string) : Result<unit, string> =
     | Some e -> Error e
     | None -> Ok ()
 
-let private parseAbiName (name: string) : Result<struct (byte * int * string), string> =
-    match name.Trim() with
+let private parseAbiName (structMap: Dictionary<string, int * string>) (name: string) : Result<struct (byte * int * string), string> =
+    let trimmed = name.Trim()
+    match trimmed with
     | "Sint8"  -> Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, "Sint8"))
     | "Sint16" -> Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, "Sint16"))
     | "Sint32" -> Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, "Sint32"))
@@ -134,27 +135,75 @@ let private parseAbiName (name: string) : Result<struct (byte * int * string), s
     | "OpaqueHandle" -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0, "OpaqueHandle"))
     | "Bool" -> Ok (struct (BoundaryCarrierTag.Bool, 0, "Bool"))
     | "Void" -> Ok (struct (BoundaryCarrierTag.Void, 0, "Void"))
+    | _ when trimmed.StartsWith("Struct(", StringComparison.Ordinal) && trimmed.EndsWith(")", StringComparison.Ordinal) ->
+        let inner = trimmed.Substring("Struct(".Length, trimmed.Length - "Struct(".Length - 1).Trim().Trim('"')
+        match structMap.TryGetValue(inner) with
+        | true, (sid, clefNm) -> Ok (struct (BoundaryCarrierTag.Struct, sid, $"Struct(\"{clefNm}\")"))
+        | false, _ -> Error $"Unknown AbiStruct '{inner}' in ABI carrier '{trimmed}'"
     | other -> Error $"Unknown ABI carrier name '{other}'"
 
+/// Returns true iff a single-level C data pointer points to `const`-qualified storage
+/// (e.g., `const char *`, `const void *`, `char const *`; returns false for `void *const` or `const char **`).
+let private isConstPointee (desugared: string) : bool =
+    let mutable s = desugared.Replace("restrict", "").Replace("volatile", "").Trim()
+    if s.Contains("(*)") then false
+    else
+        if s.EndsWith(" const", StringComparison.Ordinal) then
+            s <- s.Substring(0, s.Length - " const".Length).Trim()
+        elif s.EndsWith("*const", StringComparison.Ordinal) then
+            s <- s.Substring(0, s.Length - "const".Length).Trim()
+        let firstStar = s.IndexOf('*')
+        let lastStar = s.LastIndexOf('*')
+        if firstStar < 0 || firstStar <> lastStar then false
+        else
+            let pointee = s.Substring(0, firstStar).Trim()
+            pointee.StartsWith("const ", StringComparison.Ordinal) ||
+            pointee.EndsWith(" const", StringComparison.Ordinal) ||
+            pointee.Contains(" const ", StringComparison.Ordinal)
+
+let private stripTopConst (ty: string) : string =
+    let t = ty.Trim()
+    if t.StartsWith("const ", StringComparison.Ordinal) then t.Substring("const ".Length).Trim()
+    elif t.EndsWith(" const", StringComparison.Ordinal) then t.Substring(0, t.Length - " const".Length).Trim()
+    else t
+
+let private tryFindStruct (structMap: Dictionary<string, int * string>) (desugared: string) (qual: string) : (int * string) option =
+    let d0 = stripTopConst desugared
+    let q0 = stripTopConst qual
+    match structMap.TryGetValue(d0) with
+    | true, hit -> Some hit
+    | false, _ ->
+        match structMap.TryGetValue(q0) with
+        | true, hit -> Some hit
+        | false, _ ->
+            let dBare = d0.Replace("struct ", "").Replace("union ", "").Trim()
+            match structMap.TryGetValue(dBare) with
+            | true, hit -> Some hit
+            | false, _ -> None
+
 /// Map a Clang desugared C type string into `(CarrierTag, WidthOrAux, abiAttrNameOpt, defaultClefType)`.
+/// Fail-closed: rejects unrecognized or unsupported C types instead of silently converting to `OpaqueHandle`.
 let private classifyCType
     (desugared: string)
     (qual: string)
-    (handleMap: Dictionary<string, string>) : struct (byte * int * string option * string) =
+    (handleMap: Dictionary<string, string>)
+    (structMap: Dictionary<string, int * string>) : Result<struct (byte * int * string option * string), string> =
     let d = desugared.Replace("restrict", "").Replace("volatile", "").Trim()
     let q = qual.Replace("restrict", "").Replace("volatile", "").Trim()
+    let dNoConst = stripTopConst d
     let isConstCharPtr =
-        d = "const char *" || d = "const unsigned char *" || q = "const char *" || q = "const unsigned char *"
-    if d = "void" then
-        struct (BoundaryCarrierTag.Void, 0, None, "unit")
-    elif d = "_Bool" || d = "bool" then
-        struct (BoundaryCarrierTag.Bool, 0, None, "bool")
+        d = "const char *" || d = "const unsigned char *" || d = "char const *" || d = "unsigned char const *" ||
+        q = "const char *" || q = "const unsigned char *" || q = "char const *" || q = "unsigned char const *"
+    if dNoConst = "void" then
+        Ok (struct (BoundaryCarrierTag.Void, 0, None, "unit"))
+    elif dNoConst = "_Bool" || dNoConst = "bool" then
+        Ok (struct (BoundaryCarrierTag.Bool, 0, None, "bool"))
     elif d.Contains("(*)") then
-        struct (BoundaryCarrierTag.FnEntry, -1, None, "FnPtr<CHandle<unit> -> int>")
+        Ok (struct (BoundaryCarrierTag.FnEntry, -1, None, "FnPtr<CHandle<unit> -> int>"))
     elif d.Contains("*") then
-        // Check if pointing to a declared opaque handle struct (e.g. `sqlite3 *` -> `CHandle<SqliteDb>`)
-        let basePart = d.Replace("const ", "").Replace("struct ", "").Replace("*", "").Trim()
-        let qBasePart = q.Replace("const ", "").Replace("struct ", "").Replace("*", "").Trim()
+        // Check if pointing to a declared opaque handle struct (e.g. `sqlite3 *` -> `CHandle<SqliteDb>`, `XML_Parser` -> `CHandle<XmlParser>`)
+        let basePart = d.Replace("const ", "").Replace(" const", "").Replace("struct ", "").Replace("*", "").Trim()
+        let qBasePart = q.Replace("const ", "").Replace(" const", "").Replace("struct ", "").Replace("*", "").Trim()
         let handleOpt =
             match handleMap.TryGetValue(qBasePart) with
             | true, h -> Some h
@@ -163,41 +212,95 @@ let private classifyCType
                 | true, h -> Some h
                 | false, _ -> None
         match handleOpt with
-        | Some h -> struct (BoundaryCarrierTag.OpaqueHandle, 0, None, $"CHandle<{h}>")
-        | None when isConstCharPtr -> struct (BoundaryCarrierTag.OpaqueHandle, 0, None, "string")
-        | None -> struct (BoundaryCarrierTag.OpaqueHandle, 0, None, "CHandle<unit>")
-    elif d = "signed char" || d = "char" then
-        struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, Some "Sint8", "int")
-    elif d = "unsigned char" then
-        struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W8, Some "Uint8", "int")
-    elif d = "short" || d = "short int" then
-        struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, Some "Sint16", "int")
-    elif d = "unsigned short" || d = "unsigned short int" then
-        struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W16, Some "Uint16", "int")
-    elif d = "int" || d = "signed int" || d = "int32_t" || d = "__int32_t" then
-        struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, Some "Sint32", "int")
-    elif d = "unsigned int" || d = "uint32_t" || d = "__uint32_t" then
-        struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W32, Some "Uint32", "int")
-    elif d = "long" || d = "long int" || d = "long long" || d = "long long int" || d = "int64_t" || d = "__int64_t" || d = "ssize_t" || d = "ptrdiff_t" || d = "intptr_t" || d = "sqlite3_int64" then
-        struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64, Some "Sint64", "int")
-    elif d = "unsigned long" || d = "unsigned long int" || d = "unsigned long long" || d = "unsigned long long int" || d = "size_t" || d = "uint64_t" || d = "__uint64_t" || d = "uintptr_t" || d = "sqlite3_uint64" then
-        struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, Some "Uint64", "int")
-    elif d = "float" then
-        struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, Some "Float32", "float")
-    elif d = "double" then
-        struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64, Some "Float64", "float")
+        | Some h -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0, None, $"CHandle<{h}>"))
+        | None when isConstCharPtr -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0, None, "string"))
+        | None -> Ok (struct (BoundaryCarrierTag.OpaqueHandle, 0, None, "CHandle<unit>"))
+    elif dNoConst.StartsWith("enum ", StringComparison.Ordinal) then
+        Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, Some "Sint32", "int"))
+    elif dNoConst = "signed char" || dNoConst = "char" || dNoConst = "int8_t" || dNoConst = "__int8_t" then
+        Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, Some "Sint8", "int"))
+    elif dNoConst = "unsigned char" || dNoConst = "uint8_t" || dNoConst = "__uint8_t" then
+        Ok (struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W8, Some "Uint8", "int"))
+    elif dNoConst = "short" || dNoConst = "short int" || dNoConst = "signed short" || dNoConst = "signed short int" || dNoConst = "int16_t" || dNoConst = "__int16_t" then
+        Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, Some "Sint16", "int"))
+    elif dNoConst = "unsigned short" || dNoConst = "unsigned short int" || dNoConst = "uint16_t" || dNoConst = "__uint16_t" then
+        Ok (struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W16, Some "Uint16", "int"))
+    elif dNoConst = "int" || dNoConst = "signed int" || dNoConst = "signed" || dNoConst = "int32_t" || dNoConst = "__int32_t" then
+        Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, Some "Sint32", "int"))
+    elif dNoConst = "unsigned int" || dNoConst = "unsigned" || dNoConst = "uint32_t" || dNoConst = "__uint32_t" then
+        Ok (struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W32, Some "Uint32", "int"))
+    elif dNoConst = "long" || dNoConst = "long int" || dNoConst = "signed long" || dNoConst = "signed long int" || dNoConst = "long long" || dNoConst = "long long int" || dNoConst = "signed long long" || dNoConst = "signed long long int" || dNoConst = "int64_t" || dNoConst = "__int64_t" || dNoConst = "ssize_t" || dNoConst = "__ssize_t" || dNoConst = "ptrdiff_t" || dNoConst = "__ptrdiff_t" || dNoConst = "intptr_t" || dNoConst = "__intptr_t" || dNoConst = "sqlite3_int64" then
+        Ok (struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64, Some "Sint64", "int"))
+    elif dNoConst = "unsigned long" || dNoConst = "unsigned long int" || dNoConst = "unsigned long long" || dNoConst = "unsigned long long int" || dNoConst = "size_t" || dNoConst = "__size_t" || dNoConst = "uint64_t" || dNoConst = "__uint64_t" || dNoConst = "uintptr_t" || dNoConst = "__uintptr_t" || dNoConst = "sqlite3_uint64" then
+        Ok (struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, Some "Uint64", "int"))
+    elif dNoConst = "float" then
+        Ok (struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, Some "Float32", "float"))
+    elif dNoConst = "double" then
+        Ok (struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64, Some "Float64", "float"))
     else
-        struct (BoundaryCarrierTag.OpaqueHandle, 0, None, "CHandle<unit>")
+        match tryFindStruct structMap d q with
+        | Some (sid, clefNm) ->
+            Ok (struct (BoundaryCarrierTag.Struct, sid, Some $"Struct(\"{clefNm}\")", clefNm))
+        | None ->
+            Error $"Unsupported or unmapped C type '{qual}' (desugared: '{desugared}'); declare an [[structs]] ABI layout or use a supported C ABI type"
+
+/// Enforce zero implicit C conversions: an overlay ABI override must preserve C ABI register category and bit width
+/// (except `ByRef` pointer parameters, where `abi` specifies the pointed-to element carrier).
+let private validateAbiOverride
+    (ctx: string)
+    (cTag: byte)
+    (cW: int)
+    (ovTag: byte)
+    (ovW: int)
+    (isByRef: bool) : Result<unit, string> =
+    if isByRef then
+        if cTag <> BoundaryCarrierTag.OpaqueHandle then
+            Error $"Implicit conversion rejected at {ctx}: ByRef requires a C pointer parameter, not carrier tag {cTag}"
+        elif ovTag = BoundaryCarrierTag.Void || ovTag = BoundaryCarrierTag.FnEntry then
+            Error $"Implicit conversion rejected at {ctx}: ByRef element carrier cannot be Void or FnEntry"
+        else Ok ()
+    else
+        match cTag with
+        | BoundaryCarrierTag.Void ->
+            if ovTag = BoundaryCarrierTag.Void then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C 'void' cannot be overridden to carrier tag {ovTag}"
+        | BoundaryCarrierTag.Bool ->
+            if ovTag = BoundaryCarrierTag.Bool then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C '_Bool' cannot be overridden to carrier tag {ovTag}"
+        | BoundaryCarrierTag.Float ->
+            if ovTag = BoundaryCarrierTag.Float && ovW = cW then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C float carrier width {cW} cannot be overridden to tag={ovTag} width={ovW}"
+        | BoundaryCarrierTag.Sint | BoundaryCarrierTag.Uint ->
+            if (ovTag = BoundaryCarrierTag.Sint || ovTag = BoundaryCarrierTag.Uint) && ovW = cW then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C integer carrier width {cW} cannot be overridden to tag={ovTag} width={ovW}"
+        | BoundaryCarrierTag.OpaqueHandle ->
+            if ovTag = BoundaryCarrierTag.OpaqueHandle then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C pointer cannot be implicitly converted to non-pointer carrier tag {ovTag} without ByRef"
+        | BoundaryCarrierTag.FnEntry ->
+            if ovTag = BoundaryCarrierTag.FnEntry then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C function pointer cannot be implicitly converted to carrier tag {ovTag}"
+        | BoundaryCarrierTag.Struct ->
+            if ovTag = BoundaryCarrierTag.Struct && ovW = cW then Ok ()
+            else Error $"Implicit conversion rejected at {ctx}: C struct-by-value (id={cW}) cannot be implicitly converted to tag={ovTag} aux={ovW}"
+        | _ ->
+            Error $"Implicit conversion rejected at {ctx}: unknown C carrier tag {cTag}"
 
 let private sanitizeClefIdent (raw: string) : string =
     match raw with
-    | "type" | "val" | "in" | "end" | "base" | "open" | "match" | "with" | "fun" | "let" | "rec" | "do" | "done" | "to" | "for" | "if" | "then" | "else" ->
+    | "and" | "as" | "assert" | "base" | "begin" | "class" | "default" | "delegate"
+    | "do" | "done" | "downcast" | "elif" | "else" | "end" | "exception" | "extern"
+    | "false" | "finally" | "fixed" | "for" | "fun" | "function" | "global" | "if"
+    | "in" | "inherit" | "inline" | "interface" | "internal" | "lazy" | "let" | "match"
+    | "member" | "module" | "mutable" | "namespace" | "new" | "not" | "null" | "of"
+    | "open" | "or" | "override" | "private" | "public" | "rec" | "return" | "select"
+    | "sig" | "static" | "struct" | "then" | "to" | "true" | "try" | "type"
+    | "upcast" | "use" | "val" | "void" | "when" | "while" | "with" | "yield" ->
         raw + "_"
     | "" -> "arg"
     | _ -> raw
 
 /// Parse callback spec `"OpaqueHandle, Sint32, ..., Ret = Sint32"` into a `PhgBoundaryCallbackSig`.
-let private parseCallbackSpec (store: PhgBoundaryStore) (spec: string) : Result<int, string> =
+let private parseCallbackSpec (structMap: Dictionary<string, int * string>) (store: PhgBoundaryStore) (spec: string) : Result<int, string> =
     let parts = spec.Split(',', StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.Trim())
     let pC = ResizeArray<byte>()
     let pA = ResizeArray<int>()
@@ -208,11 +311,11 @@ let private parseCallbackSpec (store: PhgBoundaryStore) (spec: string) : Result<
         if err.IsNone then
             if p.StartsWith("Ret", StringComparison.Ordinal) && p.Contains("=") then
                 let rhs = p.Substring(p.IndexOf('=') + 1).Trim()
-                match parseAbiName rhs with
+                match parseAbiName structMap rhs with
                 | Ok (struct (c, a, _)) -> rC <- c; rA <- a
                 | Error e -> err <- Some e
             else
-                match parseAbiName p with
+                match parseAbiName structMap p with
                 | Ok (struct (c, a, _)) -> pC.Add(c); pA.Add(a)
                 | Error e -> err <- Some e
     match err with
@@ -258,6 +361,7 @@ let buildAndEmit
 
     let mutable buildErr : string option = None
     let abi = abiProfileOfTriple overlay.TargetTriple
+    let structMap = Dictionary<string, int * string>(StringComparer.Ordinal)
 
     // 1. Validate & add measured structs/unions to `PhgBoundaryStore`
     for ms in measuredStructs do
@@ -270,7 +374,14 @@ let buildAndEmit
                     |> Array.map (fun mf ->
                         let struct (cTag, wAux, _, _) = boundaryCarrierOfRepr mf.Repr
                         PhgBoundaryField(mf.ClefName, mf.Offset, mf.Size, mf.Align, cTag, wAux, BoundaryAccessTag.ReadWrite))
-                store.AddStruct(ms.ClefName, ms.Size, ms.Align, ms.IsUnion, false, fArr) |> ignore
+                let sid = store.AddStruct(ms.ClefName, ms.Size, ms.Align, ms.IsUnion, false, fArr)
+                structMap.[ms.ClefName] <- (sid, ms.ClefName)
+                structMap.[ms.CName] <- (sid, ms.ClefName)
+                let bareC = ms.CName.Replace("struct ", "").Replace("union ", "").Trim()
+                if not (String.IsNullOrEmpty bareC) then
+                    structMap.[bareC] <- (sid, ms.ClefName)
+                    if not ms.IsUnion then structMap.[$"struct {bareC}"] <- (sid, ms.ClefName)
+                    else structMap.[$"union {bareC}"] <- (sid, ms.ClefName)
 
     // 2. Emit pure 5-primitive `.clef` source while populating `PhgBoundaryStore`
     let sb = StringBuilder(4096)
@@ -313,6 +424,9 @@ let buildAndEmit
                 let hdrList = String.Join(", ", overlay.Headers)
                 buildErr <- Some $"Function '{cName}' declared in overlay was not found in Clang AST of headers [{hdrList}]"
             | true, decl ->
+                if decl.IsVariadic then
+                    buildErr <- Some $"Variadic C function '{cName}' is not supported by Farscape's fixed-ABI boundary contract"
+                else
                 let ovOpt =
                     match overlay.Functions.TryGetValue(cName) with
                     | true, ov -> Some ov
@@ -322,13 +436,18 @@ let buildAndEmit
                     | Some { ClefName = Some n } -> n
                     | _ -> cName
 
-                let struct (infRetC, infRetW, infRetAbiName, infRetClefTy) =
-                    classifyCType decl.ReturnDesugaredType decl.ReturnQualType handleMap
+                let infRetRes = classifyCType decl.ReturnDesugaredType decl.ReturnQualType handleMap structMap
+                match infRetRes with
+                | Error e -> buildErr <- Some $"Function '{cName}' return type error: {e}"
+                | Ok (struct (infRetC, infRetW, infRetAbiName, infRetClefTy)) ->
                 let retC, retW, retAbiAttr =
                     match ovOpt with
                     | Some { RetAbiOverride = Some ovAbi } ->
-                        match parseAbiName ovAbi with
-                        | Ok (struct (c, w, nm)) -> c, w, Some nm
+                        match parseAbiName structMap ovAbi with
+                        | Ok (struct (c, w, nm)) ->
+                            match validateAbiOverride $"function '{cName}' return" infRetC infRetW c w false with
+                            | Ok () -> c, w, Some nm
+                            | Error e -> buildErr <- Some e; infRetC, infRetW, infRetAbiName
                         | Error e -> buildErr <- Some e; infRetC, infRetW, infRetAbiName
                     | _ -> infRetC, infRetW, infRetAbiName
 
@@ -341,7 +460,14 @@ let buildAndEmit
                 let fixedSlotMap = Dictionary<int, FixedSlotOverlay>()
                 match ovOpt with
                 | Some ov ->
-                    for fs in ov.FixedSlots do fixedSlotMap.[fs.CSlot] <- fs
+                    for fs in ov.FixedSlots do
+                        if buildErr.IsNone then
+                            if fs.CSlot < 0 || fs.CSlot >= decl.Params.Length then
+                                buildErr <- Some $"Function '{cName}' fixed slot {fs.CSlot} is out of bounds for C parameter count {decl.Params.Length}"
+                            elif fixedSlotMap.ContainsKey(fs.CSlot) then
+                                buildErr <- Some $"Function '{cName}' declares duplicate fixed slot {fs.CSlot}"
+                            else
+                                fixedSlotMap.[fs.CSlot] <- fs
                 | None -> ()
 
                 // Build C ABI parameter array + Clef parameter text
@@ -351,164 +477,196 @@ let buildAndEmit
                 let mutable clefOrd = 0
 
                 for pi = 0 to decl.Params.Length - 1 do
-                    let cp = decl.Params.[pi]
-                    let pName = sanitizeClefIdent cp.Name
-                    nameToSlot.[pName] <- pi
-                    nameToSlot.[cp.Name] <- pi
-
-                    match fixedSlotMap.TryGetValue(pi) with
-                    | true, fs ->
-                        match parseAbiName fs.Carrier with
-                        | Ok (struct (fc, fw, _)) ->
-                            pRows.[pi] <- PhgBoundaryParam(fc, fw, BoundaryRoleTag.FixedConst, BoundaryAccessTag.ReadOnly, BoundaryExtentTag.Scalar, -1, BoundaryNullabilityTag.NonNull, -1, fs.Value, -1)
-                        | Error e -> buildErr <- Some e
-                    | false, _ ->
-                        let pOvOpt =
-                            match ovOpt with
-                            | Some ov ->
-                                match ov.Params.TryGetValue(cp.Name) with
-                                | true, po -> Some po
-                                | false, _ ->
-                                    match ov.Params.TryGetValue(pName) with
-                                    | true, po -> Some po
-                                    | false, _ -> None
-                            | None -> None
-                        let struct (infPC, infPW, infPAbiName, infPClefTy) = classifyCType cp.DesugaredType cp.QualType handleMap
-                        let mutable pC = infPC
-                        let mutable pW = infPW
-                        let mutable pAbiAttr = infPAbiName
-                        let mutable pRole = BoundaryRoleTag.ByValue
-                        let mutable pAcc = BoundaryAccessTag.ReadWrite
-                        let mutable pExt = if infPClefTy = "string" then BoundaryExtentTag.NulTerminated else BoundaryExtentTag.Scalar
-                        let mutable pNull = BoundaryNullabilityTag.NonNull
-                        let mutable pClefTy = infPClefTy
-                        let pAttrs = ResizeArray<string>()
-
-                        match pOvOpt with
-                        | Some po ->
-                            match po.AbiOverride with
-                            | Some ab ->
-                                match parseAbiName ab with
-                                | Ok (struct (c, w, nm)) -> pC <- c; pW <- w; pAbiAttr <- Some nm
-                                | Error e -> buildErr <- Some e
-                            | None -> ()
-                            match po.ByRefAccess with
-                            | Some acc ->
-                                pRole <- BoundaryRoleTag.ByRef
-                                pAcc <-
-                                    match acc with
-                                    | "ReadOnly" -> BoundaryAccessTag.ReadOnly
-                                    | "WriteOnly" -> BoundaryAccessTag.WriteOnly
-                                    | _ -> BoundaryAccessTag.ReadWrite
-                                pAttrs.Add($"ByRef({acc})")
-                            | None -> ()
-                            if po.NullTerminated then
-                                pExt <- BoundaryExtentTag.NulTerminated
-                                pAttrs.Add("NullTerminated")
-                            match po.CountedBy with
-                            | Some cntName ->
-                                pAttrs.Add($"CountedBy(\"{cntName}\")")
-                            | None -> ()
-                            match po.CallbackSpec with
-                            | Some cbSpec ->
-                                match parseCallbackSpec store cbSpec with
-                                | Ok sigId ->
-                                    pC <- BoundaryCarrierTag.FnEntry
-                                    pW <- sigId
-                                    pAbiAttr <- None
-                                    pAttrs.Add($"Callback({cbSpec})")
-                                | Error e -> buildErr <- Some e
-                            | None -> ()
-                            if po.Nullable then pNull <- BoundaryNullabilityTag.Nullable
-                            match po.ClefTypeOverride with
-                            | Some ct ->
-                                pClefTy <- ct
-                                if ct.StartsWith("option<") then pNull <- BoundaryNullabilityTag.Nullable
-                            | None ->
-                                if po.Nullable && not (pClefTy.StartsWith("option<")) then
-                                    pClefTy <- $"option<{pClefTy}>"
-                        | None ->
-                            if infPClefTy = "string" then pAttrs.Add("NullTerminated")
-
-                        match pAbiAttr with
-                        | Some nm when pC = BoundaryCarrierTag.Sint || pC = BoundaryCarrierTag.Uint || pC = BoundaryCarrierTag.Float ->
-                            pAttrs.Add($"Abi({nm})")
-                        | _ -> ()
-
-                        pRows.[pi] <- PhgBoundaryParam(pC, pW, pRole, pAcc, pExt, -1, pNull, -1, 0L, clefOrd)
-                        clefOrd <- clefOrd + 1
-                        let attrPrefix =
-                            if pAttrs.Count = 0 then ""
-                            else "[<" + String.Join("; ", pAttrs) + ">] "
-                        clefParamTexts.Add($"({attrPrefix}{pName}: {pClefTy})")
-
-                // Resolve CountedByParam links in `pRows`
-                match ovOpt with
-                | Some ov ->
-                    for pi = 0 to decl.Params.Length - 1 do
+                    if buildErr.IsNone then
                         let cp = decl.Params.[pi]
-                        match ov.Params.TryGetValue(cp.Name) with
-                        | true, { CountedBy = Some targetNm } ->
-                            match nameToSlot.TryGetValue(targetNm) with
-                            | true, tgtSlot ->
-                                let p = pRows.[pi]
-                                pRows.[pi] <- PhgBoundaryParam(p.CarrierTag, p.WidthOrAux, p.RoleTag, p.AccessTag, BoundaryExtentTag.CountedByParam, tgtSlot, p.NullabilityTag, p.HypothesisId, p.FixedValue, p.ClefParamOrd)
-                            | false, _ -> buildErr <- Some $"Function '{cName}' param '{cp.Name}' CountedBy target '{targetNm}' not found"
-                        | _ -> ()
-                | None -> ()
+                        let pName = sanitizeClefIdent cp.Name
+                        nameToSlot.[pName] <- pi
+                        nameToSlot.[cp.Name] <- pi
 
-                let clefParamCount = if clefOrd = 0 then 1 else clefOrd
-                let retNullTag = if retClefTy.StartsWith("option<") then BoundaryNullabilityTag.Nullable else BoundaryNullabilityTag.NonNull
-                let retExt0 =
+                        match classifyCType cp.DesugaredType cp.QualType handleMap structMap with
+                        | Error e -> buildErr <- Some $"Function '{cName}' param '{cp.Name}' type error: {e}"
+                        | Ok (struct (infPC, infPW, infPAbiName, infPClefTy)) ->
+                        match fixedSlotMap.TryGetValue(pi) with
+                        | true, fs ->
+                            match parseAbiName structMap fs.Carrier with
+                            | Ok (struct (fc, fw, _)) ->
+                                let fixedOk =
+                                    if fc = BoundaryCarrierTag.OpaqueHandle && (infPC = BoundaryCarrierTag.OpaqueHandle || infPC = BoundaryCarrierTag.FnEntry) then Ok ()
+                                    else validateAbiOverride $"function '{cName}' fixed slot {pi} ('{cp.Name}')" infPC infPW fc fw false
+                                match fixedOk with
+                                | Ok () ->
+                                    pRows.[pi] <- PhgBoundaryParam(fc, fw, BoundaryRoleTag.FixedConst, BoundaryAccessTag.ReadOnly, BoundaryExtentTag.Scalar, -1, BoundaryNullabilityTag.NonNull, -1, fs.Value, -1)
+                                | Error e -> buildErr <- Some e
+                            | Error e -> buildErr <- Some e
+                        | false, _ ->
+                            let pOvOpt =
+                                match ovOpt with
+                                | Some ov ->
+                                    match ov.Params.TryGetValue(cp.Name) with
+                                    | true, po -> Some po
+                                    | false, _ ->
+                                        match ov.Params.TryGetValue(pName) with
+                                        | true, po -> Some po
+                                        | false, _ -> None
+                                | None -> None
+                            let mutable pC = infPC
+                            let mutable pW = infPW
+                            let mutable pAbiAttr = infPAbiName
+                            let mutable pRole = BoundaryRoleTag.ByValue
+                            let mutable pAcc = BoundaryAccessTag.ReadWrite
+                            let mutable pExt = if infPClefTy = "string" then BoundaryExtentTag.NulTerminated else BoundaryExtentTag.Scalar
+                            let mutable pNull = BoundaryNullabilityTag.NonNull
+                            let mutable pClefTy = infPClefTy
+                            let pAttrs = ResizeArray<string>()
+
+                            match pOvOpt with
+                            | Some po ->
+                                let hasByRef = po.ByRefAccess.IsSome
+                                match po.ByRefAccess with
+                                | Some acc ->
+                                    if infPC <> BoundaryCarrierTag.OpaqueHandle then
+                                        buildErr <- Some $"Implicit conversion rejected in '{cName}' param '{cp.Name}' ({cp.DesugaredType}): ByRef({acc}) requires a C pointer parameter"
+                                    elif acc <> "ReadOnly" && acc <> "WriteOnly" && acc <> "ReadWrite" then
+                                        buildErr <- Some $"Invalid ByRef access kind '{acc}' in '{cName}' param '{cp.Name}' (expected ReadOnly, WriteOnly, or ReadWrite)"
+                                    elif isConstPointee cp.DesugaredType && (acc = "WriteOnly" || acc = "ReadWrite") then
+                                        buildErr <- Some $"Const-correctness violation in '{cName}' param '{cp.Name}' ({cp.DesugaredType}): cannot widen const C pointer to ByRef({acc})"
+                                    else
+                                        pRole <- BoundaryRoleTag.ByRef
+                                        pAcc <-
+                                            match acc with
+                                            | "ReadOnly" -> BoundaryAccessTag.ReadOnly
+                                            | "WriteOnly" -> BoundaryAccessTag.WriteOnly
+                                            | _ -> BoundaryAccessTag.ReadWrite
+                                        pAttrs.Add($"ByRef({acc})")
+                                | None -> ()
+                                match po.AbiOverride with
+                                | Some ab when buildErr.IsNone ->
+                                    match parseAbiName structMap ab with
+                                    | Ok (struct (c, w, nm)) ->
+                                        match validateAbiOverride $"function '{cName}' param '{cp.Name}'" infPC infPW c w hasByRef with
+                                        | Ok () -> pC <- c; pW <- w; pAbiAttr <- Some nm
+                                        | Error e -> buildErr <- Some e
+                                    | Error e -> buildErr <- Some e
+                                | _ -> ()
+                                if po.NullTerminated then
+                                    pExt <- BoundaryExtentTag.NulTerminated
+                                    pAttrs.Add("NullTerminated")
+                                match po.CountedBy with
+                                | Some cntName ->
+                                    pAttrs.Add($"CountedBy(\"{cntName}\")")
+                                | None -> ()
+                                match po.CallbackSpec with
+                                | Some cbSpec when buildErr.IsNone ->
+                                    if infPC <> BoundaryCarrierTag.FnEntry then
+                                        buildErr <- Some $"Implicit conversion rejected in '{cName}' param '{cp.Name}' ({cp.DesugaredType}): Callback requires a C function pointer parameter"
+                                    else
+                                        match parseCallbackSpec structMap store cbSpec with
+                                        | Ok sigId ->
+                                            pC <- BoundaryCarrierTag.FnEntry
+                                            pW <- sigId
+                                            pAbiAttr <- None
+                                            pAttrs.Add($"Callback({cbSpec})")
+                                        | Error e -> buildErr <- Some e
+                                | _ -> ()
+                                if po.Nullable then pNull <- BoundaryNullabilityTag.Nullable
+                                match po.ClefTypeOverride with
+                                | Some ct ->
+                                    pClefTy <- ct
+                                    if ct.StartsWith("option<") then pNull <- BoundaryNullabilityTag.Nullable
+                                | None ->
+                                    if po.Nullable && not (pClefTy.StartsWith("option<")) then
+                                        pClefTy <- $"option<{pClefTy}>"
+                            | None ->
+                                if infPClefTy = "string" then pAttrs.Add("NullTerminated")
+
+                            match pAbiAttr with
+                            | Some nm when pC = BoundaryCarrierTag.Sint || pC = BoundaryCarrierTag.Uint || pC = BoundaryCarrierTag.Float || pC = BoundaryCarrierTag.Struct ->
+                                pAttrs.Add($"Abi({nm})")
+                            | _ -> ()
+
+                            pRows.[pi] <- PhgBoundaryParam(pC, pW, pRole, pAcc, pExt, -1, pNull, -1, 0L, clefOrd)
+                            clefOrd <- clefOrd + 1
+                            let attrPrefix =
+                                if pAttrs.Count = 0 then ""
+                                else "[<" + String.Join("; ", pAttrs) + ">] "
+                            clefParamTexts.Add($"({attrPrefix}{pName}: {pClefTy})")
+
+                if buildErr.IsNone then
+                    // Resolve CountedByParam links in `pRows`
                     match ovOpt with
-                    | Some { RetNullTerminated = true } -> BoundaryExtentTag.NulTerminated
-                    | _ -> BoundaryExtentTag.Scalar
-                let extId =
-                    store.AddExtern(-1, overlay.Library, cName, pRows, clefParamCount, retC, retW, retExt0, -1, Array.empty, BoundaryLifetimeTag.Undeclared, -1, -1, retNullTag, -1, Array.empty)
-                extIdByName.[cName] <- extId
-                extIdByName.[clefName] <- extId
-                paramNameToSlotByExt.[extId] <- nameToSlot
-                match ovOpt with
-                | Some ov -> deferredFns.Add(extId, ov)
-                | None -> ()
-
-                // Emit clean 3–5 line pure `.clef` declaration!
-                match retAbiAttr with
-                | Some ra -> sb.Append($"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\", Ret = {ra})>]\n") |> ignore
-                | None -> sb.Append($"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\")>]\n") |> ignore
-
-                match ovOpt with
-                | Some ov ->
-                    for fs in ov.FixedSlots do
-                        sb.Append($"[<Fixed({fs.CSlot}, {fs.Carrier}, {fs.Value})>]\n") |> ignore
-                    if ov.RetNullTerminated && ov.BorrowedFromOwner.IsNone then
-                        sb.Append("[<NullTerminated>]\n") |> ignore
-                    match ov.OwnedReturnRelease with
-                    | Some relFn -> sb.Append($"[<OwnedReturn(\"{relFn}\")>]\n") |> ignore
+                    | Some ov ->
+                        for pi = 0 to decl.Params.Length - 1 do
+                            let cp = decl.Params.[pi]
+                            let pName = sanitizeClefIdent cp.Name
+                            let cntOpt =
+                                match ov.Params.TryGetValue(cp.Name) with
+                                | true, { CountedBy = Some targetNm } -> Some targetNm
+                                | _ ->
+                                    match ov.Params.TryGetValue(pName) with
+                                    | true, { CountedBy = Some targetNm } -> Some targetNm
+                                    | _ -> None
+                            match cntOpt with
+                            | Some targetNm ->
+                                match nameToSlot.TryGetValue(targetNm) with
+                                | true, tgtSlot ->
+                                    let p = pRows.[pi]
+                                    pRows.[pi] <- PhgBoundaryParam(p.CarrierTag, p.WidthOrAux, p.RoleTag, p.AccessTag, BoundaryExtentTag.CountedByParam, tgtSlot, p.NullabilityTag, p.HypothesisId, p.FixedValue, p.ClefParamOrd)
+                                | false, _ -> buildErr <- Some $"Function '{cName}' param '{cp.Name}' CountedBy target '{targetNm}' not found"
+                            | None -> ()
                     | None -> ()
-                    match ov.BorrowedFromOwner with
-                    | Some owner ->
-                        let bParts = ResizeArray<string>()
-                        bParts.Add($"\"{owner}\"")
-                        match ov.CompanionFn with
-                        | Some cf ->
-                            bParts.Add($"Companion = \"{cf}\"")
-                            if ov.CompanionArgs.Length > 0 then
-                                let caJoin = String.Join(",", ov.CompanionArgs)
-                                bParts.Add($"CompanionArgs = \"{caJoin}\"")
-                        | None ->
-                            if ov.RetNullTerminated then bParts.Add("Extent = NullTerminated")
-                        if ov.InvalidatedBy.Length > 0 then
-                            let invJoin = String.Join(";", ov.InvalidatedBy)
-                            bParts.Add($"InvalidatedBy = \"{invJoin}\"")
-                        let bJoin = String.Join(", ", bParts)
-                        sb.Append($"[<BorrowedFrom({bJoin})>]\n") |> ignore
-                    | None -> ()
-                    if ov.DuringCall then sb.Append("[<DuringCall>]\n") |> ignore
-                | None -> ()
 
-                let paramStr = if clefParamTexts.Count = 0 then "()" else String.Join(" ", clefParamTexts)
-                sb.Append($"let {clefName} {paramStr} : {retClefTy} = NativeDefault.zeroed ()\n\n") |> ignore
+                    let clefParamCount = if clefOrd = 0 then 1 else clefOrd
+                    let retNullTag = if retClefTy.StartsWith("option<") then BoundaryNullabilityTag.Nullable else BoundaryNullabilityTag.NonNull
+                    let retExt0 =
+                        match ovOpt with
+                        | Some { RetNullTerminated = true } -> BoundaryExtentTag.NulTerminated
+                        | _ -> BoundaryExtentTag.Scalar
+                    let extId =
+                        store.AddExtern(-1, overlay.Library, cName, pRows, clefParamCount, retC, retW, retExt0, -1, Array.empty, BoundaryLifetimeTag.Undeclared, -1, -1, retNullTag, -1, Array.empty)
+                    extIdByName.[cName] <- extId
+                    extIdByName.[clefName] <- extId
+                    paramNameToSlotByExt.[extId] <- nameToSlot
+                    match ovOpt with
+                    | Some ov -> deferredFns.Add(extId, ov)
+                    | None -> ()
+
+                    // Emit clean 3–5 line pure `.clef` declaration!
+                    match retAbiAttr with
+                    | Some ra -> sb.Append($"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\", Ret = {ra})>]\n") |> ignore
+                    | None -> sb.Append($"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\")>]\n") |> ignore
+
+                    match ovOpt with
+                    | Some ov ->
+                        for fs in ov.FixedSlots do
+                            sb.Append($"[<Fixed({fs.CSlot}, {fs.Carrier}, {fs.Value})>]\n") |> ignore
+                        if ov.RetNullTerminated && ov.BorrowedFromOwner.IsNone then
+                            sb.Append("[<NullTerminated>]\n") |> ignore
+                        match ov.OwnedReturnRelease with
+                        | Some relFn -> sb.Append($"[<OwnedReturn(\"{relFn}\")>]\n") |> ignore
+                        | None -> ()
+                        match ov.BorrowedFromOwner with
+                        | Some owner ->
+                            let bParts = ResizeArray<string>()
+                            bParts.Add($"\"{owner}\"")
+                            match ov.CompanionFn with
+                            | Some cf ->
+                                bParts.Add($"Companion = \"{cf}\"")
+                                if ov.CompanionArgs.Length > 0 then
+                                    let caJoin = String.Join(",", ov.CompanionArgs)
+                                    bParts.Add($"CompanionArgs = \"{caJoin}\"")
+                            | None ->
+                                if ov.RetNullTerminated then bParts.Add("Extent = NullTerminated")
+                            if ov.InvalidatedBy.Length > 0 then
+                                let invJoin = String.Join(";", ov.InvalidatedBy)
+                                bParts.Add($"InvalidatedBy = \"{invJoin}\"")
+                            let bJoin = String.Join(", ", bParts)
+                            sb.Append($"[<BorrowedFrom({bJoin})>]\n") |> ignore
+                        | None -> ()
+                        if ov.DuringCall then sb.Append("[<DuringCall>]\n") |> ignore
+                    | None -> ()
+
+                    let paramStr = if clefParamTexts.Count = 0 then "()" else String.Join(" ", clefParamTexts)
+                    sb.Append($"let {clefName} {paramStr} : {retClefTy} = NativeDefault.zeroed ()\n\n") |> ignore
 
     // 3. Pass 2 cross-extern resolution on `PhgBoundaryStore`
     for (extId, ov) in deferredFns do
