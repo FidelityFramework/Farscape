@@ -1,0 +1,46 @@
+[library]
+module = "Farscape.Generated.TimeStruct"
+name = "c"
+target = "x86_64-unknown-linux-gnu"
+headers = ["time.h"]
+functions = ["clock_gettime", "clock_getres", "nanosleep", "difftime"]
+
+[[structs]]
+c_name = "struct timespec"
+clef_name = "TimeSpec"
+fields = ["tv_sec:Sec", "tv_nsec:Nsec"]
+
+[[structs]]
+c_name = "struct tm"
+clef_name = "BrokenDownTime"
+fields = [
+  "tm_sec:Sec",
+  "tm_min:Min",
+  "tm_hour:Hour",
+  "tm_mday:Mday",
+  "tm_mon:Mon",
+  "tm_year:Year",
+  "tm_wday:Wday",
+  "tm_yday:Yday",
+  "tm_isdst:IsDst",
+  "tm_gmtoff:GmtOff",
+  "tm_zone:Zone"
+]
+
+[functions.clock_gettime.params.__tp]
+by_ref = "WriteOnly"
+clef_type = "TimeSpec array"
+
+[functions.clock_getres.params.__res]
+by_ref = "WriteOnly"
+nullable = true
+clef_type = "option<TimeSpec array>"
+
+[functions.nanosleep.params.__requested_time]
+by_ref = "ReadOnly"
+clef_type = "ReadOnlyView<TimeSpec>"
+
+[functions.nanosleep.params.__remaining]
+by_ref = "WriteOnly"
+nullable = true
+clef_type = "option<TimeSpec array>"

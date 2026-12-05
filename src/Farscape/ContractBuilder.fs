@@ -3,6 +3,7 @@ module Farscape.ContractBuilder
 open System
 open System.Collections.Generic
 open System.Text
+open BAREWire.Hardware
 open Fidelity.PHG.GeneratedBoundaryPlan
 open Fidelity.PHG.PhgBoundaryStore
 open Farscape.Overlay
@@ -10,21 +11,50 @@ open Farscape.HeaderIngest
 
 /// Forbidden tokens banned from Farscape pure `.clef` output (hard fail-closed lint!).
 let private forbiddenTokens = [|
-    "nativeptr"
-    "voidptr"
-    "nativeint"
+    "native" + "ptr"
+    "void" + "ptr"
+    "native" + "int"
     "dlsym"
     ".Pointer"
-    "Ptr."
+    "DllImport"
     "<@"
     "Expr<"
 |]
 
-/// Hard fail-closed surface linter: refuses any `.clef` output containing legacy pointer/quotation/dlsym vestiges.
+/// Forbidden identifier-boundary tokens (must not match legitimate `FnPtr<...>` / `FnPtr.*`).
+let private forbiddenBoundaryTokens = [|
+    "Ptr."
+    "Ptr<"
+|]
+
+let private forbiddenCaseInsensitiveTokens = [|
+    ".fb" + "nd"
+|]
+
+let private containsAtWordBoundary (src: string) (tok: string) : bool =
+    let mutable found = false
+    let mutable startIdx = 0
+    while not found && startIdx < src.Length do
+        let idx = src.IndexOf(tok, startIdx, StringComparison.Ordinal)
+        if idx < 0 then
+            startIdx <- src.Length
+        else
+            let prevIsIdent = idx > 0 && (Char.IsLetterOrDigit(src.[idx - 1]) || src.[idx - 1] = '_')
+            if not prevIsIdent then found <- true
+            else startIdx <- idx + 1
+    found
+
+/// Hard fail-closed surface linter: refuses any `.clef` output containing legacy pointer/quotation/dlsym/sidecar vestiges.
 let lintClefSurface (clefSource: string) : Result<unit, string> =
     let mutable violation : string option = None
     for tok in forbiddenTokens do
         if violation.IsNone && clefSource.Contains(tok, StringComparison.Ordinal) then
+            violation <- Some $"Farscape lint violation: forbidden token '{tok}' found in generated .clef surface"
+    for tok in forbiddenBoundaryTokens do
+        if violation.IsNone && containsAtWordBoundary clefSource tok then
+            violation <- Some $"Farscape lint violation: forbidden token '{tok}' found in generated .clef surface"
+    for tok in forbiddenCaseInsensitiveTokens do
+        if violation.IsNone && clefSource.Contains(tok, StringComparison.OrdinalIgnoreCase) then
             violation <- Some $"Farscape lint violation: forbidden token '{tok}' found in generated .clef surface"
     match violation with
     | Some e -> Error e
@@ -138,6 +168,22 @@ type GeneratedOutput = {
     StructCount: int
 }
 
+/// Map a BAREWire hardware `Repr` into `(BoundaryCarrierTag, WidthOrAux, clefCarrierAttr, clefFieldType)`.
+let private boundaryCarrierOfRepr (repr: Repr) : struct (byte * int * string * string) =
+    if repr = Repr.I8 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, "Sint8", "sbyte")
+    elif repr = Repr.I16 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, "Sint16", "int16")
+    elif repr = Repr.I32 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, "Sint32", "int32")
+    elif repr = Repr.I64 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64, "Sint64", "int64")
+    elif repr = Repr.U8 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W8, "Uint8", "byte")
+    elif repr = Repr.U16 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W16, "Uint16", "uint16")
+    elif repr = Repr.U32 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W32, "Uint32", "uint32")
+    elif repr = Repr.U64 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "uint64")
+    elif repr = Repr.F32 then struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, "Float32", "float32")
+    elif repr = Repr.F64 then struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64, "Float64", "float")
+    elif repr = Repr.Bool then struct (BoundaryCarrierTag.Bool, 0, "Bool", "bool")
+    elif repr = Repr.Pointer then struct (BoundaryCarrierTag.OpaqueHandle, 0, "OpaqueHandle", "option<CHandle<unit>>")
+    else struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "uint64")
+
 /// Build and validate `PhgBoundaryStore` (Rocq `boundary_store_well_formed` + `struct_layout_wf` +
 /// BAREWire wire interchange round-trip) and emit a single clean pure 5-primitive `.clef` file!
 let buildAndEmit
@@ -151,19 +197,21 @@ let buildAndEmit
     for (hid, ver, src) in overlay.Hypotheses do
         store.AddHypothesis(hid, ver, src) |> ignore
 
-    // 1. Add measured & BAREWire-validated structs to `PhgBoundaryStore`
+    let mutable buildErr : string option = None
+    let abi = abiProfileOfTriple overlay.TargetTriple
+
+    // 1. Validate & add measured structs/unions to `PhgBoundaryStore`
     for ms in measuredStructs do
-        let fArr =
-            ms.Fields
-            |> Array.map (fun mf ->
-                let cTag, wAux =
-                    match mf.Size with
-                    | 1 -> BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8
-                    | 2 -> BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16
-                    | 4 -> BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32
-                    | _ -> BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64
-                PhgBoundaryField(mf.ClefName, mf.Offset, mf.Size, mf.Align, cTag, wAux, BoundaryAccessTag.ReadWrite))
-        store.AddStruct(ms.ClefName, ms.Size, ms.Align, ms.IsUnion, false, fArr) |> ignore
+        if buildErr.IsNone then
+            match validateMeasuredStruct abi ms with
+            | Error e -> buildErr <- Some e
+            | Ok () ->
+                let fArr =
+                    ms.Fields
+                    |> Array.map (fun mf ->
+                        let struct (cTag, wAux, _, _) = boundaryCarrierOfRepr mf.Repr
+                        PhgBoundaryField(mf.ClefName, mf.Offset, mf.Size, mf.Align, cTag, wAux, BoundaryAccessTag.ReadWrite))
+                store.AddStruct(ms.ClefName, ms.Size, ms.Align, ms.IsUnion, false, fArr) |> ignore
 
     // 2. Emit pure 5-primitive `.clef` source while populating `PhgBoundaryStore`
     let sb = StringBuilder(4096)
@@ -184,12 +232,7 @@ let buildAndEmit
         sb.Append($"[<{structAttr}(Size = {ms.Size}, Align = {ms.Align})>]\n") |> ignore
         sb.Append($"type {ms.ClefName} = {{\n") |> ignore
         for mf in ms.Fields do
-            let carrier, clefTy =
-                match mf.Size with
-                | 1 -> "Sint8", "sbyte"
-                | 2 -> "Sint16", "int16"
-                | 4 -> "Sint32", "int32"
-                | _ -> "Sint64", "int64"
+            let struct (_, _, carrier, clefTy) = boundaryCarrierOfRepr mf.Repr
             sb.Append($"    [<AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = {carrier})>] {mf.ClefName}: {clefTy}\n") |> ignore
         sb.Append("}\n\n") |> ignore
 
@@ -200,7 +243,6 @@ let buildAndEmit
     for kv in overlay.Functions do
         if fnSeen.Add(kv.Key) then fnOrder.Add(kv.Key)
 
-    let mutable buildErr : string option = None
     let extIdByName = Dictionary<string, int>(StringComparer.Ordinal)
     let paramNameToSlotByExt = Dictionary<int, Dictionary<string, int>>()
     let deferredFns = ResizeArray<int * FunctionOverlay>()

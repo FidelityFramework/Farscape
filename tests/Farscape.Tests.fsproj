@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Farscape.Tests</AssemblyName>
+    <Optimize>true</Optimize>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\src\Farscape\Farscape.fsproj" />
+    <ProjectReference Include="$(BAREWireProject)" />
+    <ProjectReference Include="$(FidelityPhgProject)" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <Target Name="CheckFarscapeTestsSourceContract" BeforeTargets="CoreCompile">
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(Compile.FullPath)')), '\.fbnd\b', System.Text.RegularExpressions.RegexOptions.IgnoreCase))"
+           Code="FAR001"
+           Text="Forbidden '.fbnd' reference in %(Compile.Identity): Farscape MUST emit standard .clef binding files + BAREWire interchange only (spec/ffi-boundary.md §5.3)." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(Compile.FullPath)')), '\b(FarscapeV2|Thuja|FSharpSymbol|SynExpr)\b'))"
+           Code="FAR002"
+           Text="Forbidden retired artifact token in %(Compile.Identity) (spec/ffi-boundary.md §5.3)." />
+  </Target>
+</Project>

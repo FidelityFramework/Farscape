@@ -130,21 +130,37 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
         let lines = ResizeArray<string>(rawLines.Length)
         let mutable accum = ""
         let mutable inArray = false
-        for rl in rawLines do
-            let s = stripComment rl
-            if s.Length > 0 then
-                if inArray then
-                    accum <- accum + " " + s
-                    if s.Contains("]") then
-                        lines.Add(accum)
-                        accum <- ""
-                        inArray <- false
-                elif s.Contains("=") && s.Contains("[") && not (s.Contains("]")) then
-                    accum <- s
-                    inArray <- true
+        let mutable syntaxErr : string option = None
+        for lineIdx = 0 to rawLines.Length - 1 do
+            if syntaxErr.IsNone then
+                let rl = rawLines.[lineIdx]
+                // Detect unterminated double quotes before comment stripping
+                let mutable inQ = false
+                let mutable i = 0
+                let mutable stop = false
+                while i < rl.Length && not stop do
+                    let c = rl.[i]
+                    if c = '"' then inQ <- not inQ
+                    elif c = '#' && not inQ then stop <- true
+                    i <- i + 1
+                if inQ then
+                    syntaxErr <- Some $"Malformed TOML in '{path}' at line {lineIdx + 1}: unterminated string literal"
                 else
-                    lines.Add(s)
-        if inArray && accum.Length > 0 then lines.Add(accum)
+                    let s = stripComment rl
+                    if s.Length > 0 then
+                        if inArray then
+                            accum <- accum + " " + s
+                            if s.Contains("]") then
+                                lines.Add(accum)
+                                accum <- ""
+                                inArray <- false
+                        elif s.Contains("=") && s.Contains("[") && not (s.Contains("]")) then
+                            accum <- s
+                            inArray <- true
+                        else
+                            lines.Add(s)
+        if syntaxErr.IsNone && inArray then
+            syntaxErr <- Some $"Malformed TOML in '{path}': unclosed array literal"
         let mutable moduleName = ""
         let mutable library = ""
         let mutable targetTriple = "x86_64-unknown-linux-gnu"
@@ -169,105 +185,122 @@ let parseFile (path: string) : Result<FarscapeOverlay, string> =
         let mutable curStruct : StructProbeSpec option = None
 
         for rawLine in lines do
-            let line = stripComment rawLine
-            if line.Length > 0 then
-                if line.StartsWith("[[") && line.EndsWith("]]") then
-                    curSection <- line.Substring(2, line.Length - 4).Trim()
-                    if curSection = "structs" then
-                        let sp = { CName = ""; ClefName = ""; IsUnion = false; Fields = ResizeArray() }
-                        structs.Add(sp)
-                        curStruct <- Some sp
-                elif line.StartsWith("[") && line.EndsWith("]") then
-                    curSection <- line.Substring(1, line.Length - 2).Trim()
-                    curStruct <- None
-                else
-                    let eq = line.IndexOf('=')
-                    if eq > 0 then
-                        let key = line.Substring(0, eq).Trim()
-                        let value = line.Substring(eq + 1).Trim()
-                        if curSection = "library" then
-                            match key with
-                            | "module" -> moduleName <- unquote value
-                            | "name" -> library <- unquote value
-                            | "target" -> targetTriple <- unquote value
-                            | "headers" -> for h in parseStringArray value do headers.Add(h)
-                            | "open_modules" -> for m in parseStringArray value do openModules.Add(m)
-                            | "emit_handles" -> emitHandles <- value.Equals("true", StringComparison.OrdinalIgnoreCase)
-                            | "functions" -> for f in parseStringArray value do includeFns.Add(f)
-                            | _ -> ()
-                        elif curSection = "handles" then
-                            handles.Add(key, unquote value)
-                        elif curSection = "hypotheses" then
-                            let parts = parseStringArray value
-                            if parts.Length >= 2 then
-                                hypotheses.Add(key, parts.[0], parts.[1])
-                        elif curSection = "structs" && structs.Count > 0 then
-                            let idx = structs.Count - 1
-                            let cur = structs.[idx]
-                            match key with
-                            | "c_name" -> structs.[idx] <- { cur with CName = unquote value }
-                            | "clef_name" -> structs.[idx] <- { cur with ClefName = unquote value }
-                            | "is_union" -> structs.[idx] <- { cur with IsUnion = (value.Equals("true", StringComparison.OrdinalIgnoreCase)) }
-                            | "fields" ->
-                                for fSpec in parseStringArray value do
-                                    let parts = fSpec.Split(':')
-                                    if parts.Length = 2 then cur.Fields.Add(parts.[0].Trim(), parts.[1].Trim())
-                                    else cur.Fields.Add(fSpec.Trim(), fSpec.Trim())
-                            | _ -> ()
-                        elif curSection.StartsWith("functions.", StringComparison.Ordinal) then
-                            let rest = curSection.Substring("functions.".Length)
-                            let pMarker = rest.IndexOf(".params.", StringComparison.Ordinal)
-                            if pMarker > 0 then
-                                let fnName = rest.Substring(0, pMarker)
-                                let pName = rest.Substring(pMarker + ".params.".Length)
-                                let fn = getOrAddFn fnName
-                                let curP =
-                                    match fn.Params.TryGetValue(pName) with
-                                    | true, p -> p
-                                    | false, _ -> emptyParamOverlay pName
-                                let updatedP =
-                                    match key with
-                                    | "abi" -> { curP with AbiOverride = Some (unquote value) }
-                                    | "by_ref" -> { curP with ByRefAccess = Some (unquote value) }
-                                    | "counted_by" -> { curP with CountedBy = Some (unquote value) }
-                                    | "null_terminated" -> { curP with NullTerminated = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
-                                    | "nullable" -> { curP with Nullable = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
-                                    | "callback" -> { curP with CallbackSpec = Some (unquote value) }
-                                    | "clef_type" -> { curP with ClefTypeOverride = Some (unquote value) }
-                                    | _ -> curP
-                                fn.Params.[pName] <- updatedP
-                            else
-                                let fnName = rest
-                                let fn = getOrAddFn fnName
-                                let updated =
-                                    match key with
-                                    | "clef_name" -> { fn with ClefName = Some (unquote value) }
-                                    | "ret_abi" -> { fn with RetAbiOverride = Some (unquote value) }
-                                    | "ret_clef_type" -> { fn with RetClefTypeOverride = Some (unquote value) }
-                                    | "ret_null_terminated" -> { fn with RetNullTerminated = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
-                                    | "ret_nullable" -> { fn with RetNullable = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
-                                    | "owned_return" -> { fn with OwnedReturnRelease = Some (unquote value) }
-                                    | "borrowed_from" -> { fn with BorrowedFromOwner = Some (unquote value) }
-                                    | "companion" -> { fn with CompanionFn = Some (unquote value) }
-                                    | "companion_args" -> { fn with CompanionArgs = parseStringArray value }
-                                    | "invalidated_by" -> { fn with InvalidatedBy = parseStringArray value }
-                                    | "during_call" -> { fn with DuringCall = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
-                                    | "fixed" ->
-                                        // Format: `fixed = ["4:OpaqueHandle:0"]`
-                                        for spec in parseStringArray value do
-                                            let parts = spec.Split(':')
-                                            if parts.Length >= 3 then
-                                                match Int32.TryParse(parts.[0].Trim()), Int64.TryParse(parts.[2].Trim()) with
-                                                | (true, slot), (true, v) ->
-                                                    fn.FixedSlots.Add({ CSlot = slot; Carrier = parts.[1].Trim(); Value = v })
-                                                | _ -> ()
-                                        fn
-                                    | _ -> fn
-                                functions.[fnName] <- updated
+            if syntaxErr.IsNone then
+                let line = stripComment rawLine
+                if line.Length > 0 then
+                    if line.StartsWith("[[") then
+                        if not (line.EndsWith("]]")) || line.Length <= 4 then
+                            syntaxErr <- Some $"Malformed TOML in '{path}': invalid array table header '{line}'"
+                        else
+                            curSection <- line.Substring(2, line.Length - 4).Trim()
+                            if String.IsNullOrWhiteSpace curSection then
+                                syntaxErr <- Some $"Malformed TOML in '{path}': empty array table header"
+                            elif curSection = "structs" then
+                                let sp = { CName = ""; ClefName = ""; IsUnion = false; Fields = ResizeArray() }
+                                structs.Add(sp)
+                                curStruct <- Some sp
+                    elif line.StartsWith("[") then
+                        if not (line.EndsWith("]")) || line.Length <= 2 then
+                            syntaxErr <- Some $"Malformed TOML in '{path}': invalid section header '{line}'"
+                        else
+                            curSection <- line.Substring(1, line.Length - 2).Trim()
+                            if String.IsNullOrWhiteSpace curSection then
+                                syntaxErr <- Some $"Malformed TOML in '{path}': empty section header"
+                            curStruct <- None
+                    else
+                        let eq = line.IndexOf('=')
+                        if eq <= 0 then
+                            syntaxErr <- Some $"Malformed TOML in '{path}': expected 'key = value', got '{line}'"
+                        else
+                            let key = line.Substring(0, eq).Trim()
+                            let value = line.Substring(eq + 1).Trim()
+                            if String.IsNullOrWhiteSpace key || String.IsNullOrWhiteSpace value then
+                                syntaxErr <- Some $"Malformed TOML in '{path}': empty key or value in '{line}'"
+                            elif curSection = "library" then
+                                match key with
+                                | "module" -> moduleName <- unquote value
+                                | "name" -> library <- unquote value
+                                | "target" -> targetTriple <- unquote value
+                                | "headers" -> for h in parseStringArray value do headers.Add(h)
+                                | "open_modules" -> for m in parseStringArray value do openModules.Add(m)
+                                | "emit_handles" -> emitHandles <- value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                                | "functions" -> for f in parseStringArray value do includeFns.Add(f)
+                                | _ -> ()
+                            elif curSection = "handles" then
+                                handles.Add(key, unquote value)
+                            elif curSection = "hypotheses" then
+                                let parts = parseStringArray value
+                                if parts.Length >= 2 then
+                                    hypotheses.Add(key, parts.[0], parts.[1])
+                            elif curSection = "structs" && structs.Count > 0 then
+                                let idx = structs.Count - 1
+                                let cur = structs.[idx]
+                                match key with
+                                | "c_name" -> structs.[idx] <- { cur with CName = unquote value }
+                                | "clef_name" -> structs.[idx] <- { cur with ClefName = unquote value }
+                                | "is_union" -> structs.[idx] <- { cur with IsUnion = (value.Equals("true", StringComparison.OrdinalIgnoreCase)) }
+                                | "fields" ->
+                                    for fSpec in parseStringArray value do
+                                        let parts = fSpec.Split(':')
+                                        if parts.Length = 2 then cur.Fields.Add(parts.[0].Trim(), parts.[1].Trim())
+                                        else cur.Fields.Add(fSpec.Trim(), fSpec.Trim())
+                                | _ -> ()
+                            elif curSection.StartsWith("functions.", StringComparison.Ordinal) then
+                                let rest = curSection.Substring("functions.".Length)
+                                let pMarker = rest.IndexOf(".params.", StringComparison.Ordinal)
+                                if pMarker > 0 then
+                                    let fnName = rest.Substring(0, pMarker)
+                                    let pName = rest.Substring(pMarker + ".params.".Length)
+                                    let fn = getOrAddFn fnName
+                                    let curP =
+                                        match fn.Params.TryGetValue(pName) with
+                                        | true, p -> p
+                                        | false, _ -> emptyParamOverlay pName
+                                    let updatedP =
+                                        match key with
+                                        | "abi" -> { curP with AbiOverride = Some (unquote value) }
+                                        | "by_ref" -> { curP with ByRefAccess = Some (unquote value) }
+                                        | "counted_by" -> { curP with CountedBy = Some (unquote value) }
+                                        | "null_terminated" -> { curP with NullTerminated = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
+                                        | "nullable" -> { curP with Nullable = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
+                                        | "callback" -> { curP with CallbackSpec = Some (unquote value) }
+                                        | "clef_type" -> { curP with ClefTypeOverride = Some (unquote value) }
+                                        | _ -> curP
+                                    fn.Params.[pName] <- updatedP
+                                else
+                                    let fnName = rest
+                                    let fn = getOrAddFn fnName
+                                    let updated =
+                                        match key with
+                                        | "clef_name" -> { fn with ClefName = Some (unquote value) }
+                                        | "ret_abi" -> { fn with RetAbiOverride = Some (unquote value) }
+                                        | "ret_clef_type" -> { fn with RetClefTypeOverride = Some (unquote value) }
+                                        | "ret_null_terminated" -> { fn with RetNullTerminated = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
+                                        | "ret_nullable" -> { fn with RetNullable = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
+                                        | "owned_return" -> { fn with OwnedReturnRelease = Some (unquote value) }
+                                        | "borrowed_from" -> { fn with BorrowedFromOwner = Some (unquote value) }
+                                        | "companion" -> { fn with CompanionFn = Some (unquote value) }
+                                        | "companion_args" -> { fn with CompanionArgs = parseStringArray value }
+                                        | "invalidated_by" -> { fn with InvalidatedBy = parseStringArray value }
+                                        | "during_call" -> { fn with DuringCall = value.Equals("true", StringComparison.OrdinalIgnoreCase) }
+                                        | "fixed" ->
+                                            // Format: `fixed = ["4:OpaqueHandle:0"]`
+                                            for spec in parseStringArray value do
+                                                let parts = spec.Split(':')
+                                                if parts.Length >= 3 then
+                                                    match Int32.TryParse(parts.[0].Trim()), Int64.TryParse(parts.[2].Trim()) with
+                                                    | (true, slot), (true, v) ->
+                                                        fn.FixedSlots.Add({ CSlot = slot; Carrier = parts.[1].Trim(); Value = v })
+                                                    | _ -> ()
+                                            fn
+                                        | _ -> fn
+                                    functions.[fnName] <- updated
 
-        if String.IsNullOrWhiteSpace moduleName || String.IsNullOrWhiteSpace library || headers.Count = 0 then
+        match syntaxErr with
+        | Some e -> Error e
+        | None when String.IsNullOrWhiteSpace moduleName || String.IsNullOrWhiteSpace library || headers.Count = 0 ->
             Error $"Overlay '{path}' must specify [library] module, name, and headers"
-        else
+        | None ->
             Ok {
                 ModuleName = moduleName
                 Library = library
