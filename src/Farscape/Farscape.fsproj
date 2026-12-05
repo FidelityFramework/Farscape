@@ -12,7 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(BAREWireProject)" />
-    <ProjectReference Include="$(FidelityPsgProject)" />
+    <ProjectReference Include="$(FidelityPhgProject)" />
     <Compile Include="Overlay.fs" />
     <Compile Include="HeaderIngest.fs" />
     <Compile Include="ContractBuilder.fs" />

@@ -14,6 +14,6 @@
     <NuGetAudit>false</NuGetAudit>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <BAREWireProject Condition="'$(BAREWireProject)' == ''">$(MSBuildThisFileDirectory)../BAREWire/src/BAREWire.fsproj</BAREWireProject>
-    <FidelityPsgProject Condition="'$(FidelityPsgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PSG/src/Fidelity.PSG/Fidelity.PSG.fsproj</FidelityPsgProject>
+    <FidelityPhgProject Condition="'$(FidelityPhgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fsproj</FidelityPhgProject>
   </PropertyGroup>
 </Project>
