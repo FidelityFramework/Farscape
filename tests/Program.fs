@@ -700,6 +700,11 @@ let main _ =
             ("pinvoke", "[<" + "Dll" + "Import(\"c\")>] extern int abs(int x)")
             ("quotation", "let q = " + "<" + "@ 1 + 1 @" + ">")
             ("expr type", "let e : " + "Ex" + "pr<int> = NativeDefault.zeroed ()")
+            ("ntu width byte", "let buf : byte array = NativeDefault.zeroed ()")
+            ("ntu width uint", "let x : uint = 0")
+            ("ntu width uint64", "let x : uint64 = 0")
+            ("ntu width int32", "let x : int32 = 0")
+            ("ntu width float32", "let x : float32 = 0.0")
         |]
         let mutable err : string option = None
         for (label, sample) in forbiddenSamples do
@@ -710,7 +715,7 @@ let main _ =
         match err with
         | Some e -> Error e
         | None ->
-            let clean = "module Clean\n[<FidelityExtern(\"c\", \"qsort\")>]\nlet c_qsort (cb: FnPtr<CHandle<unit> -> int>) : unit = NativeDefault.zeroed ()\n"
+            let clean = "module Clean\n[<FidelityExtern(\"c\", \"qsort\")>]\nlet c_qsort ([<ByRef(ReadWrite); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] n: int) (cb: FnPtr<CHandle<unit> -> int>) : unit = NativeDefault.zeroed ()\n"
             ContractBuilder.lintClefSurface clean)
 
     printfn "\n=== Farscape.Tests Summary: %d passed, %d failed (total %d) ===" passed failed (passed + failed)

@@ -44,7 +44,61 @@ let private containsAtWordBoundary (src: string) (tok: string) : bool =
             else startIdx <- idx + 1
     found
 
-/// Hard fail-closed surface linter: refuses any `.clef` output containing legacy pointer/quotation/dlsym/sidecar vestiges.
+let private forbiddenWidthTypeTokens = [|
+    "int8"; "uint8"; "byte"; "sbyte"
+    "int16"; "uint16"; "int32"; "uint32"; "int64"; "uint64"
+    "uint"; "float32"; "float64"; "single"; "double"
+|]
+
+let private containsExactWord (src: string) (word: string) : bool =
+    let mutable found = false
+    let mutable startIdx = 0
+    while not found && startIdx < src.Length do
+        let idx = src.IndexOf(word, startIdx, StringComparison.Ordinal)
+        if idx < 0 then
+            startIdx <- src.Length
+        else
+            let prevIsIdent = idx > 0 && (Char.IsLetterOrDigit(src.[idx - 1]) || src.[idx - 1] = '_')
+            let endIdx = idx + word.Length
+            let nextIsIdent = endIdx < src.Length && (Char.IsLetterOrDigit(src.[endIdx]) || src.[endIdx] = '_')
+            if not prevIsIdent && not nextIsIdent then found <- true
+            else startIdx <- idx + 1
+    found
+
+/// Strip `//...` comments, string literals, and `[<...>]` attributes so pure-NTU type lint only inspects Clef type/value syntax.
+let private stripCommentsAndAttrs (src: string) : string =
+    let sb = StringBuilder(src.Length)
+    let mutable i = 0
+    let mutable attrDepth = 0
+    let mutable inStr = false
+    while i < src.Length do
+        let c = src.[i]
+        if inStr then
+            if c = '\\' && i + 1 < src.Length then i <- i + 2
+            elif c = '"' then inStr <- false; i <- i + 1
+            else i <- i + 1
+        elif attrDepth > 0 then
+            if c = '>' && i + 1 < src.Length && src.[i + 1] = ']' then
+                attrDepth <- attrDepth - 1
+                sb.Append(' ') |> ignore
+                i <- i + 2
+            else i <- i + 1
+        elif c = '/' && i + 1 < src.Length && src.[i + 1] = '/' then
+            while i < src.Length && src.[i] <> '\n' do i <- i + 1
+        elif c = '"' then
+            inStr <- true
+            sb.Append(' ') |> ignore
+            i <- i + 1
+        elif c = '[' && i + 1 < src.Length && src.[i + 1] = '<' then
+            attrDepth <- attrDepth + 1
+            sb.Append(' ') |> ignore
+            i <- i + 2
+        else
+            sb.Append(c) |> ignore
+            i <- i + 1
+    sb.ToString()
+
+/// Hard fail-closed surface linter: refuses any `.clef` output containing legacy pointer/quotation/dlsym/sidecar/width-type vestiges.
 let lintClefSurface (clefSource: string) : Result<unit, string> =
     let mutable violation : string option = None
     for tok in forbiddenTokens do
@@ -56,6 +110,11 @@ let lintClefSurface (clefSource: string) : Result<unit, string> =
     for tok in forbiddenCaseInsensitiveTokens do
         if violation.IsNone && clefSource.Contains(tok, StringComparison.OrdinalIgnoreCase) then
             violation <- Some $"Farscape lint violation: forbidden token '{tok}' found in generated .clef surface"
+    if violation.IsNone then
+        let codeOnly = stripCommentsAndAttrs clefSource
+        for w in forbiddenWidthTypeTokens do
+            if violation.IsNone && containsExactWord codeOnly w then
+                violation <- Some $"Farscape lint violation (CCS8706): forbidden width-named type '{w}' found in generated .clef surface"
     match violation with
     | Some e -> Error e
     | None -> Ok ()
@@ -124,7 +183,7 @@ let private classifyCType
     elif d = "unsigned long" || d = "unsigned long int" || d = "unsigned long long" || d = "unsigned long long int" || d = "size_t" || d = "uint64_t" || d = "__uint64_t" || d = "uintptr_t" || d = "sqlite3_uint64" then
         struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, Some "Uint64", "int")
     elif d = "float" then
-        struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, Some "Float32", "float32")
+        struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, Some "Float32", "float")
     elif d = "double" then
         struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64, Some "Float64", "float")
     else
@@ -168,21 +227,21 @@ type GeneratedOutput = {
     StructCount: int
 }
 
-/// Map a BAREWire hardware `Repr` into `(BoundaryCarrierTag, WidthOrAux, clefCarrierAttr, clefFieldType)`.
+/// Map a BAREWire hardware `Repr` into `(BoundaryCarrierTag, WidthOrAux, clefCarrierAttr, clefFieldType)` (pure NTU field types!).
 let private boundaryCarrierOfRepr (repr: Repr) : struct (byte * int * string * string) =
-    if repr = Repr.I8 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, "Sint8", "sbyte")
-    elif repr = Repr.I16 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, "Sint16", "int16")
-    elif repr = Repr.I32 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, "Sint32", "int32")
-    elif repr = Repr.I64 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64, "Sint64", "int64")
-    elif repr = Repr.U8 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W8, "Uint8", "byte")
-    elif repr = Repr.U16 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W16, "Uint16", "uint16")
-    elif repr = Repr.U32 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W32, "Uint32", "uint32")
-    elif repr = Repr.U64 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "uint64")
-    elif repr = Repr.F32 then struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, "Float32", "float32")
+    if repr = Repr.I8 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W8, "Sint8", "int")
+    elif repr = Repr.I16 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W16, "Sint16", "int")
+    elif repr = Repr.I32 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W32, "Sint32", "int")
+    elif repr = Repr.I64 then struct (BoundaryCarrierTag.Sint, int BoundaryWidthTag.W64, "Sint64", "int")
+    elif repr = Repr.U8 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W8, "Uint8", "int")
+    elif repr = Repr.U16 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W16, "Uint16", "int")
+    elif repr = Repr.U32 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W32, "Uint32", "int")
+    elif repr = Repr.U64 then struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "int")
+    elif repr = Repr.F32 then struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W32, "Float32", "float")
     elif repr = Repr.F64 then struct (BoundaryCarrierTag.Float, int BoundaryWidthTag.W64, "Float64", "float")
     elif repr = Repr.Bool then struct (BoundaryCarrierTag.Bool, 0, "Bool", "bool")
     elif repr = Repr.Pointer then struct (BoundaryCarrierTag.OpaqueHandle, 0, "OpaqueHandle", "option<CHandle<unit>>")
-    else struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "uint64")
+    else struct (BoundaryCarrierTag.Uint, int BoundaryWidthTag.W64, "Uint64", "int")
 
 /// Build and validate `PhgBoundaryStore` (Rocq `boundary_store_well_formed` + `struct_layout_wf` +
 /// BAREWire wire interchange round-trip) and emit a single clean pure 5-primitive `.clef` file!

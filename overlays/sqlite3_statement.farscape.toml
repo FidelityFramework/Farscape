@@ -42,7 +42,7 @@ fixed = ["4:OpaqueHandle:0"]
 
 [functions.sqlite3_prepare_v2.params.zSql]
 counted_by = "nByte"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_prepare_v2.params.ppStmt]
 by_ref = "WriteOnly"
@@ -53,7 +53,7 @@ fixed = ["5:OpaqueHandle:0"]
 
 [functions.sqlite3_prepare_v3.params.zSql]
 counted_by = "nByte"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_prepare_v3.params.ppStmt]
 by_ref = "WriteOnly"
@@ -64,20 +64,20 @@ fixed = ["4:OpaqueHandle:-1"]
 
 [functions.sqlite3_bind_blob.params.arg2]
 counted_by = "n"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_bind_text]
 fixed = ["4:OpaqueHandle:-1"]
 
 [functions.sqlite3_bind_text.params.arg2]
 counted_by = "arg3"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_column_name]
 borrowed_from = "arg0"
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 invalidated_by = ["sqlite3_finalize"]
 
 [functions.sqlite3_column_blob]
@@ -86,7 +86,7 @@ companion = "sqlite3_column_bytes"
 companion_args = ["arg0", "iCol"]
 invalidated_by = ["sqlite3_step", "sqlite3_reset", "sqlite3_finalize"]
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.sqlite3_column_text]
 borrowed_from = "arg0"
@@ -94,4 +94,4 @@ companion = "sqlite3_column_bytes"
 companion_args = ["arg0", "iCol"]
 invalidated_by = ["sqlite3_step", "sqlite3_reset", "sqlite3_finalize"]
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"

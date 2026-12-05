@@ -40,7 +40,7 @@ fixed = ["4:OpaqueHandle:0"]
 
 [functions.sqlite3_prepare_v2.params.zSql]
 counted_by = "nByte"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_prepare_v2.params.ppStmt]
 by_ref = "WriteOnly"
@@ -52,4 +52,4 @@ companion = "sqlite3_column_bytes"
 companion_args = ["arg0", "iCol"]
 invalidated_by = ["sqlite3_step", "sqlite3_finalize"]
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"

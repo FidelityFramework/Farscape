@@ -61,29 +61,29 @@ borrowed_from = "arg0"
 companion = "sqlite3_value_bytes"
 companion_args = ["arg0"]
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.sqlite3_value_text]
 borrowed_from = "arg0"
 companion = "sqlite3_value_bytes"
 companion_args = ["arg0"]
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.sqlite3_result_blob]
 fixed = ["3:OpaqueHandle:-1"]
 
 [functions.sqlite3_result_blob.params.arg1]
 counted_by = "arg2"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_result_text]
 fixed = ["3:OpaqueHandle:-1"]
 
 [functions.sqlite3_result_text.params.arg1]
 counted_by = "arg2"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"
 
 [functions.sqlite3_result_error.params.arg1]
 counted_by = "arg2"
-clef_type = "ReadOnlyView<byte>"
+clef_type = "ReadOnlyView<int>"

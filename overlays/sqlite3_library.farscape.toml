@@ -19,14 +19,14 @@ functions = [
 [functions.sqlite3_libversion]
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.sqlite3_sourceid]
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.sqlite3_errstr]
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"

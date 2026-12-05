@@ -58,5 +58,5 @@ clef_type = "option<CHandle<unit>>"
 borrowed_from = "arg0"
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 invalidated_by = ["sqlite3_close_v2"]

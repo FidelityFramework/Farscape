@@ -13,7 +13,8 @@ functions = [
 
 [functions.pthread_create.params.__newthread]
 by_ref = "WriteOnly"
-clef_type = "uint64 array"
+abi = "Uint64"
+clef_type = "int array"
 
 [functions.pthread_create.params.__attr]
 nullable = true

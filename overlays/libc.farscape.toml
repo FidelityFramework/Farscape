@@ -22,23 +22,29 @@ clef_name = "c_memcmp"
 
 [functions.memcmp.params.__s1]
 counted_by = "__n"
-clef_type = "byte array"
+by_ref = "ReadOnly"
+abi = "Uint8"
+clef_type = "int array"
 
 [functions.memcmp.params.__s2]
 counted_by = "__n"
-clef_type = "byte array"
+by_ref = "ReadOnly"
+abi = "Uint8"
+clef_type = "int array"
 
 [functions.getenv]
 clef_name = "c_getenv"
 ret_null_terminated = true
 ret_nullable = true
-ret_clef_type = "option<ReadOnlyView<byte>>"
+ret_clef_type = "option<ReadOnlyView<int>>"
 
 [functions.qsort]
 clef_name = "c_qsort"
 
 [functions.qsort.params.__base]
-clef_type = "byte array"
+by_ref = "ReadWrite"
+abi = "Uint8"
+clef_type = "int array"
 
 [functions.qsort.params.__compar]
 callback = "OpaqueHandle, OpaqueHandle, Ret = Sint32"
@@ -48,10 +54,10 @@ clef_type = "FnPtr<CHandle<unit> -> CHandle<unit> -> int>"
 clef_name = "c_free"
 
 [functions.free.params.__ptr]
-clef_type = "CHandle<byte>"
+clef_type = "CHandle<unit>"
 
 [functions.strdup]
 clef_name = "c_strdup"
 owned_return = "c_free"
 ret_nullable = true
-ret_clef_type = "option<CHandle<byte>>"
+ret_clef_type = "option<CHandle<unit>>"
