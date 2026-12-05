@@ -3,7 +3,7 @@
 - **Repository Role:** PHG-native C header ingestion and binding generator emitting standard `.clef` binding files and BAREWire binary interchange descriptors.
 - **Authoritative Spec Chapters (under $SpecRoot):** `spec/ffi-boundary.md` (§5.3 generated binding structure), `spec/barewire-representation.md`, `spec/access-kinds.md`
 - **Backing ClefSpec Rocq Proofs:** `ClefSpec.Boundary.FarscapeBoundary`, `ClefSpec.Boundary.BareWireCodec`, `ClefSpec.EndToEnd.WorkspaceBridge`
-- **Repo-Specific Invariants:** Outputs standard `.clef` binding files + BAREWire interchange descriptors ONLY. `.fbnd` sidecar files or CLI formats are unconditionally forbidden (`spec/ffi-boundary.md` §5.3, `SpecChecks.fs` `DotFbnd`). Zero raw `nativeptr`/`voidptr`/`Ptr<T>` in generated Clef.
+- **Repo-Specific Invariants:** Enforced mechanically by `CheckFarscapeSourceContract` (`FAR001`–`FAR002` in `Farscape.fsproj`) and `extraction-drift-gate` (`sourceHygiene`). Outputs standard `.clef` binding files + BAREWire interchange descriptors ONLY. `.fbnd` sidecar files or CLI formats are unconditionally forbidden (`spec/ffi-boundary.md` §5.3, `SpecChecks.fs` `DotFbnd`). Zero raw `nativeptr`/`voidptr`/`Ptr<T>` in generated Clef.
 - **Mandatory Verification:** `& "$SpecRoot\build.ps1" ci`, `dotnet build Farscape.slnx -c Release`, and `& "$SpecRoot\build.ps1" runners run --name clef-arena-compiler-suite`
 
 ## Anti-Drift & Spec-Immutability Contract (Mandatory)
@@ -23,7 +23,7 @@ Never assume `../clef-lang-spec` exists — inside a detached or nested git work
 1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
 2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
    ```powershell
-   $common = git rev-parse --path-format=absolute --git-common-dir
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
    $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
    ```
 3. Environment override: `$env:CLEF_SPEC_ROOT`
