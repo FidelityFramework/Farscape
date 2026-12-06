@@ -1,0 +1,26 @@
+# Pure-NTU Clef Farscape.Jsir standalone test suite manifest
+# Compiles to a native zero-.NET executable verifying JSIR ingestion, monotonic fixpoint
+# saturation, Tier 0-3 witnessing, AccessLattice enforcement, Xantham.TypeScript.Wire
+# cross-checking, .clef binding emission, and BAREWire witness descriptor round-trips.
+
+[package]
+name = "Farscape.Jsir.Tests"
+version = "0.2.0"
+description = "Pure-NTU Clef native verification suite for Farscape.Jsir."
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+BAREWire.Clef = { path = "../../BAREWire/clef/BAREWire.Clef.fidproj" }
+Farscape.Jsir = { path = "./Farscape.Jsir.fidproj" }
+
+[build]
+output = "farscape_jsir_tests"
+output_kind = "executable"
+sources = [
+    "Farscape.Jsir.Tests.clef"
+]
