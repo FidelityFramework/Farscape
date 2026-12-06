@@ -749,6 +749,7 @@ let main _ =
             ("ntu width uint64", "let x : uint64 = 0")
             ("ntu width int32", "let x : int32 = 0")
             ("ntu width float32", "let x : float32 = 0.0")
+            ("placeholder zeroed", "val f () : int = NativeDefault.zeroed ()")
         |]
         let mutable err : string option = None
         for (label, sample) in forbiddenSamples do
@@ -759,7 +760,7 @@ let main _ =
         match err with
         | Some e -> Error e
         | None ->
-            let clean = "module Clean\n[<FidelityExtern(\"c\", \"qsort\")>]\nlet c_qsort ([<ByRef(ReadWrite); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] n: int) (cb: FnPtr<CHandle<unit> -> int>) : unit = NativeDefault.zeroed ()\n"
+            let clean = "module Clean\n[<FidelityExtern(\"c\", \"qsort\")>]\nval c_qsort ([<ByRef(ReadWrite); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] n: int) (cb: FnPtr<CHandle<unit> -> int>) : unit\n"
             ContractBuilder.lintClefSurface clean)
 
     // -------------------------------------------------------------------------

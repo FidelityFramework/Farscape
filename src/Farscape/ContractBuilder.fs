@@ -19,6 +19,7 @@ let private forbiddenTokens = [|
     "DllImport"
     "<@"
     "Expr<"
+    "NativeDefault.zeroed"
 |]
 
 /// Forbidden identifier-boundary tokens (must not match legitimate `FnPtr<...>` / `FnPtr.*`).
@@ -666,7 +667,7 @@ let buildAndEmit
                     | None -> ()
 
                     let paramStr = if clefParamTexts.Count = 0 then "()" else String.Join(" ", clefParamTexts)
-                    sb.Append($"let {clefName} {paramStr} : {retClefTy} = NativeDefault.zeroed ()\n\n") |> ignore
+                    sb.Append($"val {clefName} {paramStr} : {retClefTy}\n\n") |> ignore
 
     // 3. Pass 2 cross-extern resolution on `PhgBoundaryStore`
     for (extId, ov) in deferredFns do

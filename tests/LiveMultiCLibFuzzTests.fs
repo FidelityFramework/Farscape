@@ -350,7 +350,7 @@ let private libcFuzzApp = """module FarscapeLibcFuzz
 open Farscape.Generated.Libc
 
 [<FidelityExtern("c", "memcmp", Ret = Sint32)>]
-let c_memcmp_h (a: CHandle<unit>) (b: CHandle<unit>) ([<Abi(Uint64)>] n: int) : int = NativeDefault.zeroed ()
+val c_memcmp_h (a: CHandle<unit>) (b: CHandle<unit>) ([<Abi(Uint64)>] n: int) : int
 
 let nextRng (s: int) : int =
     ((s * 1103515245) + 12345) &&& 0x7FFFFFFF
