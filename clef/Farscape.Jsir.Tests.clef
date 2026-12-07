@@ -559,6 +559,106 @@ let testClassificationMatrix (stats: int array) : unit =
     verify stats "matrix.16384Tier0Soundness" allTier0Sound
     verify stats "matrix.nestedOptionElisionVsRetain" allNestedOptOk
 
+// ===========================================================================
+// 9. Interfaces, Properties, Globals, Callbacks, Overrides & Host Bridge
+// ===========================================================================
+let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
+    let dtsText = catLines [|
+        "interface Document {"
+        "  createElement(tag: string): Element;"
+        "  createTextNode(data: string): Text;"
+        "  getElementById(id: string): Element | null;"
+        "}"
+        "interface Element {"
+        "  readonly tagName: string;"
+        "  className: string;"
+        "  setAttribute(name: string, value: string): void;"
+        "  addEventListener(evType: string, listener: (ev: Event) => void): void;"
+        "}"
+        "interface Text {"
+        "  data: string;"
+        "}"
+        "interface Event {"
+        "  readonly eventType: string;"
+        "}"
+        "declare var document: Document;"
+        "export declare function asNode(el: Element): Node;"
+    |]
+    let mlir = catLines [|
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"asNode\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    \"jsir.return_statement\"(%arg0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    |]
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+
+    verify stats "iface.count4" (dm.IfaceCount = 4)
+    verify stats "iface.fnCount13" (dm.FnCount = 13)
+
+    let ovNames = [| "Document_createElement"; "Document_createTextNode"; "Document_getElementById"; "Element_get_tagName"; "Element_addEventListener"; "document" |]
+    let ovTiers = [| TIER_1_GUARDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED |]
+    let ovRo    = [| 0; 0; 1; 1; 0; 1 |]
+    let ovRat   = [|
+        "W3C DOM createElement throws InvalidCharacterError on malformed tag"
+        "W3C DOM createTextNode is total and non-throwing"
+        "W3C DOM getElementById returns Element | null, never undefined"
+        "W3C DOM Element.tagName is readonly and non-throwing"
+        "W3C DOM addEventListener registers callback without throwing"
+        "Browser global document singleton"
+    |]
+    let ov : JsirOverrides = {
+        Count = 6
+        FnNames = ovNames
+        ForcedTier = ovTiers
+        ForcedReadOnly = ovRo
+        Rationale = ovRat
+    }
+    let res = crossCheckAndEmitWithOverrides "Host.Dom" "dom" dm jm sat ov
+    let bridgeJs = emitHostBridgeJs "dom" dm
+
+    verify stats "iface.emitsNominalTags" (strContains res.ClefSource "type Document = | Document" && strContains res.ClefSource "type Element = | Element" && strContains res.ClefSource "type Text = | Text" && strContains res.ClefSource "type Event = | Event")
+    verify stats "iface.createElementTier1Result" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createElement\", Tier = 1)>]" && strContains res.ClefSource "val Document_createElement (self: JsRef<Document>) (tag: string) : Result<JsRef<Element>, JsValue>")
+    verify stats "iface.createTextNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createTextNode\", Tier = 0)>]" && strContains res.ClefSource "val Document_createTextNode (self: JsRef<Document>) (data: string) : JsRef<Text>")
+    verify stats "iface.getElementByIdElidedOpt" (strContains res.ClefSource "val Document_getElementById ([<ReadOnly>] self: JsRef<Document>) ([<ReadOnly>] id: string) : option<JsRef<Element>>")
+    verify stats "iface.readonlyGetterNoSetter" (strContains res.ClefSource "val Element_get_tagName ([<ReadOnly>] self: JsRef<Element>) : string" && not (strContains res.ClefSource "Element_set_tagName"))
+    verify stats "iface.mutablePropGetterAndSetter" (strContains res.ClefSource "val Element_get_className" && strContains res.ClefSource "val Element_set_className")
+    verify stats "iface.callbackParamType" (strContains res.ClefSource "(listener: (JsRef<Event> -> unit))")
+    verify stats "iface.bodylessGlobalVal" (strContains res.ClefSource "val document : JsRef<Document>")
+    verify stats "iface.overrideDocumented" (strContains res.ClefSource "// Override: W3C DOM createTextNode is total and non-throwing")
+    verify stats "iface.realJsirAsNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"asNode\", Tier = 0)>]" && strContains res.ClefSource "val asNode ([<ReadOnly>] el: JsRef<Element>) : JsRef<Node>")
+    verify stats "bridge.emitsGlobalGetter" (strContains bridgeJs "Object.defineProperty(host, \"document\"")
+    verify stats "bridge.emitsMethodForward" (strContains bridgeJs "host[\"Document_createElement\"] = (self, ...args) => self[\"createElement\"](...args);")
+    verify stats "bridge.emitsPropGetSet" (strContains bridgeJs "host[\"Text_get_data\"] = (self) => self[\"data\"];" && strContains bridgeJs "host[\"Text_set_data\"] = (self, value) => { self[\"data\"] = value; };")
+
+    // Adversarial: an override MUST NEVER silence a Tier-2 JSIR contradiction!
+    let lieMlir = catLines [|
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"badHost\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.string_literal\"() <{value = \"boom\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    |]
+    let lieJm = ingestJsirMlir lieMlir
+    let lieSat = saturateJsir lieJm
+    let lieDm = parseDtsDeclarations "export declare function badHost(): number;"
+    let lieOv : JsirOverrides = {
+        Count = 1
+        FnNames = [| "badHost" |]
+        ForcedTier = [| TIER_0_ELIDED |]
+        ForcedReadOnly = [| 1 |]
+        Rationale = [| "attempted unsafe override of Tier-2 contradiction" |]
+    }
+    let lieRes = crossCheckAndEmitWithOverrides "Host.Lie" "lie" lieDm lieJm lieSat lieOv
+    verify stats "override.neverSilencesTier2" (lieRes.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP && lieRes.DiagCount = 1 && strContains lieRes.ClefSource "Result<int, JsValue>")
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     let stats : int array = Array.zeroCreate 2
@@ -570,6 +670,7 @@ let main (argv: string array) : int =
     testPresenceDetection stats
     testBareWitnessRoundTrip stats
     testClassificationMatrix stats
+    testInterfacesCallbacksOverridesAndBridge stats
     Console.writeln
         (String.concat2
             (String.concat2 "Farscape.Jsir.Tests: passed=" (Format.int stats.[0]))
