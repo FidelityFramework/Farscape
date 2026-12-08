@@ -311,10 +311,10 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
     let src = String.toBytes mlirText
     let n = src.Length
 
-    let maxFns = 256
-    let maxCalls = 1024
+    let maxFns = 4096
+    let maxCalls = 16384
     let maxSsa = 512
-    let namePool : int array = Array.zeroCreate (n + 1024)
+    let namePool : int array = Array.zeroCreate (n + 16384)
     let namePoolPos : int array = Array.zeroCreate 1
 
     let fnNameOff : int array = Array.zeroCreate maxFns

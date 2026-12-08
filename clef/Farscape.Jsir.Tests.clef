@@ -147,6 +147,7 @@ let testTier1GuardedBoundary (stats: int array) : unit =
     verify stats "tier1.fetchAsyncFacts" (sat.SatFacts.[1] = FACT_REJECTS)
     verify stats "tier1.fetchAsyncNoFalseEscape" ((sat.SatFacts.[1] &&& FACT_DYNAMIC_ESCAPE) = 0)
     verify stats "tier1.fetchAsyncTier1" (res.WitnessTiers.[1] = TIER_1_GUARDED)
+    verify stats "tier1.fetchAsyncEmitsAsyncAttr" (strContains res.ClefSource "[<JsExtern(\"host_mod\", \"fetchAsync\", Tier = 1, Async = true)>]")
     verify stats "tier1.fetchAsyncResultSig" (strContains res.ClefSource "val fetchAsync ([<ReadOnly>] url: string) : Result<string, JsValue>")
 
     verify stats "tier1.optLabelTier1" (res.WitnessTiers.[2] = TIER_1_GUARDED)
@@ -659,6 +660,75 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
     let lieRes = crossCheckAndEmitWithOverrides "Host.Lie" "lie" lieDm lieJm lieSat lieOv
     verify stats "override.neverSilencesTier2" (lieRes.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP && lieRes.DiagCount = 1 && strContains lieRes.ClefSource "Result<int, JsValue>")
 
+// ===========================================================================
+// 10. Host Bridge Real JS Names (Overloads, Keyword Escapes, Ctors, Statics)
+// ===========================================================================
+let testHostBridgeRealJsNames (stats: int array) : unit =
+    let dtsText = catLines [|
+        "interface KV {"
+        "  get(key: string): string;"
+        "  get_2(key: string, opts: string): string;"
+        "  list_(): string;"
+        "  list__2(prefix: string): string;"
+        "  readonly type_: string;"
+        "}"
+        "export declare function createHeaders(init: unknown): unknown;"
+        "export declare function Response_static_json(data: unknown): unknown;"
+    |]
+    let dm = parseDtsDeclarations dtsText
+    let bridgeJs = emitHostBridgeJs "cloudflare:workers" dm
+    verify stats "bridge.overloadStripped" (strContains bridgeJs "host[\"KV_get_2\"] = (self, ...args) => self[\"get\"](...args);")
+    verify stats "bridge.keywordEscapeMethod" (strContains bridgeJs "host[\"KV_list_\"] = (self, ...args) => self[\"list\"](...args);")
+    verify stats "bridge.keywordEscapeOverload" (strContains bridgeJs "host[\"KV_list__2\"] = (self, ...args) => self[\"list\"](...args);")
+    verify stats "bridge.keywordEscapeGetter" (strContains bridgeJs "host[\"KV_get_type_\"] = (self) => self[\"type\"];")
+    verify stats "bridge.createCtorFallback" (strContains bridgeJs "host[\"createHeaders\"] = (...args) => (typeof env[\"createHeaders\"] === \"function\" ? env[\"createHeaders\"](...args) : new env[\"Headers\"](...args));")
+    verify stats "bridge.staticMethod" (strContains bridgeJs "host[\"Response_static_json\"] = (...args) => env[\"Response\"][\"json\"](...args);")
+
+    // Witness-aware bridge wraps ABS_PRESENCE_UNION in __inPresence(...) and ABS_NESTED_OPT in __inOptNull(...)
+    let presMlir = catLines [|
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"createThing\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.string_literal\"() <{value = \"binding\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.binary_expression\"(%0, %arg0) <{operator_ = \"in\"}> : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"getNullThing\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    |]
+    let presJm = ingestJsirMlir presMlir
+    let presSat = saturateJsir presJm
+    let presDm = parseDtsDeclarations (catLines [|
+        "export declare function createThing(opts: unknown): Thing;"
+        "export declare function getNullThing(): Thing;"
+    |])
+    let presRes = crossCheckAndEmit "Host.Pres" "pres" presDm presJm presSat
+    let presBridge = emitHostBridgeJsWithWitness "pres" presDm presRes
+    verify stats "bridge.witnessPresenceWrap" (strContains presBridge "__inPresence((typeof env[\"createThing\"] === \"function\"")
+    verify stats "bridge.nestedOptDelegatedToJsir" (strContains presBridge "host[\"getNullThing\"] = (...args) => env[\"getNullThing\"](...args);")
+
+    // Schema-directed narrowers (`narrow_<Iface>`) + option-bag builders (`build_<Iface>`)
+    let buildDts = catLines [|
+        "interface ResponseInit {"
+        "  readonly status?: number;"
+        "  readonly type_?: string;"
+        "}"
+        "export declare function build_ResponseInit(status?: number, type_?: string): ResponseInit;"
+    |]
+    let bDm = parseDtsDeclarations buildDts
+    let bJm = ingestJsirMlir "module { }"
+    let bSat = saturateJsir bJm
+    let bRes = crossCheckAndEmit "Host.Build" "cloudflare:workers" bDm bJm bSat
+    let bBridge = emitHostBridgeJsWithWitness "cloudflare:workers" bDm bRes
+    verify stats "narrow.clefDecl" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"narrow_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val narrow_ResponseInit (value: JsValue) : Result<JsRef<ResponseInit>, JsValue>")
+    verify stats "narrow.bridgeGuard" (strContains bBridge "host[\"narrow_ResponseInit\"] = (v) =>" && strContains bBridge "narrow_ResponseInit: expected ResponseInit")
+    verify stats "builder.tier0Direct" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"build_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val build_ResponseInit ([<ReadOnly>] status: option<int>) ([<ReadOnly>] type_: option<string>) : JsRef<ResponseInit>")
+    verify stats "builder.bridgeObjLiteral" (strContains bBridge "host[\"build_ResponseInit\"] = (...args) => { const o = {};" && strContains bBridge "o[\"status\"] = v;" && strContains bBridge "o[\"type\"] = v;")
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     let stats : int array = Array.zeroCreate 2
@@ -671,6 +741,7 @@ let main (argv: string array) : int =
     testBareWitnessRoundTrip stats
     testClassificationMatrix stats
     testInterfacesCallbacksOverridesAndBridge stats
+    testHostBridgeRealJsNames stats
     Console.writeln
         (String.concat2
             (String.concat2 "Farscape.Jsir.Tests: passed=" (Format.int stats.[0]))

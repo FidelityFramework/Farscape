@@ -239,7 +239,7 @@ let rec parseTsTypeExpr (src: int array) (s0: int) (e0: int) : string * int =
             let c = if atEnd then 0 else src.[pi]
             if not atEnd then
                 if c = 60 || c = 123 || c = 40 then depth <- depth + 1
-                elif c = 62 || c = 125 || c = 41 then depth <- depth - 1
+                elif (c = 62 && not (pi > curS + 1 && src.[pi - 1] = 61)) || c = 125 || c = 41 then depth <- depth - 1
             if atEnd || (c = 44 && depth = 0) then
                 let (ps0, pe0) = trimBounds src pStart pi
                 if pe0 > ps0 then
@@ -354,7 +354,7 @@ let appendDtsParamList
         let c = if atEnd then 0 else src.[pi]
         if not atEnd then
             if c = 60 || c = 123 || c = 40 then depth <- depth + 1
-            elif c = 62 || c = 125 || c = 41 then depth <- depth - 1
+            elif (c = 62 && not (pi > lp + 1 && src.[pi - 1] = 61)) || c = 125 || c = 41 then depth <- depth - 1
         if atEnd || (c = 44 && depth = 0) then // ','
             let (ps0, pe0) = trimBounds src pStart pi
             let pc = paramCntRef.[0]
@@ -412,10 +412,10 @@ let parseDtsDeclarations (dtsText: string) : DtsModule =
     let src = String.toBytes dtsText
     let n = src.Length
 
-    let maxFns = 256
-    let maxParams = 1024
-    let maxIfaces = 64
-    let namePool : int array = Array.zeroCreate (n * 4 + 4096)
+    let maxFns = 8192
+    let maxParams = 32768
+    let maxIfaces = 2048
+    let namePool : int array = Array.zeroCreate (n * 4 + 65536)
     let namePoolPos : int array = Array.zeroCreate 1
 
     let fnNameOff : int array = Array.zeroCreate maxFns
@@ -819,6 +819,13 @@ let findOverrideIdx (ov: JsirOverrides) (fnName: string) : int =
         i <- i + 1
     found
 
+/// True when a normalized free-function name has the shape `build_<Iface>` (pure JS option-bag builder).
+let isBuildObjName (pool: int array) (off: int) (len: int) : bool =
+    require (off >= 0 && len >= 0 && off + len <= pool.Length)
+    len >= 7
+    && pool.[off] = 98 && pool.[off + 1] = 117 && pool.[off + 2] = 105
+    && pool.[off + 3] = 108 && pool.[off + 4] = 100 && pool.[off + 5] = 95
+
 /// Cross-check parsed `.d.ts` declarations against saturated JSIR facts, applying optional
 /// audited overrides for Tier-3 HostOpaque built-ins (`spec/javascript-boundary.md` §7.2.3).
 /// Emits Pure-NTU `.clef` boundary bindings + BAREWire binary witness descriptor table.
@@ -847,7 +854,9 @@ let crossCheckAndEmitWithOverrides
     // Pass 1: Classify every `.d.ts` boundary function against saturated JSIR facts + overrides
     let mutable i = 0
     while i < n do
-        let fnName = bytesSliceToString dts.NamePool dts.FnNameOff.[i] dts.FnNameLen.[i]
+        let fOff = dts.FnNameOff.[i]
+        let fLen = dts.FnNameLen.[i]
+        let fnName = bytesSliceToString dts.NamePool fOff fLen
         let jsIdx = findJsirFunction jsir fnName
         let hasImpl = jsIdx >= 0
         let declF = dts.FnDeclFlags.[i]
@@ -855,12 +864,19 @@ let crossCheckAndEmitWithOverrides
         let baseTier = classifyWitnessTier declF satF hasImpl
         let contr = detectContradictions declF satF hasImpl
         let ovI = findOverrideIdx overrides fnName
+        let isBuilder =
+            dts.FnKind.[i] = FNK_FREE
+            && fOff >= 0 && fLen >= 0 && fOff + fLen <= dts.NamePool.Length
+            && isBuildObjName dts.NamePool fOff fLen
         // Audited overrides apply ONLY to Tier-3 HostOpaque built-ins; NEVER silence Tier-2 contradictions!
+        // Pure synthesized option-bag builders (`build_<Iface>`) are total, non-throwing Tier-0 object literals.
         let tier =
-            if baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then overrides.ForcedTier.[ovI]
+            if isBuilder then TIER_0_ELIDED
+            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then overrides.ForcedTier.[ovI]
             else baseTier
         let shape =
-            if baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then
+            if isBuilder then ABS_PLAIN
+            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then
                 if (declF &&& DECL_IS_DYNAMIC) <> 0 then ABS_OPAQUE_JSVAL
                 elif (declF &&& DECL_ALLOWS_NULL) <> 0 then
                     if tier = TIER_0_ELIDED && (declF &&& DECL_ALLOWS_UNDEF) = 0 then ABS_OPT
@@ -869,18 +885,19 @@ let crossCheckAndEmitWithOverrides
                 else ABS_PLAIN
             else classifyAbsenceShape declF satF tier
         let perm =
-            if baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 && overrides.ForcedReadOnly.[ovI] <> 0 then AccReadOnly
+            if isBuilder then AccReadOnly
+            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 && overrides.ForcedReadOnly.[ovI] <> 0 then AccReadOnly
             else deriveAccessPerm satF hasImpl
 
         wNames.[i] <- fnName
-        wHasImpl.[i] <- if hasImpl then 1 else 0
+        wHasImpl.[i] <- if hasImpl || isBuilder then 1 else 0
         wDeclFlags.[i] <- declF
         wSatFacts.[i] <- satF
         wTiers.[i] <- tier
         wShapes.[i] <- shape
         wAccess.[i] <- perm
         wContrs.[i] <- contr
-        wOvIdx.[i] <- if baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then ovI else -1
+        wOvIdx.[i] <- if (not isBuilder) && baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then ovI else -1
 
         if tier = TIER_2_CONTRADICTION_TRAP then
             diagCount <- diagCount + 1
@@ -889,7 +906,7 @@ let crossCheckAndEmitWithOverrides
         i <- i + 1
 
     // Pass 2: Emit Pure-NTU `.clef` bodyless `val` boundary declarations
-    let outBuf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 128 + 4096)
+    let outBuf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 384 + 4096)
     let outPos : int array = Array.zeroCreate 1
 
     emitStr outBuf outPos "// Generated by Farscape.Jsir (Pure-NTU Clef + BAREWire witness descriptor)\n"
@@ -949,6 +966,8 @@ let crossCheckAndEmitWithOverrides
         emitStr outBuf outPos wNames.[k]
         emitStr outBuf outPos "\", Tier = "
         emitInt outBuf outPos tier
+        if (declF &&& DECL_IS_PROMISE) <> 0 then
+            emitStr outBuf outPos ", Async = true"
         emitStr outBuf outPos ")>]\n"
 
         emitStr outBuf outPos "val "
@@ -977,6 +996,24 @@ let crossCheckAndEmitWithOverrides
         emitReturnType outBuf outPos dts k shape needsResult
         emitStr outBuf outPos "\n\n"
         k <- k + 1
+
+    // Emit total schema-directed runtime narrowers for declared host interfaces (`spec/javascript-boundary.md` §3.2)
+    let mutable nc = 0
+    while nc < dts.IfaceCount do
+        let iOff = dts.IfaceNameOff.[nc]
+        let iLen = dts.IfaceNameLen.[nc]
+        emitStr outBuf outPos "// Narrower: schema-directed total guard\n"
+        emitStr outBuf outPos "[<JsExtern(\""
+        emitStr outBuf outPos jsHostModule
+        emitStr outBuf outPos "\", \"narrow_"
+        emitBytes outBuf outPos dts.NamePool iOff iLen
+        emitStr outBuf outPos "\", Tier = 0)>]\n"
+        emitStr outBuf outPos "val narrow_"
+        emitBytes outBuf outPos dts.NamePool iOff iLen
+        emitStr outBuf outPos " (value: JsValue) : Result<JsRef<"
+        emitBytes outBuf outPos dts.NamePool iOff iLen
+        emitStr outBuf outPos ">, JsValue>\n\n"
+        nc <- nc + 1
 
     let clefSrc = bytesSliceToString outBuf 0 outPos.[0]
 
@@ -1011,15 +1048,71 @@ let crossCheckAndEmit
     (sat: JsirSatResult) : CrossCheckResult =
     crossCheckAndEmitWithOverrides moduleName jsHostModule dts jsir sat (emptyOverrides ())
 
-/// Emit a mechanical, general-purpose ES2022 host registration adapter (`globalThis.__clefHost`)
-/// directly from a parsed `DtsModule` (interface methods, getters, setters, global singletons).
-let emitHostBridgeJs (jsHostModule: string) (dts: DtsModule) : string =
+let stripOverloadSuffixLen (pool: int array) (off: int) (len: int) : int =
+    require (off >= 0 && len >= 0 && off + len <= pool.Length)
+    ensure fun r -> r >= 0 && r <= len
+    if len >= 3 && pool.[off + len - 2] = 95 && pool.[off + len - 1] >= 50 && pool.[off + len - 1] <= 57 then
+        len - 2
+    else
+        len
+
+/// Compute the real runtime JavaScript property/method name length from a Clef-escaped
+/// normalized identifier: strips single-digit overload suffixes (`_2`..`_9`) and trailing
+/// Clef keyword-escape underscores (`list_` -> `list`, `type_` -> `type`).
+let jsMemberEffectiveLen (pool: int array) (off: int) (len: int) : int =
+    require (off >= 0 && len >= 0 && off + len <= pool.Length)
+    ensure fun r -> r >= 0 && r <= len
+    let eff1 = stripOverloadSuffixLen pool off len
+    if eff1 >= 2 && pool.[off + eff1 - 1] = 95 then eff1 - 1 else eff1
+
+/// Locate `_static_` (8 bytes) inside a normalized free-function name (`Owner_static_method`).
+/// Returns the byte offset relative to `off`, or `-1` if absent.
+let findStaticMarker (pool: int array) (off: int) (len: int) : int =
+    require (off >= 0 && len >= 0 && off + len <= pool.Length)
+    let mutable found = -1
+    let mutable k = 1
+    while k + 8 < len && found < 0 do
+        if pool.[off + k] = 95 && pool.[off + k + 1] = 115 && pool.[off + k + 2] = 116
+           && pool.[off + k + 3] = 97 && pool.[off + k + 4] = 116 && pool.[off + k + 5] = 105
+           && pool.[off + k + 6] = 99 && pool.[off + k + 7] = 95 then
+            found <- k
+        k <- k + 1
+    found
+
+/// True when a normalized free-function name has the shape `create<Upper>...` (constructor helper).
+let isCreateCtorName (pool: int array) (off: int) (len: int) : bool =
+    require (off >= 0 && len >= 0 && off + len <= pool.Length)
+    len >= 7
+    && pool.[off] = 99 && pool.[off + 1] = 114 && pool.[off + 2] = 101
+    && pool.[off + 3] = 97 && pool.[off + 4] = 116 && pool.[off + 5] = 101
+    && pool.[off + 6] >= 65 && pool.[off + 6] <= 90
+
+let emitBridgeReturnWrapOpen (buf: int array) (pos: int array) (shape: int) : unit =
+    // Note: `clef --target jsir` already emits `__clef_in_opt` / `__clef_in_opt_null` for
+    // `option<'T>` and `option<option<'T>>`; the host bridge only marshals `JsPresence<'T>`.
+    if shape = ABS_PRESENCE_UNION then emitStr buf pos "__inPresence("
+    else ()
+
+let emitBridgeReturnWrapClose (buf: int array) (pos: int array) (shape: int) : unit =
+    if shape = ABS_PRESENCE_UNION then
+        emitStr buf pos ")"
+    else ()
+
+/// Emit a witness-aware ES2022 host registration adapter (`globalThis.__clefHost`)
+/// directly from a parsed `DtsModule` and its `CrossCheckResult` witness shapes:
+/// marshals `ABS_OPT`, `ABS_NESTED_OPT`, and `ABS_PRESENCE_UNION` returns into
+/// Pure-NTU Clef `option` / `option<option>` / `JsPresence` representations.
+let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness: CrossCheckResult) : string =
     let n = dts.FnCount
-    let buf : int array = Array.zeroCreate (n * 256 + 1024)
+    let buf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 384 + 2048)
     let pos : int array = Array.zeroCreate 1
     emitStr buf pos "// Generated by Farscape.Jsir host bridge emitter ("
     emitStr buf pos jsHostModule
     emitStr buf pos ")\n"
+    emitStr buf pos "const __inOpt = (v) => (v === undefined || v === null ? { tag: 0 } : { tag: 1, value: v });\n"
+    emitStr buf pos "const __inOptNull = (v) => (v === undefined ? { tag: 0 } : v === null ? { tag: 1, value: { tag: 0 } } : { tag: 1, value: { tag: 1, value: v } });\n"
+    emitStr buf pos "const __inPresence = (v) => (v === undefined ? { tag: 0 } : v === null ? { tag: 1 } : { tag: 2, v0: v });\n"
+    emitStr buf pos "const __outOpt = (v) => (v !== null && typeof v === \"object\" && (v.tag === 0 || (v.tag === 1 && \"value\" in v)) ? (v.tag === 0 ? undefined : v.value) : v);\n"
     emitStr buf pos "export function installHostBridge(env = globalThis) {\n"
     emitStr buf pos "  const host = (globalThis.__clefHost = globalThis.__clefHost || {});\n"
     let mutable i = 0
@@ -1029,37 +1122,150 @@ let emitHostBridgeJs (jsHostModule: string) (dts: DtsModule) : string =
         let fLen = dts.FnNameLen.[i]
         let mOff = dts.FnMemberOff.[i]
         let mLen = dts.FnMemberLen.[i]
+        let shape = if i < witness.WitnessCount then witness.WitnessAbsence.[i] else ABS_OPAQUE_JSVAL
+        let mEff =
+            if mOff >= 0 && mLen >= 0 && mOff + mLen <= dts.NamePool.Length then
+                jsMemberEffectiveLen dts.NamePool mOff mLen
+            else
+                mLen
         if fk = FNK_GLOBAL then
             emitStr buf pos "  Object.defineProperty(host, \""
             emitBytes buf pos dts.NamePool fOff fLen
-            emitStr buf pos "\", { get: () => env[\""
-            emitBytes buf pos dts.NamePool mOff mLen
-            emitStr buf pos "\"], enumerable: true, configurable: true });\n"
+            emitStr buf pos "\", { get: () => "
+            emitBridgeReturnWrapOpen buf pos shape
+            emitStr buf pos "env[\""
+            emitBytes buf pos dts.NamePool mOff mEff
+            emitStr buf pos "\"]"
+            emitBridgeReturnWrapClose buf pos shape
+            emitStr buf pos ", enumerable: true, configurable: true });\n"
         elif fk = FNK_GETTER then
             emitStr buf pos "  host[\""
             emitBytes buf pos dts.NamePool fOff fLen
-            emitStr buf pos "\"] = (self) => self[\""
-            emitBytes buf pos dts.NamePool mOff mLen
-            emitStr buf pos "\"];\n"
+            emitStr buf pos "\"] = (self) => "
+            emitBridgeReturnWrapOpen buf pos shape
+            emitStr buf pos "self[\""
+            emitBytes buf pos dts.NamePool mOff mEff
+            emitStr buf pos "\"]"
+            emitBridgeReturnWrapClose buf pos shape
+            emitStr buf pos ";\n"
         elif fk = FNK_SETTER then
             emitStr buf pos "  host[\""
             emitBytes buf pos dts.NamePool fOff fLen
             emitStr buf pos "\"] = (self, value) => { self[\""
-            emitBytes buf pos dts.NamePool mOff mLen
+            emitBytes buf pos dts.NamePool mOff mEff
             emitStr buf pos "\"] = value; };\n"
         elif fk = FNK_METHOD then
             emitStr buf pos "  host[\""
             emitBytes buf pos dts.NamePool fOff fLen
-            emitStr buf pos "\"] = (self, ...args) => self[\""
-            emitBytes buf pos dts.NamePool mOff mLen
-            emitStr buf pos "\"](...args);\n"
+            emitStr buf pos "\"] = (self, ...args) => "
+            emitBridgeReturnWrapOpen buf pos shape
+            emitStr buf pos "self[\""
+            emitBytes buf pos dts.NamePool mOff mEff
+            emitStr buf pos "\"](...args)"
+            emitBridgeReturnWrapClose buf pos shape
+            emitStr buf pos ";\n"
         else
-            emitStr buf pos "  host[\""
-            emitBytes buf pos dts.NamePool fOff fLen
-            emitStr buf pos "\"] = (...args) => env[\""
-            emitBytes buf pos dts.NamePool mOff mLen
-            emitStr buf pos "\"](...args);\n"
+            let isBuilder = mOff >= 0 && mEff >= 0 && mOff + mEff <= dts.NamePool.Length && isBuildObjName dts.NamePool mOff mEff
+            if isBuilder then
+                let pStart = dts.FnParamStart.[i]
+                let pCnt = dts.FnParamCount.[i]
+                emitStr buf pos "  host[\""
+                emitBytes buf pos dts.NamePool fOff fLen
+                emitStr buf pos "\"] = (...args) => { const o = {};"
+                let mutable p = 0
+                while p < pCnt do
+                    let pnOff = dts.ParamNameOff.[pStart + p]
+                    let pnLen = dts.ParamNameLen.[pStart + p]
+                    let pnEff =
+                        if pnOff >= 0 && pnLen >= 0 && pnOff + pnLen <= dts.NamePool.Length then
+                            jsMemberEffectiveLen dts.NamePool pnOff pnLen
+                        else
+                            pnLen
+                    emitStr buf pos " { const v = __outOpt(args["
+                    emitInt buf pos p
+                    emitStr buf pos "]); if (v !== undefined) o[\""
+                    emitBytes buf pos dts.NamePool pnOff pnEff
+                    emitStr buf pos "\"] = v; }"
+                    p <- p + 1
+                emitStr buf pos " return o; };\n"
+            else
+                let staticPos =
+                    if mOff >= 0 && mEff >= 0 && mOff + mEff <= dts.NamePool.Length then
+                        findStaticMarker dts.NamePool mOff mEff
+                    else
+                        -1
+                if staticPos > 0 && staticPos + 8 < mEff then
+                    let sMethodOff = mOff + staticPos + 8
+                    let sMethodLen = mEff - staticPos - 8
+                    emitStr buf pos "  host[\""
+                    emitBytes buf pos dts.NamePool fOff fLen
+                    emitStr buf pos "\"] = (...args) => "
+                    emitBridgeReturnWrapOpen buf pos shape
+                    emitStr buf pos "env[\""
+                    emitBytes buf pos dts.NamePool mOff staticPos
+                    emitStr buf pos "\"][\""
+                    emitBytes buf pos dts.NamePool sMethodOff sMethodLen
+                    emitStr buf pos "\"](...args)"
+                    emitBridgeReturnWrapClose buf pos shape
+                    emitStr buf pos ";\n"
+                elif mOff >= 0 && mEff >= 0 && mOff + mEff <= dts.NamePool.Length && isCreateCtorName dts.NamePool mOff mEff then
+                    emitStr buf pos "  host[\""
+                    emitBytes buf pos dts.NamePool fOff fLen
+                    emitStr buf pos "\"] = (...args) => "
+                    emitBridgeReturnWrapOpen buf pos shape
+                    emitStr buf pos "(typeof env[\""
+                    emitBytes buf pos dts.NamePool mOff mEff
+                    emitStr buf pos "\"] === \"function\" ? env[\""
+                    emitBytes buf pos dts.NamePool mOff mEff
+                    emitStr buf pos "\"](...args) : new env[\""
+                    emitBytes buf pos dts.NamePool (mOff + 6) (mEff - 6)
+                    emitStr buf pos "\"](...args))"
+                    emitBridgeReturnWrapClose buf pos shape
+                    emitStr buf pos ";\n"
+                else
+                    emitStr buf pos "  host[\""
+                    emitBytes buf pos dts.NamePool fOff fLen
+                    emitStr buf pos "\"] = (...args) => "
+                    emitBridgeReturnWrapOpen buf pos shape
+                    emitStr buf pos "env[\""
+                    emitBytes buf pos dts.NamePool mOff mEff
+                    emitStr buf pos "\"](...args)"
+                    emitBridgeReturnWrapClose buf pos shape
+                    emitStr buf pos ";\n"
         i <- i + 1
+    // Emit total runtime schema narrowers (`narrow_<Iface>`) matching `.clef` declarations
+    let mutable nc = 0
+    while nc < dts.IfaceCount do
+        let iOff = dts.IfaceNameOff.[nc]
+        let iLen = dts.IfaceNameLen.[nc]
+        emitStr buf pos "  host[\"narrow_"
+        emitBytes buf pos dts.NamePool iOff iLen
+        emitStr buf pos "\"] = (v) => (v !== null && v !== undefined && (typeof env[\""
+        emitBytes buf pos dts.NamePool iOff iLen
+        emitStr buf pos "\"] === \"function\" ? v instanceof env[\""
+        emitBytes buf pos dts.NamePool iOff iLen
+        emitStr buf pos "\"] : typeof v === \"object\") ? { tag: 0, value: v } : { tag: 1, error: \"narrow_"
+        emitBytes buf pos dts.NamePool iOff iLen
+        emitStr buf pos ": expected "
+        emitBytes buf pos dts.NamePool iOff iLen
+        emitStr buf pos "\" });\n"
+        nc <- nc + 1
     emitStr buf pos "  return host;\n"
     emitStr buf pos "}\n"
     bytesSliceToString buf 0 pos.[0]
+
+/// Emit a mechanical, general-purpose ES2022 host registration adapter (`globalThis.__clefHost`)
+/// directly from a parsed `DtsModule` (interface methods, getters, setters, global singletons,
+/// constructor helpers, and static class methods).
+let emitHostBridgeJs (jsHostModule: string) (dts: DtsModule) : string =
+    let emptyWitness : CrossCheckResult = {
+        ClefSource = ""
+        BareWitnessBytes = Array.zeroCreate 0
+        WitnessCount = 0
+        WitnessTiers = Array.zeroCreate 0
+        WitnessAbsence = Array.zeroCreate 0
+        WitnessAccess = Array.zeroCreate 0
+        WitnessContradictions = Array.zeroCreate 0
+        DiagCount = 0
+    }
+    emitHostBridgeJsWithWitness jsHostModule dts emptyWitness

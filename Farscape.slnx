@@ -1,4 +1,0 @@
-<Solution>
-  <Project Path="src/Farscape/Farscape.fsproj" />
-  <Project Path="tests/Farscape.Tests.fsproj" />
-</Solution>

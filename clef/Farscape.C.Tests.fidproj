@@ -1,0 +1,29 @@
+# Pure-NTU Clef Farscape.C standalone test suite manifest
+# Compiles to a native zero-.NET executable verifying all 14 real overlays,
+# vectorized TOML/JSON/SpanScanner C ingestion, BAREWire interchange round-trips,
+# live Clang header & struct ABI probing, AccessLattice narrowing, and FAR001/FAR002 linting.
+
+[package]
+name = "Farscape.C.Tests"
+version = "0.5.0"
+description = "Pure-NTU Clef native verification suite for Farscape C-header FFI generator."
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+BAREWire.Clef = { path = "../../BAREWire/clef/BAREWire.Clef.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+Composer.Platform = { path = "../../Composer/src/Composer.Platform.fidproj" }
+Farscape.C = { path = "./Farscape.C.fidproj" }
+
+[build]
+output = "farscape_c_tests"
+output_kind = "executable"
+sources = [
+    "Farscape.C.Tests.clef"
+]
