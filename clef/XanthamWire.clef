@@ -1,7 +1,7 @@
 module Farscape.Jsir.XanthamWire
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Codec
+open BAREWire.Cursor
+open BAREWire.Codec
 open Farscape.Jsir.Ingest
 open Farscape.Jsir.Saturation
 

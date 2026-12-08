@@ -13,7 +13,7 @@ description = "Pure-NTU Clef implementation-first JSIR boundary analyzer, monoto
 target = "library"
 
 [dependencies]
-BAREWire.Clef = { path = "../../BAREWire/clef/BAREWire.Clef.fidproj" }
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
 
 [build]
 output = "farscape_jsir"

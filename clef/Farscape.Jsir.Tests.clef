@@ -1,7 +1,7 @@
 module Farscape.Jsir.Tests
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Primitives
+open BAREWire.Cursor
+open BAREWire.Primitives
 open Farscape.Jsir.Ingest
 open Farscape.Jsir.Saturation
 open Farscape.Jsir.XanthamWire

@@ -15,7 +15,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-BAREWire.Clef = { path = "../../BAREWire/clef/BAREWire.Clef.fidproj" }
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
 Farscape.Jsir = { path = "./Farscape.Jsir.fidproj" }
 
 [build]

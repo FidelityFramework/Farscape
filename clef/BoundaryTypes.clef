@@ -1,8 +1,8 @@
 module Farscape.BoundaryTypes
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Primitives
-open BAREWire.Clef.Codec
+open BAREWire.Cursor
+open BAREWire.Primitives
+open BAREWire.Codec
 
 // =========================================================================
 // Canonical 5-Primitive C FFI Boundary Calculus & Flat SoA Boundary Store
@@ -65,7 +65,7 @@ let isHandleCarrier (c: int) : bool =
 
 // 3. Canonical Wire AccessKind Tags (FarscapeBoundary.v `access_tag`)
 // Wire tags: 0 = ReadOnly, 1 = WriteOnly, 2 = ReadWrite
-// Mapped to Option 3 2-bit AccessLattice masks (BAREWire.Clef.Cursor):
+// Mapped to Option 3 2-bit AccessLattice masks (BAREWire.Cursor):
 //   AccNeither = 0, AccReadOnly = 1, AccWriteOnly = 2, AccReadWrite = 3
 let [<Literal>] WIRE_ACC_READONLY  = 0
 let [<Literal>] WIRE_ACC_WRITEONLY = 1
@@ -406,7 +406,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
 
 // =========================================================================
 // Canonical BAREWire Binary Interchange Encoder & Round-Trip Decoder
-// Wire layout matches `PhgBoundaryBareCodec` & `BAREWire.Clef.Primitives`!
+// Wire layout matches `PhgBoundaryBareCodec` & `BAREWire.Primitives`!
 // =========================================================================
 
 let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =

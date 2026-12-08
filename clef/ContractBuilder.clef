@@ -1,7 +1,7 @@
 module Farscape.ContractBuilder
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Hardware
+open BAREWire.Cursor
+open BAREWire.Hardware
 open Fidelity.Data.SpanScanner
 open ClefCompiler.Core
 open Farscape.BoundaryTypes

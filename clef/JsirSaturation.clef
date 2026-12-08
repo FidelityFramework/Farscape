@@ -1,7 +1,7 @@
 module Farscape.Jsir.Saturation
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Primitives
+open BAREWire.Cursor
+open BAREWire.Primitives
 open Farscape.Jsir.Ingest
 
 // Pure-NTU Clef monotonic fixpoint call-graph saturator, Option 3 AccessLattice

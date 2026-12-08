@@ -1,7 +1,7 @@
 module Farscape.HeaderIngest
 
-open BAREWire.Clef.Cursor
-open BAREWire.Clef.Hardware
+open BAREWire.Cursor
+open BAREWire.Hardware
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
 open ClefCompiler.Core
@@ -13,7 +13,7 @@ open Farscape.Overlay
 // - Parses `clang -Xclang -ast-dump=json` via `Fidelity.Data.Json` + `SpanScanner`
 // - Vectorized `SpanScanner` C-declaration scanner for offline/in-memory headers
 // - Live `clang` header & struct ABI probing via `Composer.Platform` (zero .NET!)
-// - Validates all measured structs/unions with `BAREWire.Clef.Hardware.validateLayout`
+// - Validates all measured structs/unions with `BAREWire.Hardware.validateLayout`
 // =========================================================================
 
 type CParamDecl = {
@@ -85,7 +85,7 @@ let inferReprFromKind (size: int) (align: int) (kind: string) : int =
             else 1
         inferRepr elemSize false false false
 
-/// Validate a measured C struct or union layout against `BAREWire.Clef.Hardware.validateLayout`.
+/// Validate a measured C struct or union layout against `BAREWire.Hardware.validateLayout`.
 let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit, string> =
     if not (isPowerOfTwo ms.Align) then
         Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': alignment {ms.Align} is not a positive power of two"
@@ -1133,7 +1133,7 @@ let ingestFunctionsLive (overlay: FarscapeOverlay) : Result<CFunctionDecl array,
         let wanted = collectWantedFunctions overlay
         parseClangAstJsonBytes res.Bytes res.Len wanted
 
-/// Run live C11 `_Generic` + `sizeof`/`_Alignof`/`offsetof` probe via `clang` and validate with `BAREWire.Clef.Hardware`.
+/// Run live C11 `_Generic` + `sizeof`/`_Alignof`/`offsetof` probe via `clang` and validate with `BAREWire.Hardware`.
 let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStruct array, string> =
     if overlay.Structs.Length = 0 then Ok (Array.zeroCreate 0)
     else
