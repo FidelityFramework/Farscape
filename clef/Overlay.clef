@@ -95,7 +95,7 @@ let trimAscii (s: string) : string =
         b <- b - 1
     fdSliceToStr bs a (b - a)
 
-let readTomlStringArray (nodes: int array) (textPool: int array) (arrId: int) : string array =
+let readTomlStringArray (nodes: TomlNodeSoA) (textPool: int array) (arrId: int) : string array =
     if arrId < 0 then Array.zeroCreate 0
     elif tomlKind nodes arrId = TOML_STRING then
         let single : string array = Array.zeroCreate 1
@@ -124,12 +124,12 @@ let readTomlStringArray (nodes: int array) (textPool: int array) (arrId: int) : 
                 i <- i + 1
             exact
 
-let readTomlOptString (nodes: int array) (textPool: int array) (tblId: int) (key: string) : string =
+let readTomlOptString (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) : string =
     let nid = tomlTableFindStr nodes textPool tblId key
     if nid >= 0 && tomlKind nodes nid = TOML_STRING then tomlAsString nodes textPool nid
     else ""
 
-let readTomlOptBool (nodes: int array) (textPool: int array) (tblId: int) (key: string) (defaultVal: bool) : bool =
+let readTomlOptBool (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) (defaultVal: bool) : bool =
     let nid = tomlTableFindStr nodes textPool tblId key
     if nid >= 0 && tomlKind nodes nid = TOML_BOOL then tomlAsBool nodes nid <> 0
     else defaultVal
@@ -175,7 +175,7 @@ let parseStructFieldSpec (spec: string) : StructFieldMapping =
         let t = trimAscii spec
         { CName = t; ClefName = t }
 
-let parseParamTable (nodes: int array) (textPool: int array) (pName: string) (pTblId: int) : ParamOverlay =
+let parseParamTable (nodes: TomlNodeSoA) (textPool: int array) (pName: string) (pTblId: int) : ParamOverlay =
     {
         ParamName = pName
         AbiOverride = readTomlOptString nodes textPool pTblId "abi"
@@ -187,7 +187,7 @@ let parseParamTable (nodes: int array) (textPool: int array) (pName: string) (pT
         ClefTypeOverride = readTomlOptString nodes textPool pTblId "clef_type"
     }
 
-let parseFunctionTable (nodes: int array) (textPool: int array) (cName: string) (fnTblId: int) : Result<FunctionOverlay, string> =
+let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string) (fnTblId: int) : Result<FunctionOverlay, string> =
     let mutable err = ""
     let fixedRaw =
         let fid = tomlTableFindStr nodes textPool fnTblId "fixed"
@@ -256,7 +256,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
             b
     let nodeCap = if bodyLen * 2 > 8192 then bodyLen * 2 else 8192
     let textCap = if bodyLen * 2 + 4096 > 16384 then bodyLen * 2 + 4096 else 16384
-    let nodes : int array = Array.zeroCreate (nodeCap * TOML_NODE_STRIDE)
+    let nodes = tomlNodeSoaCreate nodeCap
     let textPool : int array = Array.zeroCreate textCap
     let meta : int array = Array.zeroCreate 8
     let rc = tomlParseBytes body bodyLen nodes textPool meta
@@ -305,7 +305,9 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 exact.[j] <- tmp.[j]
                                 j <- j + 1
                             exact
-                    else Array.zeroCreate 0
+                    else
+                        let emptyHandles : HandleMapping array = Array.zeroCreate 0
+                        emptyHandles
 
                 // [hypotheses]
                 let hypsId = tomlTableFindStr nodes textPool rootId "hypotheses"
@@ -331,7 +333,9 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 exact.[j] <- tmp.[j]
                                 j <- j + 1
                             exact
-                    else Array.zeroCreate 0
+                    else
+                        let emptyHyps : HypothesisSpec array = Array.zeroCreate 0
+                        emptyHyps
 
                 // [[structs]]
                 let structsId = tomlTableFindStr nodes textPool rootId "structs"
@@ -367,7 +371,9 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 exact.[j] <- tmp.[j]
                                 j <- j + 1
                             exact
-                    else Array.zeroCreate 0
+                    else
+                        let emptyStructs : StructProbeSpec array = Array.zeroCreate 0
+                        emptyStructs
 
                 // [functions.<name>]
                 let mutable fnErr = ""
@@ -389,7 +395,9 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 | Error e -> fnErr <- e
                             cur <- tomlNextSibling nodes cur
                             guard <- guard + 1
-                        if fnErr.Length > 0 then Array.zeroCreate 0
+                        if fnErr.Length > 0 then
+                            let emptyFnsErr : FunctionOverlay array = Array.zeroCreate 0
+                            emptyFnsErr
                         elif fi = fCnt then tmp
                         else
                             let exact : FunctionOverlay array = Array.zeroCreate fi
@@ -398,7 +406,9 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 exact.[j] <- tmp.[j]
                                 j <- j + 1
                             exact
-                    else Array.zeroCreate 0
+                    else
+                        let emptyFns : FunctionOverlay array = Array.zeroCreate 0
+                        emptyFns
 
                 if fnErr.Length > 0 then Error fnErr
                 else
@@ -426,7 +436,7 @@ let parseOverlayString (tomlText: string) (label: string) : Result<FarscapeOverl
 let parseOverlayFile (path: string) : Result<FarscapeOverlay, string> =
     let st : int array = Array.zeroCreate 64
     let raw = readFileBytes path st
-    if st.[ST_ERR_CNT] <> 0 then
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
         Error $"Overlay file not found or unreadable: '{path}'"
     else
-        parseOverlayBytes raw st.[ST_SRC_LEN] path
+        parseOverlayBytes raw st.[(stSlotIdx StateSlot.SrcLen)] path

@@ -71,11 +71,11 @@ let main (argv: string array) : int =
                     if headerPath.Length > 0 then
                         let hSt : int array = Array.zeroCreate 64
                         let hBytes = readFileBytes headerPath hSt
-                        if hSt.[ST_ERR_CNT] <> 0 then
+                        if hSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                             Error $"Header file not found or unreadable: '{headerPath}'"
                         else
                             let wanted = collectWantedFunctions ov
-                            Ok (scanCDeclarationsBytes hBytes hSt.[ST_SRC_LEN] wanted)
+                            Ok (scanCDeclarationsBytes hBytes hSt.[(stSlotIdx StateSlot.SrcLen)] wanted)
                     else
                         ingestFunctionsLive ov
                 match declsRes with

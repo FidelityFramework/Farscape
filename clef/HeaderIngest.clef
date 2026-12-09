@@ -348,7 +348,7 @@ let skipJsonValueSlice (buf: int array) (startPos: int) (srcLen: int) : int =
                 p <- p + 1
             p
 
-let extractJsonQualAndDesugared (nodes: int array) (textPool: int array) (elId: int) : string * string =
+let extractJsonQualAndDesugared (nodes: JsonNodeSoA) (textPool: int array) (elId: int) : string * string =
     let tId = jsonProp nodes textPool elId "type"
     if tId >= 0 && jsonKind nodes tId = JSON_OBJECT then
         let q = jsonAsString nodes textPool (jsonProp nodes textPool tId "qualType")
@@ -392,7 +392,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                 // Reusable arena for Fidelity.Data.Json.jsonParseBytes per AST element
                 let mutable arenaNodeCap = 8192
                 let mutable arenaTextCap = 65536
-                let mutable jNodes : int array = Array.zeroCreate (arenaNodeCap * JSON_NODE_STRIDE)
+                let mutable jNodes = jsonNodeSoaCreate arenaNodeCap
                 let mutable jText : int array = Array.zeroCreate arenaTextCap
                 let jMeta : int array = Array.zeroCreate 8
 
@@ -410,7 +410,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                 jText <- Array.zeroCreate arenaTextCap
                             if elemLen / 4 + 256 > arenaNodeCap then
                                 arenaNodeCap <- elemLen / 4 + 256
-                                jNodes <- Array.zeroCreate (arenaNodeCap * JSON_NODE_STRIDE)
+                                jNodes <- jsonNodeSoaCreate arenaNodeCap
                             let slice : int array = Array.zeroCreate elemLen
                             Array.blit jsonBytes elemStart slice 0 elemLen
                             if jsonParseBytes slice elemLen jNodes jText jMeta = FD_OK then
@@ -441,7 +441,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                         jText <- Array.zeroCreate arenaTextCap
                     if eLen / 4 + 256 > arenaNodeCap then
                         arenaNodeCap <- eLen / 4 + 256
-                        jNodes <- Array.zeroCreate (arenaNodeCap * JSON_NODE_STRIDE)
+                        jNodes <- jsonNodeSoaCreate arenaNodeCap
                     let slice : int array = Array.zeroCreate eLen
                     Array.blit jsonBytes eStart slice 0 eLen
                     if jsonParseBytes slice eLen jNodes jText jMeta = FD_OK then
@@ -455,17 +455,17 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                 let isVar = strContains qFn "..."
                                 let chArr = jsonProp jNodes jText root "inner"
                                 let mutable pCount = 0
-                                if chArr >= 0 && jsonKind jNodes chArr = JSON_ARRAY then
-                                    let mutable cur = jNodes.[chArr * JSON_NODE_STRIDE + 1]
-                                    while cur >= 0 do
+                                if chArr >= 0 && chArr < jNodes.Data0.Length && jsonKind jNodes chArr = JSON_ARRAY then
+                                    let mutable cur = jNodes.Data0.[chArr]
+                                    while cur >= 0 && cur < jNodes.NextSib.Length do
                                         if jsonAsString jNodes jText (jsonProp jNodes jText cur "kind") = "ParmVarDecl" then
                                             pCount <- pCount + 1
-                                        cur <- jNodes.[cur * JSON_NODE_STRIDE + 5]
+                                        cur <- jNodes.NextSib.[cur]
                                 let paramsArr : CParamDecl array = Array.zeroCreate pCount
-                                if pCount > 0 && chArr >= 0 then
-                                    let mutable cur = jNodes.[chArr * JSON_NODE_STRIDE + 1]
+                                if pCount > 0 && chArr >= 0 && chArr < jNodes.Data0.Length then
+                                    let mutable cur = jNodes.Data0.[chArr]
                                     let mutable pi = 0
-                                    while cur >= 0 && pi < pCount do
+                                    while cur >= 0 && cur < jNodes.NextSib.Length && pi < pCount do
                                         if jsonAsString jNodes jText (jsonProp jNodes jText cur "kind") = "ParmVarDecl" then
                                             let rawNm = jsonAsString jNodes jText (jsonProp jNodes jText cur "name")
                                             let pName = if rawNm.Length > 0 then rawNm else $"arg{pi}"
@@ -473,7 +473,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                             let rpd = resolveTypedef tdNames tdTargets tdCount 0 pd
                                             paramsArr.[pi] <- { Name = pName; QualType = pq; DesugaredType = rpd }
                                             pi <- pi + 1
-                                        cur <- jNodes.[cur * JSON_NODE_STRIDE + 5]
+                                        cur <- jNodes.NextSib.[cur]
                                 let decl : CFunctionDecl = {
                                     Name = name
                                     ReturnQualType = retQ
@@ -718,9 +718,10 @@ let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string arr
                             let retD = resolveTypedef tdNames tdTargets tdCount 0 rawRet1
                             let paramListStr = trimAscii (fdSliceToStr sbs (lp + 1) (rp - lp - 1))
                             let mutable isVar = false
-                            let paramsArr =
+                            let paramsArr : CParamDecl array =
                                 if paramListStr.Length = 0 || paramListStr = "void" then
-                                    Array.zeroCreate 0
+                                    let emptyP : CParamDecl array = Array.zeroCreate 0
+                                    emptyP
                                 else
                                     // Split params at top-level commas
                                     let pbs = fdStrToBytes paramListStr
@@ -925,13 +926,13 @@ let hiRunExec (file: string) (args: string array) (stdinFile: string) (stdoutFil
         if pid < 0 then -1
         elif pid = 0 then
             if stdinFile.Length > 0 then
-                let inFd = c_open stdinFile O_RDONLY 0
+                let inFd = c_open stdinFile (int PosixOpenFlag.RdOnly) 0
                 if inFd < 0 then c_exit 126
                 let _ = c_dup2 inFd 0
                 let _ = c_close inFd
                 ()
             if stdoutFile.Length > 0 then
-                let outFd = c_open stdoutFile O_WRONLY_CREAT_TRUNC 420
+                let outFd = c_open stdoutFile (int PosixOpenFlag.WrOnlyCreatTrunc) 420
                 if outFd < 0 then c_exit 126
                 let _ = c_dup2 outFd 1
                 let _ = c_close outFd
@@ -1115,10 +1116,10 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
             let rSt : int array = Array.zeroCreate 64
             let outBytes = readFileBytes outPath rSt
             let _ = c_unlink outPath
-            if rSt.[ST_ERR_CNT] <> 0 then
+            if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Error $"Failed to read clang output from '{outPath}'"
             else
-                Ok { Bytes = outBytes; Len = rSt.[ST_SRC_LEN] }
+                Ok { Bytes = outBytes; Len = rSt.[(stSlotIdx StateSlot.SrcLen)] }
 
 /// Run live `clang -Xclang -ast-dump=json -fsyntax-only` via `Composer.Platform` and parse with `Fidelity.Data.Json`.
 let ingestFunctionsLive (overlay: FarscapeOverlay) : Result<CFunctionDecl array, string> =
