@@ -1,0 +1,34 @@
+[library]
+module = "Fidelity.Pthread.Generated"
+name = "pthread"
+target = "x86_64-unknown-linux-gnu"
+headers = ["pthread.h"]
+functions = [
+  "pthread_create",
+  "pthread_join",
+  "pthread_detach",
+  "pthread_self",
+  "pthread_equal"
+]
+
+[functions.pthread_create.params.__newthread]
+by_ref = "WriteOnly"
+abi = "Uint64"
+clef_type = "int array"
+
+[functions.pthread_create.params.__attr]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.pthread_create.params.__start_routine]
+callback = "OpaqueHandle, Ret = OpaqueHandle"
+clef_type = "FnPtr<CHandle<unit> -> CHandle<unit>>"
+
+[functions.pthread_create.params.__arg]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.pthread_join.params.__thread_return]
+by_ref = "WriteOnly"
+nullable = true
+clef_type = "option<CHandle<unit>> array"

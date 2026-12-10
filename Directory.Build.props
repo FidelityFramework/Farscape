@@ -1,6 +1,6 @@
 <Project>
+  <Import Project="$(MSBuildThisFileDirectory)Directory.Build.local.props" Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.local.props')" />
   <PropertyGroup>
-    <!-- Package metadata -->
     <Authors>SpeakEZ Technologies</Authors>
     <Copyright>Copyright © SpeakEZ Technologies, Inc. 2025</Copyright>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
@@ -8,45 +8,15 @@
     <PackageProjectUrl>https://forge.spkez.dev/FidelityFramework/Farscape</PackageProjectUrl>
     <RepositoryUrl>https://forge.spkez.dev/FidelityFramework/Farscape</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-
-    <!-- Build quality -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Optimize>true</Optimize>
     <Deterministic>true</Deterministic>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
-
-    <!-- SourceLink -->
-    <PublishRepositoryUrl>true</PublishRepositoryUrl>
-    <EmbedUntrackedSources>true</EmbedUntrackedSources>
-
-    <!-- MinVer: version from git tags, "v" prefix stripped -->
-    <MinVerTagPrefix>v</MinVerTagPrefix>
+    <NuGetAudit>false</NuGetAudit>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <BAREWireProject Condition="'$(BAREWireProject)' == ''">$(MSBuildThisFileDirectory)../BAREWire/src/BAREWire.fsproj</BAREWireProject>
+    <FidelityPhgProject Condition="'$(FidelityPhgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fsproj</FidelityPhgProject>
+    <ClefArenaProject Condition="'$(ClefArenaProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Clef.Arena/Clef.Arena.fsproj</ClefArenaProject>
+    <ClefCompilerServiceProject Condition="'$(ClefCompilerServiceProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Compiler/Clef.Compiler.Service.fsproj</ClefCompilerServiceProject>
+    <AlexProject Condition="'$(AlexProject)' == ''">$(MSBuildThisFileDirectory)../Alex/src/Alex/Alex.fsproj</AlexProject>
   </PropertyGroup>
-
-  <!-- Versioning from git tags -->
-  <ItemGroup>
-    <PackageReference Include="MinVer" Version="6.0.0" PrivateAssets="All" />
-  </ItemGroup>
-
-  <!-- Pin FSharp.Core to satisfy transitive dependency from Fidelity.Data -->
-  <PropertyGroup>
-    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
-  </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="FSharp.Core" Version="10.1.403" />
-  </ItemGroup>
-
-  <!-- SourceLink for Gitea/Forgejo -->
-  <ItemGroup>
-    <PackageReference Include="Microsoft.SourceLink.Gitea" Version="10.0.401" PrivateAssets="All" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <SourceLinkGiteaHost Include="forge.spkez.dev" />
-  </ItemGroup>
-
-  <!-- Include LICENSE and README at repo root for all packages -->
-  <ItemGroup>
-    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="/" />
-    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="/" />
-  </ItemGroup>
 </Project>

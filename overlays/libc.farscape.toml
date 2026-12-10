@@ -1,0 +1,93 @@
+[library]
+module = "Farscape.Generated.Libc"
+name = "c"
+target = "x86_64-unknown-linux-gnu"
+headers = ["stdlib.h", "string.h", "time.h"]
+functions = ["abs", "strlen", "memcmp", "memmove", "getenv", "qsort", "strdup", "free", "div", "ldiv"]
+
+[[structs]]
+c_name = "struct timespec"
+clef_name = "TimeSpec"
+fields = ["tv_sec:Sec", "tv_nsec:Nsec"]
+
+[[structs]]
+c_name = "div_t"
+clef_name = "DivT"
+fields = ["quot:Quot", "rem:Rem"]
+
+[[structs]]
+c_name = "ldiv_t"
+clef_name = "LDivT"
+fields = ["quot:Quot", "rem:Rem"]
+
+[functions.abs]
+clef_name = "c_abs"
+
+[functions.strlen]
+clef_name = "c_strlen"
+ret_abi = "Uint64"
+
+[functions.memcmp]
+clef_name = "c_memcmp"
+
+[functions.memcmp.params.__s1]
+counted_by = "__n"
+by_ref = "ReadOnly"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.memcmp.params.__s2]
+counted_by = "__n"
+by_ref = "ReadOnly"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.getenv]
+clef_name = "c_getenv"
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+
+[functions.qsort]
+clef_name = "c_qsort"
+
+[functions.qsort.params.__base]
+by_ref = "ReadWrite"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.qsort.params.__compar]
+callback = "OpaqueHandle, OpaqueHandle, Ret = Sint32"
+clef_type = "FnPtr<CHandle<unit> -> CHandle<unit> -> int>"
+
+[functions.free]
+clef_name = "c_free"
+
+[functions.free.params.__ptr]
+clef_type = "CHandle<unit>"
+
+[functions.strdup]
+clef_name = "c_strdup"
+owned_return = "c_free"
+ret_nullable = true
+ret_clef_type = "option<CHandle<unit>>"
+
+[functions.memmove]
+clef_name = "c_memmove"
+
+[functions.memmove.params.__dest]
+by_ref = "WriteOnly"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.memmove.params.__src]
+by_ref = "ReadOnly"
+abi = "Uint8"
+counted_by = "__n"
+clef_type = "int array"
+
+[functions.div]
+clef_name = "c_div"
+
+[functions.ldiv]
+clef_name = "c_ldiv"

@@ -1,0 +1,1294 @@
+module Farscape.HeaderIngest
+
+open BAREWire.Cursor
+open BAREWire.Hardware
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Clef.Arena.SyntaxKinds
+open Composer.Hosting.HostPlatform
+open Farscape.Overlay
+
+// =========================================================================
+// Pure-NTU Clef C Header & Clang JSON AST Ingest + BAREWire Hardware ABI Probe
+// - Parses `clang -Xclang -ast-dump=json` via `Fidelity.Data.Json` + `SpanScanner`
+// - Vectorized `SpanScanner` C-declaration scanner for offline/in-memory headers
+// - Live `clang` header & struct ABI probing via `Composer.Hosting` (zero .NET!)
+// - Validates all measured structs/unions with `BAREWire.Hardware.validateLayout`
+// =========================================================================
+
+type CParamDecl = {
+    Name: string
+    QualType: string
+    DesugaredType: string
+}
+
+type CFunctionDecl = {
+    Name: string
+    ReturnQualType: string
+    ReturnDesugaredType: string
+    Params: CParamDecl array
+    IsVariadic: bool
+}
+
+type MeasuredField = {
+    CName: string
+    ClefName: string
+    Offset: int
+    Size: int
+    Align: int
+    Repr: int
+}
+
+type MeasuredStruct = {
+    CName: string
+    ClefName: string
+    Size: int
+    Align: int
+    IsUnion: bool
+    Fields: MeasuredField array
+}
+
+// ---------------------------------------------------------------------------
+// ABI Profile Selection, Representation Inference & BAREWire Hardware Validation
+// ---------------------------------------------------------------------------
+
+let abiProfileOfTriple (triple: string) : AbiProfile =
+    if strContains triple "aarch64" || strContains triple "arm64" then aarch64 ()
+    elif strContains triple "arm" || strContains triple "thumb" then armAapcs ()
+    elif strContains triple "i386" || strContains triple "i686" then i386SysV ()
+    elif strContains triple "riscv64" then riscv64 ()
+    elif strContains triple "wasm32" then wasm32 ()
+    else sysvAmd64 ()
+
+let inferRepr (size: int) (isSigned: bool) (isFloat: bool) (isPtr: bool) : int =
+    if isPtr then ReprPointer
+    elif isFloat then if size = 4 then ReprF32 else ReprF64
+    elif size = 1 then if isSigned then ReprI8 else ReprU8
+    elif size = 2 then if isSigned then ReprI16 else ReprU16
+    elif size = 4 then if isSigned then ReprI32 else ReprU32
+    elif size = 8 then if isSigned then ReprI64 else ReprU64
+    else ReprU64
+
+let inferReprFromKind (size: int) (align: int) (kind: string) : int =
+    if kind = "ptr" then ReprPointer
+    elif kind = "bool" then ReprBool
+    elif kind = "float" then inferRepr size false true false
+    elif kind = "uint" then inferRepr size false false false
+    elif kind = "sint" then inferRepr size true false false
+    elif kind = "array" then
+        let elemSize = if align > 0 && size > 0 && (size % align) = 0 then align else 1
+        inferRepr elemSize false false false
+    else
+        let elemSize =
+            if size = 1 || size = 2 || size = 4 || size = 8 then size
+            elif align > 0 && (size % align) = 0 then align
+            else 1
+        inferRepr elemSize false false false
+
+/// Validate a measured C struct or union layout against `BAREWire.Hardware.validateLayout`.
+let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit, string> =
+    if not (isPowerOfTwo ms.Align) then
+        Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': alignment {ms.Align} is not a positive power of two"
+    elif ms.Size < 0 || (ms.Size % ms.Align) <> 0 then
+        Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': size {ms.Size} is not a non-negative multiple of alignment {ms.Align}"
+    else
+        let n = ms.Fields.Length
+        let fNames : string array = Array.zeroCreate n
+        let fOffsets : int array = Array.zeroCreate n
+        let fReprs : int array = Array.zeroCreate n
+        let fCounts : int array = Array.zeroCreate n
+        let fAccess : int array = Array.zeroCreate n
+        let mutable err = ""
+        let mutable i = 0
+        while i < n && err.Length = 0 do
+            let mf = ms.Fields.[i]
+            if not (isValidRepr mf.Repr) then
+                err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': unknown Repr {mf.Repr}"
+            elif mf.Size <= 0 || mf.Align <= 0 || not (isPowerOfTwo mf.Align) then
+                err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': invalid size/align ({mf.Size}/{mf.Align})"
+            else
+                let elemSize = reprSize abi mf.Repr
+                let elemAlign = reprAlign abi mf.Repr
+                if elemSize <= 0 || (mf.Size % elemSize) <> 0 then
+                    err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': size {mf.Size} incompatible with Repr {mf.Repr}"
+                elif mf.Align <> elemAlign then
+                    err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': alignment {mf.Align} disagrees with ABI alignment {elemAlign}"
+                else
+                    fNames.[i] <- mf.ClefName
+                    fOffsets.[i] <- mf.Offset
+                    fReprs.[i] <- mf.Repr
+                    fCounts.[i] <- mf.Size / elemSize
+                    fAccess.[i] <- AccReadWrite
+            i <- i + 1
+        if err.Length > 0 then Error err
+        elif not ms.IsUnion then
+            let layout : StructLayout = {
+                Name = ms.ClefName
+                Size = ms.Size
+                Alignment = ms.Align
+                FieldCount = n
+                FieldNames = fNames
+                FieldOffsets = fOffsets
+                FieldReprs = fReprs
+                FieldCounts = fCounts
+                FieldAccess = fAccess
+            }
+            let verdict = validateLayout abi layout
+            if not verdict.Agrees then
+                Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': finding={verdict.FirstFinding} (expected size={verdict.ExpectedSize}, align={verdict.ExpectedAlignment})"
+            else Ok ()
+        else
+            let mutable maxAlign = 1
+            let mutable maxSize = 0
+            let mutable ui = 0
+            while ui < n && err.Length = 0 do
+                let mf = ms.Fields.[ui]
+                if mf.Offset <> 0 then
+                    err <- $"BAREWire.Hardware rejected union '{ms.ClefName}' field '{mf.ClefName}': union member offset {mf.Offset} must be 0"
+                elif mf.Size > ms.Size then
+                    err <- $"BAREWire.Hardware rejected union '{ms.ClefName}' field '{mf.ClefName}': member size {mf.Size} exceeds union size {ms.Size}"
+                else
+                    let fAl = reprAlign abi mf.Repr
+                    let alignedSz = alignUp mf.Size fAl
+                    if alignedSz < 0 then
+                        err <- $"BAREWire.Hardware rejected union '{ms.ClefName}' field '{mf.ClefName}': extent overflow"
+                    else
+                        let mNames : string array = Array.zeroCreate 1
+                        let mOffs : int array = Array.zeroCreate 1
+                        let mReprs : int array = Array.zeroCreate 1
+                        let mCnts : int array = Array.zeroCreate 1
+                        let mAccs : int array = Array.zeroCreate 1
+                        mNames.[0] <- mf.ClefName
+                        mOffs.[0] <- 0
+                        mReprs.[0] <- mf.Repr
+                        mCnts.[0] <- fCounts.[ui]
+                        mAccs.[0] <- AccReadWrite
+                        let mLayout : StructLayout = {
+                            Name = mf.ClefName
+                            Size = alignedSz
+                            Alignment = fAl
+                            FieldCount = 1
+                            FieldNames = mNames
+                            FieldOffsets = mOffs
+                            FieldReprs = mReprs
+                            FieldCounts = mCnts
+                            FieldAccess = mAccs
+                        }
+                        let v = validateLayout abi mLayout
+                        if not v.Agrees then
+                            err <- $"BAREWire.Hardware rejected union '{ms.ClefName}' member '{mf.ClefName}': finding={v.FirstFinding}"
+                        else
+                            if fAl > maxAlign then maxAlign <- fAl
+                            if mf.Size > maxSize then maxSize <- mf.Size
+                ui <- ui + 1
+            if err.Length > 0 then Error err
+            elif n = 0 then Ok ()
+            elif ms.Align <> maxAlign then
+                Error $"BAREWire.Hardware rejected union '{ms.ClefName}': declared alignment {ms.Align} differs from natural alignment {maxAlign}"
+            else
+                let expSz = alignUp maxSize maxAlign
+                if expSz < 0 || ms.Size <> expSz then
+                    Error $"BAREWire.Hardware rejected union '{ms.ClefName}': declared size {ms.Size} differs from natural size {expSz}"
+                else Ok ()
+
+// ---------------------------------------------------------------------------
+// String / Typedef Resolution Helpers (Pure-NTU Clef)
+// ---------------------------------------------------------------------------
+
+let isCIdentChar (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95
+
+let stripQualifierWord (ty: string) (word: string) : string =
+    let bs = fdStrToBytes ty
+    let n = ty.Length
+    let wl = word.Length
+    let out : int array = Array.zeroCreate (if n > 0 then n else 1)
+    let pos : int array = Array.zeroCreate 1
+    let mutable i = 0
+    while i < n do
+        let prevOk = i = 0 || not (isCIdentChar bs.[i - 1])
+        let nextOk = i + wl = n || not (isCIdentChar bs.[i + wl])
+        if prevOk && nextOk && fdStartsWithStr bs i n word then
+            i <- i + wl
+        else
+            fdEmitByte out pos bs.[i]
+            i <- i + 1
+    // Collapse multiple spaces & trim
+    let out2 : int array = Array.zeroCreate (if pos.[0] > 0 then pos.[0] else 1)
+    let pos2 : int array = Array.zeroCreate 1
+    let mutable j = 0
+    let mutable prevSp = true
+    while j < pos.[0] do
+        let c = out.[j]
+        if fdIsWs c then
+            if not prevSp then
+                fdEmitByte out2 pos2 32
+                prevSp <- true
+        else
+            fdEmitByte out2 pos2 c
+            prevSp <- false
+        j <- j + 1
+    let mutable finalLen = pos2.[0]
+    if finalLen > 0 && out2.[finalLen - 1] = 32 then finalLen <- finalLen - 1
+    fdSliceToStr out2 0 finalLen
+
+let cleanCType (raw: string) : string =
+    let s1 = stripQualifierWord raw "restrict"
+    let s2 = stripQualifierWord s1 "__restrict"
+    let s3 = stripQualifierWord s2 "__restrict__"
+    stripQualifierWord s3 "volatile"
+
+let extractReturnFromFnQualType (fnType: string) : string =
+    let bs = fdStrToBytes fnType
+    let n = fnType.Length
+    let mutable i = 0
+    while i < n && bs.[i] <> 40 do i <- i + 1
+    if i > 0 then trimAscii (fdSliceToStr bs 0 i) else trimAscii fnType
+
+let findTypedefTarget (tdNames: string array) (tdTargets: string array) (tdCount: int) (key: string) : string =
+    let mutable i = tdCount - 1
+    let mutable found = ""
+    while i >= 0 && found.Length = 0 do
+        if tdNames.[i] = key then found <- tdTargets.[i]
+        i <- i - 1
+    found
+
+let rec resolveTypedef (tdNames: string array) (tdTargets: string array) (tdCount: int) (depth: int) (rawTy: string) : string =
+    require (depth >= 0 && depth <= 12)
+    decreases (12 - depth)
+    let t = cleanCType rawTy
+    if depth >= 12 || t.Length = 0 || strContains t "(*)" then t
+    else
+        let hit = findTypedefTarget tdNames tdTargets tdCount t
+        if hit.Length > 0 && hit <> t then
+            resolveTypedef tdNames tdTargets tdCount (depth + 1) hit
+        elif strEndsWith t "* const" then
+            let inner = trimAscii (fdSliceToStr (fdStrToBytes t) 0 (t.Length - 7))
+            let res = resolveTypedef tdNames tdTargets tdCount (depth + 1) inner
+            String.concat2 res " * const"
+        elif strEndsWith t "*" then
+            let inner = trimAscii (fdSliceToStr (fdStrToBytes t) 0 (t.Length - 1))
+            let res = resolveTypedef tdNames tdTargets tdCount (depth + 1) inner
+            if strEndsWith res "*" then String.concat2 res "*"
+            else String.concat2 res " *"
+        elif strStartsWith t "const " then
+            let inner = trimAscii (fdSliceToStr (fdStrToBytes t) 6 (t.Length - 6))
+            let res = resolveTypedef tdNames tdTargets tdCount (depth + 1) inner
+            if strStartsWith res "const " then res
+            else String.concat2 "const " res
+        else t
+
+let isWantedFn (wanted: string array) (name: string) : bool =
+    if wanted.Length = 0 then true
+    else
+        let mutable i = 0
+        let mutable ok = false
+        while i < wanted.Length && not ok do
+            if wanted.[i] = name then ok <- true
+            i <- i + 1
+        ok
+
+// ---------------------------------------------------------------------------
+// 1. Clang JSON AST Ingestion over `Fidelity.Data.Json` + `SpanScanner`
+//    Streams top-level `"inner"` elements so multi-MB headers stay in O(1) arena!
+// ---------------------------------------------------------------------------
+
+let findBytesSubstr (buf: int array) (off: int) (len: int) (needle: string) : int =
+    let nl = needle.Length
+    if nl <= 0 || off < 0 || len < nl || off + len > buf.Length then -1
+    else
+        let nb = fdStrToBytes needle
+        let first = nb.[0]
+        let lim = off + len - nl
+        let mutable p = off
+        let mutable found = -1
+        while p <= lim && found < 0 do
+            if buf.[p] = first then
+                let mutable k = 1
+                while k < nl && buf.[p + k] = nb.[k] do k <- k + 1
+                if k = nl then found <- p
+            p <- p + 1
+        found
+
+/// Skip over one balanced JSON value (object, array, string, or primitive) starting at `startPos`.
+let skipJsonValueSlice (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    let mutable p = fdSkipWs buf startPos srcLen
+    if p >= srcLen then srcLen
+    else
+        let b = buf.[p]
+        if b = 34 then
+            p <- p + 1
+            while p < srcLen && buf.[p] <> 34 do
+                if buf.[p] = 92 && p + 1 < srcLen then p <- p + 2
+                else p <- p + 1
+            if p < srcLen then p + 1 else srcLen
+        elif b = 123 || b = 91 then
+            let mutable depth = 1
+            p <- p + 1
+            while p < srcLen && depth > 0 do
+                let c = buf.[p]
+                if c = 34 then
+                    p <- p + 1
+                    while p < srcLen && buf.[p] <> 34 do
+                        if buf.[p] = 92 && p + 1 < srcLen then p <- p + 2
+                        else p <- p + 1
+                    if p < srcLen then p <- p + 1
+                elif c = 123 || c = 91 then
+                    depth <- depth + 1
+                    p <- p + 1
+                elif c = 125 || c = 93 then
+                    depth <- depth - 1
+                    p <- p + 1
+                else
+                    p <- p + 1
+            p
+        else
+            while p < srcLen && buf.[p] <> 44 && buf.[p] <> 93 && buf.[p] <> 125 && not (fdIsWs buf.[p]) do
+                p <- p + 1
+            p
+
+let extractJsonQualAndDesugared (nodes: JsonNodeSoA) (textPool: int array) (elId: int) : string * string =
+    let tId = jsonProp nodes textPool elId "type"
+    if tId >= 0 && jsonKind nodes tId = JSON_OBJECT then
+        let q = jsonAsString nodes textPool (jsonProp nodes textPool tId "qualType")
+        let d = jsonAsString nodes textPool (jsonProp nodes textPool tId "desugaredQualType")
+        if d.Length > 0 then (q, d) else (q, q)
+    else ("", "")
+
+/// Parse a `clang -Xclang -ast-dump=json` payload using `Fidelity.Data.Json` + `SpanScanner`.
+let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: string array) : Result<CFunctionDecl array, string> =
+    let safeLen = if jsonLen < 0 then 0 elif jsonLen <= jsonBytes.Length then jsonLen else jsonBytes.Length
+    let p0 = fdSkipWs jsonBytes 0 safeLen
+    if p0 >= safeLen || jsonBytes.[p0] <> 123 then
+        Error "Clang AST JSON does not start with '{'"
+    else
+        // Locate top-level `"inner"` array inside root TranslationUnitDecl object
+        let innerKeyPos = findBytesSubstr jsonBytes p0 (safeLen - p0) "\"inner\""
+        if innerKeyPos < 0 then
+            Ok (Array.zeroCreate 0)
+        else
+            let mutable arrPos = innerKeyPos + 7
+            while arrPos < safeLen && jsonBytes.[arrPos] <> 91 do arrPos <- arrPos + 1
+            if arrPos >= safeLen then
+                Error "Clang AST JSON malformed: missing '[' after \"inner\""
+            else
+                // Pass 1 & 2 over top-level `"inner"` elements using bounded reusable Fidelity.Data.Json arena!
+                let tdCap = 16384
+                let tdNames : string array = Array.zeroCreate tdCap
+                let tdTargets : string array = Array.zeroCreate tdCap
+                let mutable tdCount = 0
+
+                let fnCap = 1024
+                let fnDecls : CFunctionDecl array = Array.zeroCreate fnCap
+                let mutable fnCount = 0
+
+                // Collect byte ranges of top-level FunctionDecl elements for Pass 2 (after all typedefs collected)
+                let fnSpanCap = 16384
+                let fnOffs : int array = Array.zeroCreate fnSpanCap
+                let fnLens : int array = Array.zeroCreate fnSpanCap
+                let mutable fnSpanCount = 0
+
+                // Reusable arena for Fidelity.Data.Json.jsonParseBytes per AST element
+                let mutable arenaNodeCap = 8192
+                let mutable arenaTextCap = 65536
+                let mutable jNodes = jsonNodeSoaCreate arenaNodeCap
+                let mutable jText : int array = Array.zeroCreate arenaTextCap
+                let jMeta : int array = Array.zeroCreate 8
+
+                let mutable p = fdSkipWs jsonBytes (arrPos + 1) safeLen
+                while p < safeLen && jsonBytes.[p] <> 93 do
+                    let elemStart = p
+                    let elemEnd = skipJsonValueSlice jsonBytes elemStart safeLen
+                    let elemLen = elemEnd - elemStart
+                    if elemLen > 2 && jsonBytes.[elemStart] = 123 then
+                        let isTypedef = findBytesSubstr jsonBytes elemStart (if elemLen < 256 then elemLen else 256) "\"TypedefDecl\"" >= 0
+                        let isFunc = (not isTypedef) && (findBytesSubstr jsonBytes elemStart (if elemLen < 256 then elemLen else 256) "\"FunctionDecl\"" >= 0)
+                        if isTypedef then
+                            if elemLen > arenaTextCap then
+                                arenaTextCap <- elemLen + 4096
+                                jText <- Array.zeroCreate arenaTextCap
+                            if elemLen / 4 + 256 > arenaNodeCap then
+                                arenaNodeCap <- elemLen / 4 + 256
+                                jNodes <- jsonNodeSoaCreate arenaNodeCap
+                            let slice : int array = Array.zeroCreate elemLen
+                            Array.blit jsonBytes elemStart slice 0 elemLen
+                            if jsonParseBytes slice elemLen jNodes jText jMeta = FD_OK then
+                                let root = jMeta.[4]
+                                if jsonAsString jNodes jText (jsonProp jNodes jText root "kind") = "TypedefDecl" then
+                                    let tdName = jsonAsString jNodes jText (jsonProp jNodes jText root "name")
+                                    let (_, tdDesug) = extractJsonQualAndDesugared jNodes jText root
+                                    if tdName.Length > 0 && tdDesug.Length > 0 && tdDesug <> tdName && tdCount < tdCap then
+                                        tdNames.[tdCount] <- tdName
+                                        tdTargets.[tdCount] <- tdDesug
+                                        tdCount <- tdCount + 1
+                        elif isFunc then
+                            if fnSpanCount < fnSpanCap then
+                                fnOffs.[fnSpanCount] <- elemStart
+                                fnLens.[fnSpanCount] <- elemLen
+                                fnSpanCount <- fnSpanCount + 1
+                    p <- fdSkipWs jsonBytes elemEnd safeLen
+                    if p < safeLen && jsonBytes.[p] = 44 then
+                        p <- fdSkipWs jsonBytes (p + 1) safeLen
+
+                // Pass 2: parse candidate FunctionDecl elements with Fidelity.Data.Json & resolve typedefs
+                let mutable fi = 0
+                while fi < fnSpanCount do
+                    let eStart = fnOffs.[fi]
+                    let eLen = fnLens.[fi]
+                    if eLen > arenaTextCap then
+                        arenaTextCap <- eLen + 4096
+                        jText <- Array.zeroCreate arenaTextCap
+                    if eLen / 4 + 256 > arenaNodeCap then
+                        arenaNodeCap <- eLen / 4 + 256
+                        jNodes <- jsonNodeSoaCreate arenaNodeCap
+                    let slice : int array = Array.zeroCreate eLen
+                    Array.blit jsonBytes eStart slice 0 eLen
+                    if jsonParseBytes slice eLen jNodes jText jMeta = FD_OK then
+                        let root = jMeta.[4]
+                        if jsonAsString jNodes jText (jsonProp jNodes jText root "kind") = "FunctionDecl" then
+                            let name = jsonAsString jNodes jText (jsonProp jNodes jText root "name")
+                            if name.Length > 0 && isWantedFn wantedFns name then
+                                let (qFn, dFn) = extractJsonQualAndDesugared jNodes jText root
+                                let retQ = extractReturnFromFnQualType qFn
+                                let retD = resolveTypedef tdNames tdTargets tdCount 0 (extractReturnFromFnQualType dFn)
+                                let isVar = strContains qFn "..."
+                                let chArr = jsonProp jNodes jText root "inner"
+                                let mutable pCount = 0
+                                if chArr >= 0 && chArr < jNodes.Data0.Length && jsonKind jNodes chArr = JSON_ARRAY then
+                                    let mutable cur = jNodes.Data0.[chArr]
+                                    while cur >= 0 && cur < jNodes.NextSib.Length do
+                                        if jsonAsString jNodes jText (jsonProp jNodes jText cur "kind") = "ParmVarDecl" then
+                                            pCount <- pCount + 1
+                                        cur <- jNodes.NextSib.[cur]
+                                let paramsArr : CParamDecl array = Array.zeroCreate pCount
+                                if pCount > 0 && chArr >= 0 && chArr < jNodes.Data0.Length then
+                                    let mutable cur = jNodes.Data0.[chArr]
+                                    let mutable pi = 0
+                                    while cur >= 0 && cur < jNodes.NextSib.Length && pi < pCount do
+                                        if jsonAsString jNodes jText (jsonProp jNodes jText cur "kind") = "ParmVarDecl" then
+                                            let rawNm = jsonAsString jNodes jText (jsonProp jNodes jText cur "name")
+                                            let pName = if rawNm.Length > 0 then rawNm else $"arg{pi}"
+                                            let (pq, pd) = extractJsonQualAndDesugared jNodes jText cur
+                                            let rpd = resolveTypedef tdNames tdTargets tdCount 0 pd
+                                            paramsArr.[pi] <- { Name = pName; QualType = pq; DesugaredType = rpd }
+                                            pi <- pi + 1
+                                        cur <- jNodes.NextSib.[cur]
+                                let decl : CFunctionDecl = {
+                                    Name = name
+                                    ReturnQualType = retQ
+                                    ReturnDesugaredType = retD
+                                    Params = paramsArr
+                                    IsVariadic = isVar
+                                }
+                                // Replace existing decl if duplicate prototype, else append
+                                let mutable existing = -1
+                                let mutable k = 0
+                                while k < fnCount && existing < 0 do
+                                    if fnDecls.[k].Name = name then existing <- k
+                                    k <- k + 1
+                                if existing >= 0 then
+                                    fnDecls.[existing] <- decl
+                                elif fnCount < fnCap then
+                                    fnDecls.[fnCount] <- decl
+                                    fnCount <- fnCount + 1
+                    fi <- fi + 1
+
+                let outFns : CFunctionDecl array = Array.zeroCreate fnCount
+                let mutable j = 0
+                while j < fnCount do
+                    outFns.[j] <- fnDecls.[j]
+                    j <- j + 1
+                Ok outFns
+
+let parseClangAstJsonString (jsonText: string) (wantedFns: string array) : Result<CFunctionDecl array, string> =
+    let bs = fdStrToBytes jsonText
+    parseClangAstJsonBytes bs jsonText.Length wantedFns
+
+// ---------------------------------------------------------------------------
+// 2. Vectorized `SpanScanner` C-Prototype Fallback Scanner (Zero Clang Needed!)
+//    Deterministic offline / in-memory C declaration + typedef scanner.
+// ---------------------------------------------------------------------------
+
+let skipCWsAndComments (src: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= src.Length)
+    let mutable p = fdSkipWs src startPos srcLen
+    let mutable cont = true
+    while cont && p < srcLen do
+        if p + 1 < srcLen && src.[p] = 47 && src.[p + 1] = 47 then
+            p <- fdSkipToEol src (p + 2) srcLen
+            p <- fdSkipWs src p srcLen
+        elif p + 1 < srcLen && src.[p] = 47 && src.[p + 1] = 42 then
+            p <- p + 2
+            while p + 1 < srcLen && not (src.[p] = 42 && src.[p + 1] = 47) do p <- p + 1
+            if p + 1 < srcLen then p <- p + 2 else p <- srcLen
+            p <- fdSkipWs src p srcLen
+        elif src.[p] = 35 then
+            // Preprocessor directive line (handling backslash continuation)
+            let mutable inPre = true
+            while inPre && p < srcLen do
+                p <- fdSkipToEol src p srcLen
+                let hasCont = p > 0 && src.[p - 1] = 92
+                if p < srcLen && src.[p] = 13 then p <- p + 1
+                if p < srcLen && src.[p] = 10 then p <- p + 1
+                if not hasCont then inPre <- false
+            p <- fdSkipWs src p srcLen
+        else
+            cont <- false
+    p
+
+let splitCParamDecl (rawParam: string) (idx: int) (tdNames: string array) (tdTargets: string array) (tdCount: int) : CParamDecl =
+    let p = cleanCType rawParam
+    // Check inline function pointer parameter: `ret (*name)(args)`
+    let bs = fdStrToBytes p
+    let n = p.Length
+    let mutable fnPtrPos = -1
+    let mutable i = 0
+    while i + 1 < n && fnPtrPos < 0 do
+        if bs.[i] = 40 && bs.[i + 1] = 42 then fnPtrPos <- i
+        i <- i + 1
+    if fnPtrPos >= 0 then
+        // Extract name between `(*` and `)`
+        let mutable ns = fnPtrPos + 2
+        while ns < n && fdIsWs bs.[ns] do ns <- ns + 1
+        let mutable ne = ns
+        while ne < n && isCIdentChar bs.[ne] do ne <- ne + 1
+        let pName = if ne > ns then fdSliceToStr bs ns (ne - ns) else $"arg{idx}"
+        let prefix = trimAscii (fdSliceToStr bs 0 fnPtrPos)
+        let mutable closeP = ne
+        while closeP < n && bs.[closeP] <> 41 do closeP <- closeP + 1
+        let suffix = if closeP + 1 < n then fdSliceToStr bs (closeP + 1) (n - closeP - 1) else "()"
+        let canonTy = String.concat2 prefix (String.concat2 " (*)" suffix)
+        { Name = pName; QualType = canonTy; DesugaredType = canonTy }
+    else
+        // Strip trailing array brackets `[]` -> pointer
+        let mutable endPos = n
+        let mutable isArr = false
+        while endPos > 0 && fdIsWs bs.[endPos - 1] do endPos <- endPos - 1
+        if endPos >= 2 && bs.[endPos - 1] = 93 then
+            let mutable lb = endPos - 1
+            while lb > 0 && bs.[lb] <> 91 do lb <- lb - 1
+            if bs.[lb] = 91 then
+                endPos <- lb
+                isArr <- true
+                while endPos > 0 && fdIsWs bs.[endPos - 1] do endPos <- endPos - 1
+        // Find trailing identifier if not a type keyword / pointer / const
+        let mutable idEnd = endPos
+        let mutable idStart = idEnd
+        while idStart > 0 && isCIdentChar bs.[idStart - 1] do idStart <- idStart - 1
+        let tailTok = fdSliceToStr bs idStart (idEnd - idStart)
+        let isTypeKw =
+            tailTok.Length = 0 || tailTok = "int" || tailTok = "char" || tailTok = "void" ||
+            tailTok = "long" || tailTok = "short" || tailTok = "signed" || tailTok = "unsigned" ||
+            tailTok = "float" || tailTok = "double" || tailTok = "const" || tailTok = "_Bool" ||
+            tailTok = "bool" || tailTok = "size_t" || tailTok = "ssize_t" ||
+            tailTok = "int8_t" || tailTok = "uint8_t" || tailTok = "int16_t" || tailTok = "uint16_t" ||
+            tailTok = "int32_t" || tailTok = "uint32_t" || tailTok = "int64_t" || tailTok = "uint64_t" ||
+            tailTok = "intptr_t" || tailTok = "uintptr_t" || tailTok = "ptrdiff_t" ||
+            (findTypedefTarget tdNames tdTargets tdCount tailTok).Length > 0
+        let (pName, rawTy) =
+            if idStart > 0 && not isTypeKw then
+                let tyPart = trimAscii (fdSliceToStr bs 0 idStart)
+                if tyPart.Length > 0 then (tailTok, tyPart)
+                else ($"arg{idx}", trimAscii (fdSliceToStr bs 0 endPos))
+            else
+                ($"arg{idx}", trimAscii (fdSliceToStr bs 0 endPos))
+        let qualTy = if isArr then String.concat2 rawTy " *" else rawTy
+        let desug = resolveTypedef tdNames tdTargets tdCount 0 qualTy
+        { Name = pName; QualType = qualTy; DesugaredType = desug }
+
+/// Scan offline/in-memory C declarations and typedefs using vectorized `SpanScanner`.
+let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string array) : CFunctionDecl array =
+    let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
+    let tdNames : string array = Array.zeroCreate 512
+    let tdTargets : string array = Array.zeroCreate 512
+    let mutable tdCount = 0
+
+    let fnDecls : CFunctionDecl array = Array.zeroCreate 512
+    let mutable fnCount = 0
+
+    let mutable p = skipCWsAndComments src 0 safeLen
+    while p < safeLen do
+        // Read one top-level declaration up to `;` or `{ ... }`
+        let stmtStart = p
+        let mutable braceDepth = 0
+        let mutable parenDepth = 0
+        let mutable hadBrace = false
+        let mutable stmtEnd = p
+        let mutable stopStmt = false
+        while p < safeLen && not stopStmt do
+            let c = src.[p]
+            if c = 47 && p + 1 < safeLen && (src.[p + 1] = 47 || src.[p + 1] = 42) then
+                p <- skipCWsAndComments src p safeLen
+            elif c = 34 || c = 39 then
+                let q = c
+                p <- p + 1
+                while p < safeLen && src.[p] <> q do
+                    if src.[p] = 92 && p + 1 < safeLen then p <- p + 2 else p <- p + 1
+                if p < safeLen then p <- p + 1
+            elif c = 40 then
+                parenDepth <- parenDepth + 1
+                p <- p + 1
+            elif c = 41 then
+                if parenDepth > 0 then parenDepth <- parenDepth - 1
+                p <- p + 1
+            elif c = 123 then
+                braceDepth <- braceDepth + 1
+                hadBrace <- true
+                p <- p + 1
+            elif c = 125 then
+                if braceDepth > 0 then braceDepth <- braceDepth - 1
+                p <- p + 1
+                if braceDepth = 0 && parenDepth = 0 then
+                    let pAfter = skipCWsAndComments src p safeLen
+                    if pAfter < safeLen && src.[pAfter] = 59 then
+                        stmtEnd <- pAfter
+                        p <- pAfter + 1
+                        stopStmt <- true
+                    else
+                        stmtEnd <- p
+                        stopStmt <- true
+            elif c = 59 && braceDepth = 0 && parenDepth = 0 then
+                stmtEnd <- p
+                p <- p + 1
+                stopStmt <- true
+            else
+                p <- p + 1
+
+        let stmt = trimAscii (fdSliceToStr src stmtStart (stmtEnd - stmtStart))
+        if stmt.Length > 0 && not hadBrace then
+            if strStartsWith stmt "typedef " then
+                let rest = trimAscii (fdSliceToStr (fdStrToBytes stmt) 8 (stmt.Length - 8))
+                let rbs = fdStrToBytes rest
+                let rn = rest.Length
+                // Function pointer typedef: `typedef int (*name)(args)`
+                let mutable fpIdx = -1
+                let mutable k = 0
+                while k + 1 < rn && fpIdx < 0 do
+                    if rbs.[k] = 40 && rbs.[k + 1] = 42 then fpIdx <- k
+                    k <- k + 1
+                if fpIdx >= 0 then
+                    let mutable ns = fpIdx + 2
+                    while ns < rn && fdIsWs rbs.[ns] do ns <- ns + 1
+                    let mutable ne = ns
+                    while ne < rn && isCIdentChar rbs.[ne] do ne <- ne + 1
+                    if ne > ns && tdCount < 512 then
+                        let tdNm = fdSliceToStr rbs ns (ne - ns)
+                        let prefix = trimAscii (fdSliceToStr rbs 0 fpIdx)
+                        let mutable cp = ne
+                        while cp < rn && rbs.[cp] <> 41 do cp <- cp + 1
+                        let suffix = if cp + 1 < rn then fdSliceToStr rbs (cp + 1) (rn - cp - 1) else "()"
+                        tdNames.[tdCount] <- tdNm
+                        tdTargets.[tdCount] <- String.concat2 prefix (String.concat2 " (*)" suffix)
+                        tdCount <- tdCount + 1
+                else
+                    // Regular typedef: `typedef <target> <alias>`
+                    let mutable ne = rn
+                    while ne > 0 && fdIsWs rbs.[ne - 1] do ne <- ne - 1
+                    let mutable ns = ne
+                    while ns > 0 && isCIdentChar rbs.[ns - 1] do ns <- ns - 1
+                    if ns > 0 && ne > ns && tdCount < 512 then
+                        let tdNm = fdSliceToStr rbs ns (ne - ns)
+                        let tdTgt = trimAscii (fdSliceToStr rbs 0 ns)
+                        if tdTgt.Length > 0 then
+                            tdNames.[tdCount] <- tdNm
+                            tdTargets.[tdCount] <- tdTgt
+                            tdCount <- tdCount + 1
+            else
+                // Function prototype: `[extern] RetType fnName(params)`
+                let sbs = fdStrToBytes stmt
+                let sn = stmt.Length
+                let mutable lp = -1
+                let mutable k = 0
+                while k < sn && lp < 0 do
+                    if sbs.[k] = 40 then lp <- k
+                    k <- k + 1
+                let mutable rp = sn - 1
+                while rp > lp && sbs.[rp] <> 41 do rp <- rp - 1
+                if lp > 0 && rp > lp then
+                    let mutable nameEnd = lp
+                    while nameEnd > 0 && fdIsWs sbs.[nameEnd - 1] do nameEnd <- nameEnd - 1
+                    let mutable nameStart = nameEnd
+                    while nameStart > 0 && isCIdentChar sbs.[nameStart - 1] do nameStart <- nameStart - 1
+                    if nameEnd > nameStart && nameStart > 0 then
+                        let fnName = fdSliceToStr sbs nameStart (nameEnd - nameStart)
+                        if isWantedFn wantedFns fnName then
+                            let rawRet0 = trimAscii (fdSliceToStr sbs 0 nameStart)
+                            let rawRet1 = stripQualifierWord (stripQualifierWord (stripQualifierWord rawRet0 "extern") "static") "inline"
+                            let retD = resolveTypedef tdNames tdTargets tdCount 0 rawRet1
+                            let paramListStr = trimAscii (fdSliceToStr sbs (lp + 1) (rp - lp - 1))
+                            let mutable isVar = false
+                            let paramsArr : CParamDecl array =
+                                if paramListStr.Length = 0 || paramListStr = "void" then
+                                    let emptyP : CParamDecl array = Array.zeroCreate 0
+                                    emptyP
+                                else
+                                    // Split params at top-level commas
+                                    let pbs = fdStrToBytes paramListStr
+                                    let pn = paramListStr.Length
+                                    let pStarts : int array = Array.zeroCreate 64
+                                    let pLens : int array = Array.zeroCreate 64
+                                    let mutable pCnt = 0
+                                    let mutable curS = 0
+                                    let mutable pd = 0
+                                    let mutable j = 0
+                                    while j <= pn do
+                                        if j = pn || (pbs.[j] = 44 && pd = 0) then
+                                            if pCnt < 64 then
+                                                pStarts.[pCnt] <- curS
+                                                pLens.[pCnt] <- j - curS
+                                                pCnt <- pCnt + 1
+                                            curS <- j + 1
+                                        elif pbs.[j] = 40 then pd <- pd + 1
+                                        elif pbs.[j] = 41 && pd > 0 then pd <- pd - 1
+                                        j <- j + 1
+                                    let tmp : CParamDecl array = Array.zeroCreate pCnt
+                                    let mutable actual = 0
+                                    let mutable pi = 0
+                                    while pi < pCnt do
+                                        let piece = trimAscii (fdSliceToStr pbs pStarts.[pi] pLens.[pi])
+                                        if piece = "..." then
+                                            isVar <- true
+                                        elif piece.Length > 0 then
+                                            tmp.[actual] <- splitCParamDecl piece actual tdNames tdTargets tdCount
+                                            actual <- actual + 1
+                                        pi <- pi + 1
+                                    if actual = pCnt then tmp
+                                    else
+                                        let exact : CParamDecl array = Array.zeroCreate actual
+                                        let mutable m = 0
+                                        while m < actual do
+                                            exact.[m] <- tmp.[m]
+                                            m <- m + 1
+                                        exact
+                            let decl : CFunctionDecl = {
+                                Name = fnName
+                                ReturnQualType = rawRet1
+                                ReturnDesugaredType = retD
+                                Params = paramsArr
+                                IsVariadic = isVar
+                            }
+                            let mutable existing = -1
+                            let mutable ei = 0
+                            while ei < fnCount && existing < 0 do
+                                if fnDecls.[ei].Name = fnName then existing <- ei
+                                ei <- ei + 1
+                            if existing >= 0 then
+                                fnDecls.[existing] <- decl
+                            elif fnCount < 512 then
+                                fnDecls.[fnCount] <- decl
+                                fnCount <- fnCount + 1
+        p <- skipCWsAndComments src p safeLen
+
+    let result : CFunctionDecl array = Array.zeroCreate fnCount
+    let mutable ri = 0
+    while ri < fnCount do
+        result.[ri] <- fnDecls.[ri]
+        ri <- ri + 1
+    result
+
+let scanCDeclarationsString (headerText: string) (wantedFns: string array) : CFunctionDecl array =
+    let bs = fdStrToBytes headerText
+    scanCDeclarationsBytes bs headerText.Length wantedFns
+
+// ---------------------------------------------------------------------------
+// 3. Cross-Platform Process Execution via `Composer.Hosting` (Zero .NET!)
+// ---------------------------------------------------------------------------
+
+let hiIsWindows () : bool =
+    let buf : int array = Array.zeroCreate 512
+    w_get_module_filename 0 buf 512 > 0
+
+let hiWriteU32LE (buf: int array) (off: int) (v: int) : unit =
+    buf.[off] <- v &&& 255
+    buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
+    buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
+    buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
+
+let hiWriteU64LE (buf: int array) (off: int) (v: int) : unit =
+    hiWriteU32LE buf off (v &&& 0xFFFFFFFF)
+    hiWriteU32LE buf (off + 4) (Bits.shrUnsigned v 32)
+
+let hiReadU32LE (buf: int array) (off: int) : int =
+    (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| ((buf.[off + 2] &&& 255) <<< 16) ||| ((buf.[off + 3] &&& 255) <<< 24)
+
+let hiReadU64LE (buf: int array) (off: int) : int =
+    (hiReadU32LE buf off) ||| ((hiReadU32LE buf (off + 4)) <<< 32)
+
+let hiAppendWinArg (buf: int array) (pos: int array) (arg: string) : unit =
+    require (pos.Length >= 1)
+    let bs = fdStrToBytes arg
+    let n = arg.Length
+    let mutable needQ = n = 0
+    let mutable i = 0
+    while i < n && not needQ do
+        if bs.[i] = 32 || bs.[i] = 9 || bs.[i] = 34 then needQ <- true
+        i <- i + 1
+    if not needQ then
+        fdEmitSlice buf pos bs 0 n
+    else
+        fdEmitByte buf pos 34
+        let mutable j = 0
+        let mutable backslashes = 0
+        while j < n do
+            let c = bs.[j]
+            if c = 92 then
+                backslashes <- backslashes + 1
+            elif c = 34 then
+                let mutable k = 0
+                while k < backslashes * 2 + 1 do
+                    fdEmitByte buf pos 92
+                    k <- k + 1
+                fdEmitByte buf pos 34
+                backslashes <- 0
+            else
+                let mutable k = 0
+                while k < backslashes do
+                    fdEmitByte buf pos 92
+                    k <- k + 1
+                fdEmitByte buf pos c
+                backslashes <- 0
+            j <- j + 1
+        let mutable k2 = 0
+        while k2 < backslashes * 2 do
+            fdEmitByte buf pos 92
+            k2 <- k2 + 1
+        fdEmitByte buf pos 34
+
+let hiRunExec (file: string) (args: string array) (stdinFile: string) (stdoutFile: string) (quietStderr: bool) : int =
+    if hiIsWindows () then
+        let cmdBuf : int array = Array.zeroCreate 8192
+        let cmdPos : int array = Array.zeroCreate 1
+        hiAppendWinArg cmdBuf cmdPos file
+        let mutable ai = 1
+        while ai < args.Length do
+            fdEmitByte cmdBuf cmdPos 32
+            hiAppendWinArg cmdBuf cmdPos args.[ai]
+            ai <- ai + 1
+        let exactCmd : int array = Array.zeroCreate (cmdPos.[0] + 1)
+        Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
+        exactCmd.[cmdPos.[0]] <- 0
+        let si : int array = Array.zeroCreate 104
+        hiWriteU32LE si 0 104
+        let pi : int array = Array.zeroCreate 24
+        let sa : int array = Array.zeroCreate 24
+        hiWriteU32LE sa 0 24
+        hiWriteU32LE sa 16 1
+        let needRedir = stdinFile.Length > 0 || stdoutFile.Length > 0 || quietStderr
+        let mutable hIn = -1
+        let mutable hOut = -1
+        let mutable hErr = -1
+        let mutable closeIn = false
+        let mutable closeOut = false
+        let mutable closeErr = false
+        let mutable openOk = true
+        if needRedir then
+            if stdinFile.Length > 0 then
+                hIn <- w_create_file stdinFile 2147483648 1 sa 3 128 0
+                if hIn = -1 then openOk <- false else closeIn <- true
+            else hIn <- w_get_std_handle (-10)
+            if openOk && stdoutFile.Length > 0 then
+                hOut <- w_create_file stdoutFile 1073741824 1 sa 2 128 0
+                if hOut = -1 then openOk <- false else closeOut <- true
+            elif openOk then hOut <- w_get_std_handle (-11)
+            if openOk && quietStderr then
+                hErr <- w_create_file "NUL" 1073741824 3 sa 3 128 0
+                if hErr = -1 then openOk <- false else closeErr <- true
+            elif openOk then hErr <- w_get_std_handle (-12)
+            if openOk then
+                hiWriteU32LE si 60 256
+                hiWriteU64LE si 80 hIn
+                hiWriteU64LE si 88 hOut
+                hiWriteU64LE si 96 hErr
+        if not openOk then
+            if closeIn then let _ = w_close_handle hIn in ()
+            if closeOut then let _ = w_close_handle hOut in ()
+            if closeErr then let _ = w_close_handle hErr in ()
+            126
+        else
+            let inh = if needRedir then 1 else 0
+            let ok = w_create_process 0 exactCmd 0 0 inh 0 0 0 si pi
+            if closeIn then let _ = w_close_handle hIn in ()
+            if closeOut then let _ = w_close_handle hOut in ()
+            if closeErr then let _ = w_close_handle hErr in ()
+            if ok = 0 then 127
+            else
+                let hProc = hiReadU64LE pi 0
+                let hThread = hiReadU64LE pi 8
+                let _ = w_close_handle hThread
+                let _ = w_wait_for_single_object hProc 0xFFFFFFFF
+                let codeBuf : int array = Array.zeroCreate 4
+                let gotCode = w_get_exit_code_process hProc codeBuf
+                let _ = w_close_handle hProc
+                if gotCode = 0 then -1 else hiReadU32LE codeBuf 0
+    else
+        let pid = c_fork ()
+        if pid < 0 then -1
+        elif pid = 0 then
+            if stdinFile.Length > 0 then
+                let inFd = c_open stdinFile (int PosixOpenFlag.RdOnly) 0
+                if inFd < 0 then c_exit 126
+                let _ = c_dup2 inFd 0
+                let _ = c_close inFd
+                ()
+            if stdoutFile.Length > 0 then
+                let outFd = c_open stdoutFile (int PosixOpenFlag.WrOnlyCreatTrunc) 420
+                if outFd < 0 then c_exit 126
+                let _ = c_dup2 outFd 1
+                let _ = c_close outFd
+                ()
+            if quietStderr then
+                let devNull = c_open "/dev/null" 1 0
+                if devNull >= 0 then
+                    let _ = c_dup2 devNull 2
+                    let _ = c_close devNull
+                    ()
+            let argc = args.Length
+            let argvPtrs : int array = Array.zeroCreate (argc + 1)
+            let mutable i = 0
+            while i < argc do
+                argvPtrs.[i] <- c_strdup args.[i]
+                i <- i + 1
+            argvPtrs.[argc] <- 0
+            let _ = c_execvp file argvPtrs
+            c_exit 127
+            127
+        else
+            let stBuf : int array = Array.zeroCreate 4
+            let wr = c_waitpid pid stBuf 0
+            if wr < 0 then -1
+            else
+                let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
+                if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255
+                else 128 + (wstatus &&& 127)
+
+let hiTempPath (suffix: string) : string =
+    if hiIsWindows () then
+        let buf : int array = Array.zeroCreate 512
+        let n = w_get_temp_path 512 buf
+        let pid = w_get_current_process_id ()
+        let baseDir = if n > 0 && n < 512 then fdSliceToStr buf 0 n else ".\\"
+        $"{baseDir}farscape_{pid}_{suffix}"
+    else
+        $"/tmp/farscape_{suffix}"
+
+let hiToWslPath (winPath: string) : string =
+    let bs = fdStrToBytes winPath
+    let n = winPath.Length
+    let out : int array = Array.zeroCreate (n + 16)
+    let pos : int array = Array.zeroCreate 1
+    if n >= 2 && bs.[1] = 58 then
+        let c0 = bs.[0]
+        let drv = if c0 >= 65 && c0 <= 90 then c0 + 32 else c0
+        fdEmitStr out pos "/mnt/"
+        fdEmitByte out pos drv
+        let mutable i = 2
+        while i < n do
+            fdEmitByte out pos (if bs.[i] = 92 then 47 else bs.[i])
+            i <- i + 1
+    else
+        let mutable i = 0
+        while i < n do
+            fdEmitByte out pos (if bs.[i] = 92 then 47 else bs.[i])
+            i <- i + 1
+    fdSliceToStr out 0 pos.[0]
+
+let buildOverlayPreamble (overlay: FarscapeOverlay) (out: int array) (pos: int array) : unit =
+    require (pos.Length >= 1)
+    let mutable di = 0
+    while di < overlay.Defines.Length do
+        let d = trimAscii overlay.Defines.[di]
+        if d.Length > 0 then
+            let dbs = fdStrToBytes d
+            let mutable eq = -1
+            let mutable k = 0
+            while k < d.Length && eq < 0 do
+                if dbs.[k] = 61 then eq <- k
+                k <- k + 1
+            if eq > 0 then
+                fdEmitStr out pos "#define "
+                fdEmitStr out pos (trimAscii (fdSliceToStr dbs 0 eq))
+                fdEmitByte out pos 32
+                fdEmitStr out pos (trimAscii (fdSliceToStr dbs (eq + 1) (d.Length - eq - 1)))
+                fdEmitByte out pos 10
+            else
+                fdEmitStr out pos "#define "
+                fdEmitStr out pos d
+                fdEmitByte out pos 10
+        di <- di + 1
+    let mutable hi = 0
+    while hi < overlay.Headers.Length do
+        let h = trimAscii overlay.Headers.[hi]
+        if strStartsWith h "\"" && strEndsWith h "\"" then
+            fdEmitStr out pos "#include "
+            fdEmitStr out pos h
+            fdEmitByte out pos 10
+        else
+            fdEmitStr out pos "#include <"
+            fdEmitStr out pos h
+            fdEmitStr out pos ">\n"
+        hi <- hi + 1
+
+let formatIncludeFlags (isWin: bool) (dirs: string array) : string =
+    if dirs.Length = 0 then ""
+    else
+        let out : int array = Array.zeroCreate 4096
+        let pos : int array = Array.zeroCreate 1
+        let mutable i = 0
+        while i < dirs.Length do
+            let d = trimAscii dirs.[i]
+            if d.Length > 0 then
+                let mapped = if isWin && not (strStartsWith d "/") then hiToWslPath d else d
+                fdEmitStr out pos " -I'"
+                fdEmitStr out pos mapped
+                fdEmitByte out pos 39
+            i <- i + 1
+        fdSliceToStr out 0 pos.[0]
+
+let collectWantedFunctions (overlay: FarscapeOverlay) : string array =
+    let total = overlay.IncludeFunctions.Length + overlay.Functions.Length
+    let tmp : string array = Array.zeroCreate total
+    let mutable cnt = 0
+    let mutable i = 0
+    while i < overlay.IncludeFunctions.Length do
+        let nm = overlay.IncludeFunctions.[i]
+        let mutable dup = false
+        let mutable k = 0
+        while k < cnt && not dup do
+            if tmp.[k] = nm then dup <- true
+            k <- k + 1
+        if not dup then
+            tmp.[cnt] <- nm
+            cnt <- cnt + 1
+        i <- i + 1
+    let mutable j = 0
+    while j < overlay.Functions.Length do
+        let nm = overlay.Functions.[j].CName
+        let mutable dup = false
+        let mutable k = 0
+        while k < cnt && not dup do
+            if tmp.[k] = nm then dup <- true
+            k <- k + 1
+        if not dup then
+            tmp.[cnt] <- nm
+            cnt <- cnt + 1
+        j <- j + 1
+    let exact : string array = Array.zeroCreate cnt
+    let mutable m = 0
+    while m < cnt do
+        exact.[m] <- tmp.[m]
+        m <- m + 1
+    exact
+
+type ClangOutput = {
+    Bytes: int array
+    Len: int
+}
+
+let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag: string) : Result<ClangOutput, string> =
+    let inPath = hiTempPath $"{tag}_in.c"
+    let outPath = hiTempPath $"{tag}_out.txt"
+    if writeFileBytes inPath stdinBytes stdinLen <> 0 then
+        Error $"Failed to write temporary clang input '{inPath}'"
+    else
+        let rc =
+            if hiIsWindows () then
+                let args7 : string array = Array.zeroCreate 7
+                args7.[0] <- "wsl.exe"
+                args7.[1] <- "-d"
+                args7.[2] <- "Ubuntu"
+                args7.[3] <- "--exec"
+                args7.[4] <- "bash"
+                args7.[5] <- "-lc"
+                args7.[6] <- bashCmd
+                hiRunExec "wsl.exe" args7 inPath outPath true
+            else
+                let args3 : string array = Array.zeroCreate 3
+                args3.[0] <- "bash"
+                args3.[1] <- "-lc"
+                args3.[2] <- bashCmd
+                hiRunExec "bash" args3 inPath outPath true
+        let _ = c_unlink inPath
+        if rc <> 0 then
+            let _ = c_unlink outPath
+            Error $"Offline clang command failed with exit code {rc}"
+        else
+            let rSt : int array = Array.zeroCreate 64
+            let outBytes = readFileBytes outPath rSt
+            let _ = c_unlink outPath
+            if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                Error $"Failed to read clang output from '{outPath}'"
+            else
+                Ok { Bytes = outBytes; Len = rSt.[(stSlotIdx StateSlot.SrcLen)] }
+
+/// Run live `clang -Xclang -ast-dump=json -fsyntax-only` via `Composer.Hosting` and parse with `Fidelity.Data.Json`.
+let ingestFunctionsLive (overlay: FarscapeOverlay) : Result<CFunctionDecl array, string> =
+    let preBuf : int array = Array.zeroCreate 16384
+    let prePos : int array = Array.zeroCreate 1
+    buildOverlayPreamble overlay preBuf prePos
+    let incFlags = formatIncludeFlags (hiIsWindows ()) overlay.IncludeDirs
+    let cmd = $"clang -x c{incFlags} -Xclang -ast-dump=json -fsyntax-only -"
+    match runClangBash cmd preBuf prePos.[0] "ast" with
+    | Error e -> Error $"Offline clang AST dump failed: {e}"
+    | Ok res ->
+        let wanted = collectWantedFunctions overlay
+        parseClangAstJsonBytes res.Bytes res.Len wanted
+
+/// Run live C11 `_Generic` + `sizeof`/`_Alignof`/`offsetof` probe via `clang` and validate with `BAREWire.Hardware`.
+let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStruct array, string> =
+    if overlay.Structs.Length = 0 then Ok (Array.zeroCreate 0)
+    else
+        let sb : int array = Array.zeroCreate 65536
+        let pos : int array = Array.zeroCreate 1
+        fdEmitStr sb pos "#include <stddef.h>\n#include <stdio.h>\n#include <stdbool.h>\n"
+        buildOverlayPreamble overlay sb pos
+        fdEmitStr sb pos "#define FARSCAPE_FIELD_KIND(expr) \\\n"
+        fdEmitStr sb pos "  _Generic((expr), \\\n"
+        fdEmitStr sb pos "    _Bool: \"bool\", float: \"float\", double: \"float\", long double: \"float\", \\\n"
+        fdEmitStr sb pos "    signed char: \"sint\", short: \"sint\", int: \"sint\", long: \"sint\", long long: \"sint\", \\\n"
+        fdEmitStr sb pos "    unsigned char: \"uint\", unsigned short: \"uint\", unsigned int: \"uint\", unsigned long: \"uint\", unsigned long long: \"uint\", \\\n"
+        fdEmitStr sb pos "    char: (((char)-1 < 0) ? \"sint\" : \"uint\"), \\\n"
+        fdEmitStr sb pos "    default: (__builtin_classify_type(expr) == 5 ? (__builtin_types_compatible_p(__typeof__(expr), __typeof__(0 ? (expr) : (expr))) ? \"ptr\" : \"array\") : (__builtin_classify_type(expr) == 8 ? \"float\" : (__builtin_classify_type(expr) == 4 ? \"bool\" : (__builtin_classify_type(expr) == 1 || __builtin_classify_type(expr) == 3 ? \"sint\" : \"other\")))))\n"
+        fdEmitStr sb pos "int main(void) {\n"
+        let mutable si = 0
+        while si < overlay.Structs.Length do
+            let s = overlay.Structs.[si]
+            fdEmitStr sb pos "  printf(\"STRUCT|"
+            fdEmitStr sb pos s.CName
+            fdEmitStr sb pos "|%zu|%zu\\n\", sizeof("
+            fdEmitStr sb pos s.CName
+            fdEmitStr sb pos "), _Alignof("
+            fdEmitStr sb pos s.CName
+            fdEmitStr sb pos "));\n"
+            let mutable fi = 0
+            while fi < s.Fields.Length do
+                let f = s.Fields.[fi]
+                let fExpr = $"(({s.CName}*)0)->{f.CName}"
+                fdEmitStr sb pos "  printf(\"FIELD|"
+                fdEmitStr sb pos s.CName
+                fdEmitStr sb pos "|"
+                fdEmitStr sb pos f.CName
+                fdEmitStr sb pos "|%zu|%zu|%zu|%s\\n\", offsetof("
+                fdEmitStr sb pos s.CName
+                fdEmitStr sb pos ", "
+                fdEmitStr sb pos f.CName
+                fdEmitStr sb pos "), sizeof("
+                fdEmitStr sb pos fExpr
+                fdEmitStr sb pos "), _Alignof("
+                fdEmitStr sb pos fExpr
+                fdEmitStr sb pos "), FARSCAPE_FIELD_KIND("
+                fdEmitStr sb pos fExpr
+                fdEmitStr sb pos "));\n"
+                fi <- fi + 1
+            si <- si + 1
+        fdEmitStr sb pos "  return 0;\n}\n"
+
+        let incFlags = formatIncludeFlags (hiIsWindows ()) overlay.IncludeDirs
+        let bashCmd = $"tmp=$(mktemp -d) && cat > \"$tmp/probe.c\" && clang -O0{incFlags} \"$tmp/probe.c\" -o \"$tmp/probe\" && \"$tmp/probe\"; rc=$?; rm -rf \"$tmp\"; exit $rc"
+        match runClangBash bashCmd sb pos.[0] "probe" with
+        | Error e -> Error $"Offline ABI struct probe failed: {e}"
+        | Ok res ->
+            let outBytes = res.Bytes
+            let outLen = res.Len
+            // Parse `STRUCT|name|sz|al` and `FIELD|sname|fname|off|sz|al|kind` lines
+            let sNames : string array = Array.zeroCreate 256
+            let sSizes : int array = Array.zeroCreate 256
+            let sAligns : int array = Array.zeroCreate 256
+            let mutable sCnt = 0
+
+            let fKeys : string array = Array.zeroCreate 1024
+            let fOffs : int array = Array.zeroCreate 1024
+            let fSizes : int array = Array.zeroCreate 1024
+            let fAligns : int array = Array.zeroCreate 1024
+            let fKinds : string array = Array.zeroCreate 1024
+            let mutable fCnt = 0
+
+            let numOut : int array = Array.zeroCreate 1
+            let mutable p = 0
+            while p < outLen do
+                let ls = p
+                while p < outLen && outBytes.[p] <> 10 do p <- p + 1
+                let le = if p > ls && outBytes.[p - 1] = 13 then p - 1 else p
+                if p < outLen then p <- p + 1
+                if le > ls then
+                    // Split by '|' (124)
+                    let pStarts : int array = Array.zeroCreate 10
+                    let pLens : int array = Array.zeroCreate 10
+                    let mutable pc = 0
+                    let mutable cs = ls
+                    let mutable k = ls
+                    while k <= le do
+                        if k = le || outBytes.[k] = 124 then
+                            if pc < 10 then
+                                pStarts.[pc] <- cs
+                                pLens.[pc] <- k - cs
+                                pc <- pc + 1
+                            cs <- k + 1
+                        k <- k + 1
+                    if pc >= 4 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "STRUCT" && sCnt < 256 then
+                        sNames.[sCnt] <- fdSliceToStr outBytes pStarts.[1] pLens.[1]
+                        if fdTryParseInt64Slice outBytes pStarts.[2] pLens.[2] numOut <> 0 then sSizes.[sCnt] <- numOut.[0]
+                        if fdTryParseInt64Slice outBytes pStarts.[3] pLens.[3] numOut <> 0 then sAligns.[sCnt] <- numOut.[0]
+                        sCnt <- sCnt + 1
+                    elif pc >= 7 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "FIELD" && fCnt < 1024 then
+                        let sn = fdSliceToStr outBytes pStarts.[1] pLens.[1]
+                        let fnm = fdSliceToStr outBytes pStarts.[2] pLens.[2]
+                        fKeys.[fCnt] <- $"{sn}.{fnm}"
+                        if fdTryParseInt64Slice outBytes pStarts.[3] pLens.[3] numOut <> 0 then fOffs.[fCnt] <- numOut.[0]
+                        if fdTryParseInt64Slice outBytes pStarts.[4] pLens.[4] numOut <> 0 then fSizes.[fCnt] <- numOut.[0]
+                        if fdTryParseInt64Slice outBytes pStarts.[5] pLens.[5] numOut <> 0 then fAligns.[fCnt] <- numOut.[0]
+                        fKinds.[fCnt] <- fdSliceToStr outBytes pStarts.[6] pLens.[6]
+                        fCnt <- fCnt + 1
+
+            let abi = abiProfileOfTriple overlay.TargetTriple
+            let measured : MeasuredStruct array = Array.zeroCreate overlay.Structs.Length
+            let mutable vErr = ""
+            let mutable i = 0
+            while i < overlay.Structs.Length && vErr.Length = 0 do
+                let sp = overlay.Structs.[i]
+                let mutable sIdx = -1
+                let mutable sk = 0
+                while sk < sCnt && sIdx < 0 do
+                    if sNames.[sk] = sp.CName then sIdx <- sk
+                    sk <- sk + 1
+                if sIdx < 0 then
+                    vErr <- $"Missing probe output for struct '{sp.CName}'"
+                else
+                    let mFields : MeasuredField array = Array.zeroCreate sp.Fields.Length
+                    let mutable fi = 0
+                    while fi < sp.Fields.Length && vErr.Length = 0 do
+                        let fm = sp.Fields.[fi]
+                        let key = $"{sp.CName}.{fm.CName}"
+                        let mutable fIdx = -1
+                        let mutable fk = 0
+                        while fk < fCnt && fIdx < 0 do
+                            if fKeys.[fk] = key then fIdx <- fk
+                            fk <- fk + 1
+                        if fIdx < 0 then
+                            vErr <- $"Missing probe output for field '{key}'"
+                        else
+                            let repr = inferReprFromKind fSizes.[fIdx] fAligns.[fIdx] fKinds.[fIdx]
+                            mFields.[fi] <- {
+                                CName = fm.CName
+                                ClefName = fm.ClefName
+                                Offset = fOffs.[fIdx]
+                                Size = fSizes.[fIdx]
+                                Align = fAligns.[fIdx]
+                                Repr = repr
+                            }
+                        fi <- fi + 1
+                    if vErr.Length = 0 then
+                        let ms : MeasuredStruct = {
+                            CName = sp.CName
+                            ClefName = sp.ClefName
+                            Size = sSizes.[sIdx]
+                            Align = sAligns.[sIdx]
+                            IsUnion = sp.IsUnion
+                            Fields = mFields
+                        }
+                        match validateMeasuredStruct abi ms with
+                        | Error e -> vErr <- e
+                        | Ok () -> measured.[i] <- ms
+                i <- i + 1
+            if vErr.Length > 0 then Error vErr
+            else Ok measured

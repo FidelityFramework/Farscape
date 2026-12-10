@@ -1,0 +1,47 @@
+[library]
+module = "Farscape.Generated.Bzlib"
+name = "bz2"
+target = "x86_64-unknown-linux-gnu"
+headers = ["bzlib.h"]
+functions = [
+  "BZ2_bzlibVersion",
+  "BZ2_bzBuffToBuffCompress",
+  "BZ2_bzBuffToBuffDecompress"
+]
+
+[functions.BZ2_bzlibVersion]
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+
+[functions.BZ2_bzBuffToBuffCompress.params.dest]
+by_ref = "WriteOnly"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.BZ2_bzBuffToBuffCompress.params.destLen]
+by_ref = "ReadWrite"
+abi = "Uint32"
+clef_type = "int array"
+
+[functions.BZ2_bzBuffToBuffCompress.params.source]
+by_ref = "ReadOnly"
+abi = "Uint8"
+counted_by = "sourceLen"
+clef_type = "int array"
+
+[functions.BZ2_bzBuffToBuffDecompress.params.dest]
+by_ref = "WriteOnly"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.BZ2_bzBuffToBuffDecompress.params.destLen]
+by_ref = "ReadWrite"
+abi = "Uint32"
+clef_type = "int array"
+
+[functions.BZ2_bzBuffToBuffDecompress.params.source]
+by_ref = "ReadOnly"
+abi = "Uint8"
+counted_by = "sourceLen"
+clef_type = "int array"

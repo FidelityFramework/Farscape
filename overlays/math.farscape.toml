@@ -1,0 +1,43 @@
+[library]
+module = "Farscape.Generated.Math"
+name = "m"
+target = "x86_64-unknown-linux-gnu"
+headers = ["math.h"]
+functions = [
+  "sin",
+  "cos",
+  "sqrt",
+  "pow",
+  "fma",
+  "floor",
+  "ceil",
+  "atan2",
+  "fabs"
+]
+
+[functions.sin]
+clef_name = "c_sin"
+
+[functions.cos]
+clef_name = "c_cos"
+
+[functions.sqrt]
+clef_name = "c_sqrt"
+
+[functions.pow]
+clef_name = "c_pow"
+
+[functions.fma]
+clef_name = "c_fma"
+
+[functions.floor]
+clef_name = "c_floor"
+
+[functions.ceil]
+clef_name = "c_ceil"
+
+[functions.atan2]
+clef_name = "c_atan2"
+
+[functions.fabs]
+clef_name = "c_fabs"

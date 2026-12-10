@@ -1,0 +1,660 @@
+module Farscape.Jsir.Ingest
+
+// Pure-NTU Clef flat Structure-of-Arrays (SoA) ingester for Google's
+// `jsir_gen --passes=source2ast,ast2jsir` MLIR dialect text (`jsir.*` / `jshir.*`).
+// Authoritative spec: clef-lang-spec/spec/javascript-boundary.md §5.2, §7.2, §9.
+//
+// Zero width-named types, zero literal suffixes, zero exceptions, zero managed heap lists.
+// Every identifier and string slice lives inside a single contiguous UTF-8 byte pool (`int array`).
+
+// ---------------------------------------------------------------------------
+// JSIR Behavioral Fact Bitmask (bits 0..6)
+// ---------------------------------------------------------------------------
+
+let [<Literal>] FACT_NONE           = 0
+let [<Literal>] FACT_THROWS         = 1    // bit 0: synchronous `jsir.throw_statement`
+let [<Literal>] FACT_REJECTS        = 2    // bit 1: `Promise.reject(...)` / async rejection
+let [<Literal>] FACT_RET_UNDEF      = 4    // bit 2: returns `undefined` or implicit fallthrough
+let [<Literal>] FACT_RET_NULL       = 8    // bit 3: returns `jsir.null_literal`
+let [<Literal>] FACT_HAS_IN_CHECK   = 16   // bit 4: `'k' in o` or `Object.hasOwn(o, k)`
+let [<Literal>] FACT_MUTATES_PARAM  = 32   // bit 5: assignment/update mutating member property
+let [<Literal>] FACT_DYNAMIC_ESCAPE = 64   // bit 6: eval / Function / Proxy / Reflect / with / unknown callee
+let [<Literal>] FACT_ALL_MASK       = 127
+
+// Compile-time Proof Guard 1 [DIRECT]:
+// All 7 JSIR fact bits are distinct powers of two whose sum/union equals FACT_ALL_MASK (127).
+prove (((1 + 2 + 4 + 8 + 16 + 32 + 64) = 127) && ((1 &&& 0) = 0) && ((2 &&& 1) = 0) && ((4 &&& 3) = 0) && ((8 &&& 7) = 0) && ((16 &&& 15) = 0) && ((32 &&& 31) = 0) && ((64 &&& 63) = 0) && (((((1 ||| 2) ||| (4 ||| 8)) ||| ((16 ||| 32) ||| 64))) = 127))
+
+// Compile-time Proof Guard 2 [DIRECT]:
+// Flat SoA name-pool slicing stays strictly within pool bounds without integer wrap-around.
+prove jsir_soa_name_slice_bounds (poolLen: int) (off: int) (len: int) =
+    require (poolLen >= 0 && off >= 0 && len >= 0 && off <= poolLen && len <= poolLen - off)
+    let sliceEnd = off + len
+    ensure (0 <= off && off <= sliceEnd && sliceEnd <= poolLen)
+
+// Compile-time Proof Guard 3 [DIRECT]:
+// Call edge indices stay valid inside the SoA function table (or -1 for unresolved external callee).
+prove jsir_call_edge_index_bounds (fnCount: int) (caller: int) (callee: int) =
+    require (fnCount >= 1 && 0 <= caller && caller < fnCount)
+    if callee = -1 then
+        prove (caller >= 0 && caller < fnCount && callee < 0)
+    elif 0 <= callee && callee < fnCount then
+        prove (caller >= 0 && caller < fnCount && callee < fnCount)
+    else
+        ()
+
+// ---------------------------------------------------------------------------
+// Flat SoA JSIR Module Representation
+// ---------------------------------------------------------------------------
+
+type JsirModule = {
+    NamePool: int array
+    NamePoolLen: int
+    FnCount: int
+    FnNameOff: int array
+    FnNameLen: int array
+    FnFacts: int array
+    FnParamCount: int array
+    FnReturnCount: int array
+    CallCount: int
+    CallCallerIdx: int array
+    CallCalleeIdx: int array
+    CallIsReturn: int array
+    CallNameOff: int array
+    CallNameLen: int array
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Byte-Slice Utilities (Pure-NTU, Zero GC Lists)
+// ---------------------------------------------------------------------------
+
+let isAsciiSpace (c: int) : bool =
+    c = 32 || c = 9 || c = 10 || c = 13
+
+let isIdentChar (c: int) : bool =
+    (c >= 97 && c <= 122)
+    || (c >= 65 && c <= 90)
+    || (c >= 48 && c <= 57)
+    || c = 95 || c = 36 || c = 46
+
+let isDigit (c: int) : bool =
+    c >= 48 && c <= 57
+
+/// Slice `len` bytes starting at `off` from `src` into a Clef `string`.
+let bytesSliceToString (src: int array) (off: int) (len: int) : string =
+    if off < 0 || len <= 0 || off > src.Length || len > src.Length - off then ""
+    else
+        let dst : int array = Array.zeroCreate len
+        Array.blit src off dst 0 len
+        String.fromBytes dst
+
+/// Append bytes `src.[off .. off + len - 1]` into `pool` starting at `poolPos.[0]`.
+/// Returns start offset in `pool`, or -1 if pool capacity is exceeded.
+let appendToPool (pool: int array) (poolPos: int array) (src: int array) (off: int) (len: int) : int =
+    let p = poolPos.[0]
+    if off < 0 || len < 0 || off > src.Length || len > src.Length - off then -1
+    elif p < 0 || p > pool.Length || len > pool.Length - p then -1
+    else
+        if len > 0 then
+            Array.blit src off pool p len
+        poolPos.[0] <- p + len
+        p
+
+/// Compare two byte slices for exact equality.
+let slicesEqual (a: int array) (aOff: int) (aLen: int) (b: int array) (bOff: int) (bLen: int) : bool =
+    if aLen <> bLen then false
+    elif aOff < 0 || bOff < 0 || aLen < 0 then false
+    elif aOff > a.Length || aLen > a.Length - aOff then false
+    elif bOff > b.Length || bLen > b.Length - bOff then false
+    else
+        let mutable eq = true
+        let mutable i = 0
+        while i < aLen && eq do
+            if a.[aOff + i] <> b.[bOff + i] then eq <- false
+            i <- i + 1
+        eq
+
+/// Compare byte slice `src.[off .. off + len - 1]` against a string literal `needle`.
+let sliceEqualsStr (src: int array) (off: int) (len: int) (needle: string) : bool =
+    let nb = String.toBytes needle
+    slicesEqual src off len nb 0 nb.Length
+
+/// Find the first index of `needle` inside `src.[startPos .. endPos - 1]`, or -1 if absent.
+let findSubstring (src: int array) (startPos: int) (endPos: int) (needle: string) : int =
+    let nb = String.toBytes needle
+    let nLen = nb.Length
+    if nLen = 0 then startPos
+    elif startPos < 0 || endPos > src.Length || endPos - startPos < nLen then -1
+    else
+        let limit = endPos - nLen
+        let mutable i = startPos
+        let mutable found = -1
+        while i <= limit && found < 0 do
+            let mutable j = 0
+            let mutable ok = true
+            while j < nLen && ok do
+                if src.[i + j] <> nb.[j] then ok <- false
+                j <- j + 1
+            if ok then found <- i
+            i <- i + 1
+        found
+
+let lineContains (src: int array) (ls: int) (le: int) (needle: string) : bool =
+    findSubstring src ls le needle >= 0
+
+/// Extract the first quoted string `"..."` occurring at or after `searchStart` within `[ls .. le)`.
+/// Returns `(startOff, byteLen)` in `src`, or `(-1, 0)` if not found.
+let extractQuotedRange (src: int array) (searchStart: int) (le: int) : int * int =
+    let mutable i = searchStart
+    while i < le && src.[i] <> 34 do
+        i <- i + 1
+    if i >= le then (-1, 0)
+    else
+        let s = i + 1
+        let mutable j = s
+        while j < le && src.[j] <> 34 do
+            j <- j + 1
+        if j >= le then (-1, 0)
+        else (s, j - s)
+
+/// Extract the quoted value immediately following `key` (e.g. `name = "foo"` or `operator_ = "in"`).
+let extractAttrQuotedRange (src: int array) (ls: int) (le: int) (key: string) : int * int =
+    let pos = findSubstring src ls le key
+    if pos < 0 then (-1, 0)
+    else
+        let kb = String.toBytes key
+        extractQuotedRange src (pos + kb.Length) le
+
+/// Look up a function index in `JsirModule` by exact name. Returns `-1` if absent.
+let findJsirFunction (m: JsirModule) (name: string) : int =
+    let nb = String.toBytes name
+    let mutable i = 0
+    let mutable found = -1
+    while i < m.FnCount && found < 0 do
+        if slicesEqual m.NamePool m.FnNameOff.[i] m.FnNameLen.[i] nb 0 nb.Length then
+            found <- i
+        i <- i + 1
+    found
+
+/// Return the name of function `idx` from `JsirModule`.
+let jsirFunctionName (m: JsirModule) (idx: int) : string =
+    if idx < 0 || idx >= m.FnCount then ""
+    else bytesSliceToString m.NamePool m.FnNameOff.[idx] m.FnNameLen.[idx]
+
+// ---------------------------------------------------------------------------
+// Per-Function SSA Value Tracking Tags (Flat SoA)
+// ---------------------------------------------------------------------------
+
+let [<Literal>] SSA_UNKNOWN       = 0
+let [<Literal>] SSA_DEFINED_VAL   = 1
+let [<Literal>] SSA_NULL          = 2
+let [<Literal>] SSA_UNDEF         = 3
+let [<Literal>] SSA_IDENT         = 4
+let [<Literal>] SSA_MEMBER_REF    = 5
+let [<Literal>] SSA_PROMISE_REJ   = 6
+let [<Literal>] SSA_OBJECT_HASOWN = 7
+let [<Literal>] SSA_DYNAMIC_REF   = 8
+let [<Literal>] SSA_CALL_RESULT   = 9
+
+/// Parse the leading LHS SSA value name `%name = ...` on a line, returning `(off, len)` or `(-1, 0)`.
+let parseLhsSsa (src: int array) (ls: int) (le: int) : int * int =
+    let mutable i = ls
+    while i < le && isAsciiSpace src.[i] do
+        i <- i + 1
+    if i < le && src.[i] = 37 then // '%'
+        let s = i + 1
+        let mutable j = s
+        while j < le && isIdentChar src.[j] do
+            j <- j + 1
+        let mutable k = j
+        while k < le && isAsciiSpace src.[k] do
+            k <- k + 1
+        if j > s && k < le && src.[k] = 61 then // '='
+            (s, j - s)
+        else (-1, 0)
+    else (-1, 0)
+
+/// Parse the first operand `%arg` inside the op's argument list `"(%arg, ...)"`.
+/// Returns `(off, len)` of the first `%arg` name (without `%`), or `(-1, 0)` if `()`.
+let parseFirstOperandSsa (src: int array) (ls: int) (le: int) : int * int =
+    // Locate the first '(' after the quoted op name
+    let opPos = findSubstring src ls le "\"jsir."
+    let opPos2 = if opPos >= 0 then opPos else findSubstring src ls le "\"jshir."
+    if opPos2 < 0 then (-1, 0)
+    else
+        let mutable i = opPos2 + 1
+        while i < le && src.[i] <> 34 do
+            i <- i + 1
+        if i >= le then (-1, 0)
+        else
+            i <- i + 1
+            while i < le && src.[i] <> 40 do // '('
+                i <- i + 1
+            if i >= le then (-1, 0)
+            else
+                i <- i + 1
+                while i < le && isAsciiSpace src.[i] do
+                    i <- i + 1
+                if i < le && src.[i] = 37 then // '%'
+                    let s = i + 1
+                    let mutable j = s
+                    while j < le && isIdentChar src.[j] do
+                        j <- j + 1
+                    if j > s then (s, j - s) else (-1, 0)
+                else (-1, 0)
+
+/// Count `{` minus `}` on a line (ignoring braces inside double quotes).
+let lineBraceDelta (src: int array) (ls: int) (le: int) : int =
+    let mutable i = ls
+    let mutable inQuote = false
+    let mutable delta = 0
+    while i < le do
+        let c = src.[i]
+        if c = 34 then
+            inQuote <- not inQuote
+        elif not inQuote then
+            if c = 123 then delta <- delta + 1      // '{'
+            elif c = 125 then delta <- delta - 1    // '}'
+        i <- i + 1
+    delta
+
+/// Check whether an identifier slice names a dynamic escape primitive (`eval`, `Function`, `Proxy`, `Reflect`).
+let isDynamicEscapeName (src: int array) (off: int) (len: int) : bool =
+    sliceEqualsStr src off len "eval"
+    || sliceEqualsStr src off len "Function"
+    || sliceEqualsStr src off len "Proxy"
+    || sliceEqualsStr src off len "Reflect"
+
+/// Look up an SSA name in the current function's flat SoA SSA table. Returns index or -1.
+let findSsaSlot
+    (ssaCount: int)
+    (ssaNamePool: int array)
+    (ssaNameOff: int array)
+    (ssaNameLen: int array)
+    (src: int array)
+    (off: int)
+    (len: int) : int =
+    if off < 0 || len <= 0 then -1
+    else
+        let mutable i = ssaCount - 1
+        let mutable found = -1
+        while i >= 0 && found < 0 do
+            if slicesEqual ssaNamePool ssaNameOff.[i] ssaNameLen.[i] src off len then
+                found <- i
+            i <- i - 1
+        found
+
+/// Count block arguments `^bb0(%arg0: ..., %arg1: ...)` to estimate JSIR function arity.
+let countBlockArgs (src: int array) (ls: int) (le: int) : int =
+    let bbPos = findSubstring src ls le "^bb"
+    if bbPos < 0 then 0
+    else
+        let mutable i = bbPos
+        while i < le && src.[i] <> 40 do // '('
+            i <- i + 1
+        if i >= le then 0
+        else
+            let mutable cnt = 0
+            i <- i + 1
+            while i < le && src.[i] <> 41 do // ')'
+                if src.[i] = 37 then // '%'
+                    cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+// ---------------------------------------------------------------------------
+// Main Flat SoA JSIR MLIR Ingester
+// ---------------------------------------------------------------------------
+
+/// Ingest Google `jsir_gen --passes=source2ast,ast2jsir` MLIR text into a flat SoA `JsirModule`.
+let ingestJsirMlir (mlirText: string) : JsirModule =
+    let src = String.toBytes mlirText
+    let n = src.Length
+
+    let maxFns = 4096
+    let maxCalls = 16384
+    let maxSsa = 512
+    let namePool : int array = Array.zeroCreate (n + 16384)
+    let namePoolPos : int array = Array.zeroCreate 1
+
+    let fnNameOff : int array = Array.zeroCreate maxFns
+    let fnNameLen : int array = Array.zeroCreate maxFns
+    let fnFacts : int array = Array.zeroCreate maxFns
+    let fnParamCount : int array = Array.zeroCreate maxFns
+    let fnReturnCount : int array = Array.zeroCreate maxFns
+    let mutable fnCount = 0
+
+    let callCallerIdx : int array = Array.zeroCreate maxCalls
+    let callCalleeIdx : int array = Array.zeroCreate maxCalls
+    let callIsReturn : int array = Array.zeroCreate maxCalls
+    let callNameOff : int array = Array.zeroCreate maxCalls
+    let callNameLen : int array = Array.zeroCreate maxCalls
+    let mutable callCount = 0
+
+    // Per-function SSA table (reset at each function_declaration)
+    let ssaNameOff : int array = Array.zeroCreate maxSsa
+    let ssaNameLen : int array = Array.zeroCreate maxSsa
+    let ssaKind : int array = Array.zeroCreate maxSsa
+    let ssaIdentOff : int array = Array.zeroCreate maxSsa
+    let ssaIdentLen : int array = Array.zeroCreate maxSsa
+    let ssaCallEdge : int array = Array.zeroCreate maxSsa
+    let mutable ssaCount = 0
+
+    let mutable curFn = -1
+    let mutable fnBaseDepth = 0
+    let mutable fnBodyDepth = 1
+    let mutable braceDepth = 0
+    let mutable fnExhaustiveRet = false
+    let mutable topIfActive = false
+    let mutable topIfInElse = false
+    let mutable topIfThenRet = false
+    let mutable topIfElseRet = false
+    let mutable pos = 0
+
+    while pos < n do
+        let ls = pos
+        while pos < n && src.[pos] <> 10 do
+            pos <- pos + 1
+        let le = if pos > ls && src.[pos - 1] = 13 then pos - 1 else pos
+        if pos < n then pos <- pos + 1
+
+        let delta = lineBraceDelta src ls le
+
+        // 1. Check for start of a JSIR function declaration
+        let isFnDecl =
+            lineContains src ls le "\"jsir.function_declaration\""
+            || lineContains src ls le "\"jshir.function_declaration\""
+
+        if isFnDecl && fnCount < maxFns then
+            // Close previous function if somehow still open
+            if curFn >= 0 && not fnExhaustiveRet then
+                fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
+
+            // Extract function name from `name = "..."` or `sym_name = "..."`
+            let (nOff0, nLen0) = extractAttrQuotedRange src ls le "name ="
+            let (nOff1, nLen1) =
+                if nLen0 > 0 then (nOff0, nLen0)
+                else extractAttrQuotedRange src ls le "sym_name ="
+            let (nOff, nLen) =
+                if nLen1 > 0 then (nOff1, nLen1)
+                else extractAttrQuotedRange src ls le "id ="
+
+            let pooledOff =
+                if nLen > 0 then appendToPool namePool namePoolPos src nOff nLen
+                else 0
+
+            let idx = fnCount
+            fnNameOff.[idx] <- if pooledOff >= 0 then pooledOff else 0
+            fnNameLen.[idx] <- if pooledOff >= 0 then nLen else 0
+            fnFacts.[idx] <- FACT_NONE
+            fnParamCount.[idx] <- 0
+            fnReturnCount.[idx] <- 0
+            fnCount <- fnCount + 1
+
+            curFn <- idx
+            fnBaseDepth <- braceDepth
+            fnBodyDepth <- braceDepth + 1
+            fnExhaustiveRet <- false
+            topIfActive <- false
+            topIfInElse <- false
+            topIfThenRet <- false
+            topIfElseRet <- false
+            ssaCount <- 0
+            braceDepth <- braceDepth + delta
+        else
+            if curFn >= 0 then
+                // Real Google `jsir_gen` wraps the function body in a top-level `jshir.block_statement` at `fnBaseDepth + 1`.
+                if braceDepth = fnBaseDepth + 1
+                   && (lineContains src ls le "\"jshir.block_statement\"" || lineContains src ls le "\"jsir.block_statement\"") then
+                    fnBodyDepth <- fnBaseDepth + 2
+
+                // Track top-level `jshir.if_statement` two-branch return exhaustiveness
+                if braceDepth = fnBodyDepth
+                   && (lineContains src ls le "\"jshir.if_statement\"" || lineContains src ls le "\"jsir.if_statement\"") then
+                    topIfActive <- true
+                    topIfInElse <- false
+                    topIfThenRet <- false
+                    topIfElseRet <- false
+                elif topIfActive && braceDepth = fnBodyDepth + 1 && lineContains src ls le "}, {" then
+                    topIfInElse <- true
+
+                // Track block parameters on ^bb0
+                if lineContains src ls le "^bb0(" && fnParamCount.[curFn] = 0 then
+                    fnParamCount.[curFn] <- countBlockArgs src ls le
+
+                let (lhsOff, lhsLen) = parseLhsSsa src ls le
+                let (argOff, argLen) = parseFirstOperandSsa src ls le
+                let argSlot =
+                    if argLen > 0 then findSsaSlot ssaCount namePool ssaNameOff ssaNameLen src argOff argLen
+                    else -1
+
+                let mutable resKind = SSA_UNKNOWN
+                let mutable resIdentOff = -1
+                let mutable resIdentLen = 0
+                let mutable resCallEdge = -1
+
+                // 2. Throw statement -> FACT_THROWS
+                if lineContains src ls le "\"jsir.throw_statement\""
+                   || lineContains src ls le "\"jshir.throw_statement\"" then
+                    fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_THROWS
+
+                // 3. With statement -> FACT_DYNAMIC_ESCAPE
+                elif lineContains src ls le "\"jsir.with_statement\""
+                     || lineContains src ls le "\"jshir.with_statement\"" then
+                    fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+
+                // 4. Null literal -> SSA_NULL
+                elif lineContains src ls le "\"jsir.null_literal\"" then
+                    resKind <- SSA_NULL
+
+                // 5. Defined literals (numeric, string, boolean, object, array) -> SSA_DEFINED_VAL
+                elif lineContains src ls le "\"jsir.numeric_literal\""
+                     || lineContains src ls le "\"jsir.string_literal\""
+                     || lineContains src ls le "\"jsir.boolean_literal\""
+                     || lineContains src ls le "\"jsir.object_expression\""
+                     || lineContains src ls le "\"jsir.array_expression\"" then
+                    resKind <- SSA_DEFINED_VAL
+
+                // 6. Identifier / identifier_ref -> check "undefined", dynamic escapes, or callee name
+                elif lineContains src ls le "\"jsir.identifier\""
+                     || lineContains src ls le "\"jsir.identifier_ref\"" then
+                    let (idOff, idLen) = extractAttrQuotedRange src ls le "name ="
+                    if idLen > 0 then
+                        if sliceEqualsStr src idOff idLen "undefined" then
+                            resKind <- SSA_UNDEF
+                        elif isDynamicEscapeName src idOff idLen then
+                            resKind <- SSA_DYNAMIC_REF
+                            let pOff = appendToPool namePool namePoolPos src idOff idLen
+                            resIdentOff <- pOff
+                            resIdentLen <- if pOff >= 0 then idLen else 0
+                        else
+                            resKind <- SSA_IDENT
+                            let pOff = appendToPool namePool namePoolPos src idOff idLen
+                            resIdentOff <- pOff
+                            resIdentLen <- if pOff >= 0 then idLen else 0
+
+                // 7. Member expression / member_expression_ref -> detect Object.hasOwn, Promise.reject, Reflect.*, or mutable lvalue
+                elif lineContains src ls le "\"jsir.member_expression_ref\""
+                     || lineContains src ls le "\"jsir.member_expression\"" then
+                    let (propOff, propLen) = extractAttrQuotedRange src ls le "name ="
+                    let (propOff2, propLen2) =
+                        if propLen > 0 then (propOff, propLen)
+                        else extractAttrQuotedRange src ls le "property ="
+                    let isObjObject =
+                        argSlot >= 0
+                        && ssaKind.[argSlot] = SSA_IDENT
+                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Object"
+                    let isObjPromise =
+                        argSlot >= 0
+                        && ssaKind.[argSlot] = SSA_IDENT
+                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Promise"
+                    let isObjReflect =
+                        argSlot >= 0
+                        && ssaKind.[argSlot] = SSA_DYNAMIC_REF
+                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Reflect"
+
+                    if isObjObject && propLen2 > 0 && sliceEqualsStr src propOff2 propLen2 "hasOwn" then
+                        resKind <- SSA_OBJECT_HASOWN
+                    elif isObjPromise && propLen2 > 0 && sliceEqualsStr src propOff2 propLen2 "reject" then
+                        resKind <- SSA_PROMISE_REJ
+                    elif isObjReflect then
+                        resKind <- SSA_DYNAMIC_REF
+                        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+                    else
+                        resKind <- SSA_MEMBER_REF
+
+                // 8. Binary expression -> detect `'k' in o` presence check
+                elif lineContains src ls le "\"jsir.binary_expression\"" then
+                    let (opOff, opLen) = extractAttrQuotedRange src ls le "operator_ ="
+                    let (opOff2, opLen2) =
+                        if opLen > 0 then (opOff, opLen)
+                        else extractAttrQuotedRange src ls le "operator ="
+                    if opLen2 > 0 && sliceEqualsStr src opOff2 opLen2 "in" then
+                        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_HAS_IN_CHECK
+                    resKind <- SSA_DEFINED_VAL
+
+                // 9. Assignment / Update expression -> detect member property mutation (AccessLattice)
+                elif lineContains src ls le "\"jsir.assignment_expression\""
+                     || lineContains src ls le "\"jsir.update_expression\"" then
+                    if argSlot >= 0 && ssaKind.[argSlot] = SSA_MEMBER_REF then
+                        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_MUTATES_PARAM
+                    resKind <- SSA_DEFINED_VAL
+
+                // 10. New expression -> detect `new Function(...)` or `new Proxy(...)`
+                elif lineContains src ls le "\"jsir.new_expression\"" then
+                    if argSlot >= 0 && ssaKind.[argSlot] = SSA_DYNAMIC_REF then
+                        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+                    resKind <- SSA_DEFINED_VAL
+
+                // 11. Call expression -> Promise.reject, Object.hasOwn, eval/Proxy/Reflect, or call graph edge
+                elif lineContains src ls le "\"jsir.call_expression\"" then
+                    if argSlot >= 0 then
+                        let k = ssaKind.[argSlot]
+                        if k = SSA_PROMISE_REJ then
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_REJECTS
+                            resKind <- SSA_DEFINED_VAL
+                        elif k = SSA_OBJECT_HASOWN then
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_HAS_IN_CHECK
+                            resKind <- SSA_DEFINED_VAL
+                        elif k = SSA_DYNAMIC_REF then
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+                            resKind <- SSA_DEFINED_VAL
+                        elif k = SSA_IDENT && callCount < maxCalls then
+                            let edgeIdx = callCount
+                            callCallerIdx.[edgeIdx] <- curFn
+                            callCalleeIdx.[edgeIdx] <- -1
+                            callIsReturn.[edgeIdx] <- 0
+                            callNameOff.[edgeIdx] <- ssaIdentOff.[argSlot]
+                            callNameLen.[edgeIdx] <- ssaIdentLen.[argSlot]
+                            callCount <- callCount + 1
+                            resKind <- SSA_CALL_RESULT
+                            resCallEdge <- edgeIdx
+                        else
+                            // Calling a member or computed callee whose target is unknown -> conservative dynamic escape
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+                            resKind <- SSA_DEFINED_VAL
+                    else
+                        // Fallback: check if callee name is given directly via attribute `callee = "..."`
+                        let (cOff, cLen) = extractAttrQuotedRange src ls le "callee ="
+                        if cLen > 0 then
+                            if isDynamicEscapeName src cOff cLen then
+                                fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+                            elif callCount < maxCalls then
+                                let pOff = appendToPool namePool namePoolPos src cOff cLen
+                                let edgeIdx = callCount
+                                callCallerIdx.[edgeIdx] <- curFn
+                                callCalleeIdx.[edgeIdx] <- -1
+                                callIsReturn.[edgeIdx] <- 0
+                                callNameOff.[edgeIdx] <- if pOff >= 0 then pOff else 0
+                                callNameLen.[edgeIdx] <- if pOff >= 0 then cLen else 0
+                                callCount <- callCount + 1
+                                resKind <- SSA_CALL_RESULT
+                                resCallEdge <- edgeIdx
+                        else
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
+
+                // 12. Return statement -> record return absence/nullability or mark call return-flow
+                elif lineContains src ls le "\"jsir.return_statement\""
+                     || lineContains src ls le "\"jshir.return_statement\"" then
+                    fnReturnCount.[curFn] <- fnReturnCount.[curFn] + 1
+                    if braceDepth = fnBodyDepth then
+                        fnExhaustiveRet <- true
+                    elif topIfActive && (braceDepth = fnBodyDepth + 1 || braceDepth = fnBodyDepth + 2) then
+                        if topIfInElse then topIfElseRet <- true
+                        else topIfThenRet <- true
+                    if argLen = 0 then
+                        // Bare `return;` -> returns undefined
+                        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
+                    elif argSlot >= 0 then
+                        let k = ssaKind.[argSlot]
+                        if k = SSA_NULL then
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_NULL
+                        elif k = SSA_UNDEF then
+                            fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
+                        elif k = SSA_CALL_RESULT then
+                            let e = ssaCallEdge.[argSlot]
+                            if e >= 0 && e < callCount then
+                                callIsReturn.[e] <- 1
+
+                // Record LHS SSA binding if present
+                if lhsLen > 0 && ssaCount < maxSsa then
+                    let pOff = appendToPool namePool namePoolPos src lhsOff lhsLen
+                    if pOff >= 0 then
+                        ssaNameOff.[ssaCount] <- pOff
+                        ssaNameLen.[ssaCount] <- lhsLen
+                        ssaKind.[ssaCount] <- resKind
+                        ssaIdentOff.[ssaCount] <- resIdentOff
+                        ssaIdentLen.[ssaCount] <- resIdentLen
+                        ssaCallEdge.[ssaCount] <- resCallEdge
+                        ssaCount <- ssaCount + 1
+
+            braceDepth <- braceDepth + delta
+            if curFn >= 0 && topIfActive && braceDepth = fnBodyDepth then
+                if topIfThenRet && topIfElseRet then
+                    fnExhaustiveRet <- true
+                topIfActive <- false
+            if curFn >= 0 && braceDepth <= fnBaseDepth then
+                // Exiting function body: if no exhaustive return path was proved, JS can fall through and return undefined
+                if not fnExhaustiveRet then
+                    fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
+                curFn <- -1
+
+    // Close trailing function if file ended without final closing brace
+    if curFn >= 0 && not fnExhaustiveRet then
+        fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
+
+    // Resolve call edges against the flat SoA function table.
+    // Unknown external callees keep CallCalleeIdx = -1 and conservatively mark FACT_DYNAMIC_ESCAPE.
+    let mutable e = 0
+    while e < callCount do
+        let cOff = callNameOff.[e]
+        let cLen = callNameLen.[e]
+        let mutable f = 0
+        let mutable target = -1
+        while f < fnCount && target < 0 do
+            if slicesEqual namePool fnNameOff.[f] fnNameLen.[f] namePool cOff cLen then
+                target <- f
+            f <- f + 1
+        callCalleeIdx.[e] <- target
+        if target < 0 then
+            let caller = callCallerIdx.[e]
+            if caller >= 0 && caller < fnCount then
+                fnFacts.[caller] <- fnFacts.[caller] ||| FACT_DYNAMIC_ESCAPE
+        e <- e + 1
+
+    {
+        NamePool = namePool
+        NamePoolLen = namePoolPos.[0]
+        FnCount = fnCount
+        FnNameOff = fnNameOff
+        FnNameLen = fnNameLen
+        FnFacts = fnFacts
+        FnParamCount = fnParamCount
+        FnReturnCount = fnReturnCount
+        CallCount = callCount
+        CallCallerIdx = callCallerIdx
+        CallCalleeIdx = callCalleeIdx
+        CallIsReturn = callIsReturn
+        CallNameOff = callNameOff
+        CallNameLen = callNameLen
+    }

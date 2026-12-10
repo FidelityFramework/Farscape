@@ -1,0 +1,1147 @@
+module Farscape.ContractBuilder
+
+open BAREWire.Cursor
+open BAREWire.Hardware
+open Fidelity.Data.SpanScanner
+open Clef.Arena.SyntaxKinds
+open Farscape.BoundaryTypes
+open Farscape.Overlay
+open Farscape.HeaderIngest
+
+// =========================================================================
+// Pure-NTU Clef FFI Contract Builder, .clef Emitter, BAREWire Encoder & Linter
+// Authoritative specs:
+//   - clef-lang-spec/spec/ffi-boundary.md (§5.1-5.6)
+//   - clef-lang-spec/spec/access-kinds.md (Option 3 AccessLattice narrowing only)
+//   - clef-lang-spec/theories/Boundary/FarscapeBoundary.v
+// Built-in fail-closed self-lint pass:
+//   - FAR001: forbidden raw-pointer / legacy / width-named / exception tokens
+//   - FAR002: forbidden legacy sidecar extension tokens
+// =========================================================================
+
+type GeneratedOutput = {
+    ClefSource: string
+    Store: BoundaryStore
+    BareInterchangeBytes: int array
+    FunctionCount: int
+    StructCount: int
+}
+
+// ---------------------------------------------------------------------------
+// Built-In Fail-Closed Surface Linter (`FAR001` & `FAR002`)
+// ---------------------------------------------------------------------------
+
+let isIdentChar (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95
+
+let asciiLower (b: int) : int =
+    if b >= 65 && b <= 90 then b + 32 else b
+
+let containsSubstrCaseInsensitive (src: int array) (srcLen: int) (needle: string) : bool =
+    let nl = needle.Length
+    if nl <= 0 || srcLen < nl then false
+    else
+        let nb = fdStrToBytes needle
+        let lim = srcLen - nl
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            let mutable k = 0
+            while k < nl && asciiLower src.[i + k] = asciiLower nb.[k] do
+                k <- k + 1
+            if k = nl then found <- true
+            i <- i + 1
+        found
+
+let containsAtWordBoundary (src: int array) (srcLen: int) (tok: string) : bool =
+    let tl = tok.Length
+    if tl <= 0 || srcLen < tl then false
+    else
+        let tb = fdStrToBytes tok
+        let lim = srcLen - tl
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            if src.[i] = tb.[0] then
+                let mutable k = 1
+                while k < tl && src.[i + k] = tb.[k] do k <- k + 1
+                if k = tl then
+                    let prevIdent = i > 0 && isIdentChar src.[i - 1]
+                    if not prevIdent then found <- true
+            i <- i + 1
+        found
+
+let containsExactWord (src: int array) (srcLen: int) (word: string) : bool =
+    let wl = word.Length
+    if wl <= 0 || srcLen < wl then false
+    else
+        let wb = fdStrToBytes word
+        let lim = srcLen - wl
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            if src.[i] = wb.[0] then
+                let mutable k = 1
+                while k < wl && src.[i + k] = wb.[k] do k <- k + 1
+                if k = wl then
+                    let prevIdent = i > 0 && isIdentChar src.[i - 1]
+                    let nextIdent = i + wl < srcLen && isIdentChar src.[i + wl]
+                    if not prevIdent && not nextIdent then found <- true
+            i <- i + 1
+        found
+
+/// Strip `//...` comments, string literals, and `[<...>]` attributes so pure-NTU width-type lint
+/// inspects Clef type/value syntax only (`CCS8706`).
+let stripCommentsAndAttrs (src: int array) (srcLen: int) : int array * int =
+    let out : int array = Array.zeroCreate (if srcLen > 0 then srcLen else 1)
+    let pos : int array = Array.zeroCreate 1
+    let mutable i = 0
+    let mutable attrDepth = 0
+    let mutable inStr = false
+    while i < srcLen do
+        let c = src.[i]
+        if inStr then
+            if c = 92 && i + 1 < srcLen then i <- i + 2
+            elif c = 34 then inStr <- false; i <- i + 1
+            else i <- i + 1
+        elif attrDepth > 0 then
+            if c = 62 && i + 1 < srcLen && src.[i + 1] = 93 then
+                attrDepth <- attrDepth - 1
+                fdEmitByte out pos 32
+                i <- i + 2
+            else i <- i + 1
+        elif c = 47 && i + 1 < srcLen && src.[i + 1] = 47 then
+            while i < srcLen && src.[i] <> 10 do i <- i + 1
+        elif c = 34 then
+            inStr <- true
+            fdEmitByte out pos 32
+            i <- i + 1
+        elif c = 91 && i + 1 < srcLen && src.[i + 1] = 60 then
+            attrDepth <- attrDepth + 1
+            fdEmitByte out pos 32
+            i <- i + 2
+        else
+            fdEmitByte out pos c
+            i <- i + 1
+    (out, pos.[0])
+
+/// Hard fail-closed surface linter (`FAR001`–`FAR002`).
+let lintClefSurface (clefSource: string) : Result<unit, string> =
+    let bs = fdStrToBytes clefSource
+    let n = clefSource.Length
+    let mutable err = ""
+
+    // FAR002: legacy sidecar extension forbidden (case-insensitive)
+    let sidecarExt = String.concat2 ".fb" "nd"
+    if containsSubstrCaseInsensitive bs n sidecarExt then
+        err <- $"FAR002: forbidden legacy sidecar extension '{sidecarExt}' found in generated .clef surface"
+
+    // FAR001: forbidden raw-pointer / legacy / exception / quotation tokens
+    let badToks : string array = Array.zeroCreate 12
+    badToks.[0] <- String.concat2 "native" "ptr"
+    badToks.[1] <- String.concat2 "void" "ptr"
+    badToks.[2] <- String.concat2 "native" "int"
+    badToks.[3] <- String.concat2 "dl" "sym"
+    badToks.[4] <- String.concat2 ".Poi" "nter"
+    badToks.[5] <- String.concat2 "Dll" "Import"
+    badToks.[6] <- String.concat2 "<" "@"
+    badToks.[7] <- String.concat2 "Ex" "pr<"
+    badToks.[8] <- String.concat2 "NativeDefault" ".zeroed"
+    badToks.[9] <- String.concat2 "FSharp" ".Core"
+    badToks.[10] <- String.concat2 "try" " with"
+    badToks.[11] <- String.concat2 "try" " finally"
+
+    let mutable ti = 0
+    while ti < badToks.Length && err.Length = 0 do
+        if strContains clefSource badToks.[ti] then
+            err <- $"FAR001: forbidden token '{badToks.[ti]}' found in generated .clef surface"
+        ti <- ti + 1
+
+    // Word-boundary raw pointer module/type tokens (`Ptr.`, `Ptr<`) while allowing `FnPtr<` / `FnPtr.`
+    if err.Length = 0 then
+        let ptrDot = String.concat2 "Pt" "r."
+        let ptrLt = String.concat2 "Pt" "r<"
+        if containsAtWordBoundary bs n ptrDot then
+            err <- $"FAR001: forbidden raw pointer module '{ptrDot}' found in generated .clef surface"
+        elif containsAtWordBoundary bs n ptrLt then
+            err <- $"FAR001: forbidden raw pointer type '{ptrLt}' found in generated .clef surface"
+
+    // FAR001 / CCS8706: forbidden width-named types in Clef surface code
+    if err.Length = 0 then
+        let (codeBuf, codeLen) = stripCommentsAndAttrs bs n
+        let widthToks : string array = Array.zeroCreate 15
+        widthToks.[0] <- "int8"
+        widthToks.[1] <- "uint8"
+        widthToks.[2] <- "byte"
+        widthToks.[3] <- "sbyte"
+        widthToks.[4] <- "int16"
+        widthToks.[5] <- "uint16"
+        widthToks.[6] <- "int32"
+        widthToks.[7] <- "uint32"
+        widthToks.[8] <- "int64"
+        widthToks.[9] <- "uint64"
+        widthToks.[10] <- "uint"
+        widthToks.[11] <- "float32"
+        widthToks.[12] <- "float64"
+        widthToks.[13] <- "single"
+        widthToks.[14] <- "double"
+        let mutable wi = 0
+        while wi < widthToks.Length && err.Length = 0 do
+            if containsExactWord codeBuf codeLen widthToks.[wi] then
+                err <- $"FAR001 (CCS8706): forbidden width-named type '{widthToks.[wi]}' found in generated .clef surface"
+            wi <- wi + 1
+
+    if err.Length = 0 then Ok () else Error err
+
+// ---------------------------------------------------------------------------
+// ABI Carrier Parsing, C Type Classification & Zero-Implicit-Conversion Checks
+// ---------------------------------------------------------------------------
+
+let findStructByKey (sKeys: string array) (sIds: int array) (sClefNames: string array) (sCount: int) (key: string) : int * string =
+    let mutable i = 0
+    let mutable foundId = -1
+    let mutable foundName = ""
+    while i < sCount && foundId < 0 do
+        if sKeys.[i] = key then
+            foundId <- sIds.[i]
+            foundName <- sClefNames.[i]
+        i <- i + 1
+    (foundId, foundName)
+
+type ParsedAbi = {
+    CarrierTag: int
+    WidthOrAux: int
+    AttrName: string
+}
+
+type ClassifiedType = {
+    CarrierTag: int
+    WidthOrAux: int
+    AttrName: string
+    ClefType: string
+}
+
+let parseAbiName (sKeys: string array) (sIds: int array) (sClefNames: string array) (sCount: int) (rawName: string) : Result<ParsedAbi, string> =
+    let t = trimAscii rawName
+    if t = "Sint8" then Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W8; AttrName = "Sint8" }
+    elif t = "Sint16" then Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W16; AttrName = "Sint16" }
+    elif t = "Sint32" then Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W32; AttrName = "Sint32" }
+    elif t = "Sint64" then Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W64; AttrName = "Sint64" }
+    elif t = "Uint8" then Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W8; AttrName = "Uint8" }
+    elif t = "Uint16" then Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W16; AttrName = "Uint16" }
+    elif t = "Uint32" then Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W32; AttrName = "Uint32" }
+    elif t = "Uint64" then Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W64; AttrName = "Uint64" }
+    elif t = "Float32" then Ok { CarrierTag = CARRIER_FLOAT; WidthOrAux = WIDTH_W32; AttrName = "Float32" }
+    elif t = "Float64" then Ok { CarrierTag = CARRIER_FLOAT; WidthOrAux = WIDTH_W64; AttrName = "Float64" }
+    elif t = "OpaqueHandle" then Ok { CarrierTag = CARRIER_OPAQUE_HANDLE; WidthOrAux = 0; AttrName = "OpaqueHandle" }
+    elif t = "Bool" then Ok { CarrierTag = CARRIER_BOOL; WidthOrAux = 0; AttrName = "Bool" }
+    elif t = "Void" then Ok { CarrierTag = CARRIER_VOID; WidthOrAux = 0; AttrName = "Void" }
+    elif strStartsWith t "Struct(" && strEndsWith t ")" then
+        let bs = fdStrToBytes t
+        let inner0 = trimAscii (fdSliceToStr bs 7 (t.Length - 8))
+        let inner =
+            if inner0.Length >= 2 && strStartsWith inner0 "\"" && strEndsWith inner0 "\"" then
+                fdSliceToStr (fdStrToBytes inner0) 1 (inner0.Length - 2)
+            else inner0
+        let (sid, clefNm) = findStructByKey sKeys sIds sClefNames sCount inner
+        if sid >= 0 then Ok { CarrierTag = CARRIER_STRUCT; WidthOrAux = sid; AttrName = $"Struct(\"{clefNm}\")" }
+        else Error $"Unknown AbiStruct '{inner}' in ABI carrier '{t}'"
+    else
+        Error $"Unknown ABI carrier name '{t}'"
+
+let stripTopConst (ty: string) : string =
+    let t = trimAscii ty
+    if strStartsWith t "const " then
+        trimAscii (fdSliceToStr (fdStrToBytes t) 6 (t.Length - 6))
+    elif strEndsWith t " const" then
+        trimAscii (fdSliceToStr (fdStrToBytes t) 0 (t.Length - 6))
+    else t
+
+/// True iff a single-level C data pointer points to `const`-qualified storage
+/// (`const char *`, `const int *`, `char const *`; false for `int *const` or `const char **`).
+let isConstPointee (desugared: string) : bool =
+    let mutable s = cleanCType desugared
+    if strContains s "(*)" then false
+    else
+        if strEndsWith s " const" then
+            s <- trimAscii (fdSliceToStr (fdStrToBytes s) 0 (s.Length - 6))
+        elif strEndsWith s "*const" then
+            s <- trimAscii (fdSliceToStr (fdStrToBytes s) 0 (s.Length - 5))
+        let bs = fdStrToBytes s
+        let n = s.Length
+        let mutable firstStar = -1
+        let mutable lastStar = -1
+        let mutable i = 0
+        while i < n do
+            if bs.[i] = 42 then
+                if firstStar < 0 then firstStar <- i
+                lastStar <- i
+            i <- i + 1
+        if firstStar < 0 || firstStar <> lastStar then false
+        else
+            let pointee = trimAscii (fdSliceToStr bs 0 firstStar)
+            strStartsWith pointee "const " || strEndsWith pointee " const" || strContains pointee " const "
+
+let stripPtrAndTagWords (ty: string) : string =
+    let s0 = cleanCType ty
+    let s1 = stripQualifierWord s0 "const"
+    let s2 = stripQualifierWord s1 "struct"
+    let s3 = stripQualifierWord s2 "union"
+    let bs = fdStrToBytes s3
+    let out : int array = Array.zeroCreate (if s3.Length > 0 then s3.Length else 1)
+    let pos : int array = Array.zeroCreate 1
+    let mutable i = 0
+    while i < s3.Length do
+        if bs.[i] <> 42 then fdEmitByte out pos bs.[i]
+        i <- i + 1
+    trimAscii (fdSliceToStr out 0 pos.[0])
+
+let findHandle (handles: HandleMapping array) (key: string) : string =
+    let mutable i = 0
+    let mutable found = ""
+    while i < handles.Length && found.Length = 0 do
+        if handles.[i].CTypeName = key then found <- handles.[i].ClefHandleName
+        i <- i + 1
+    found
+
+let classifyCType
+    (desugared: string)
+    (qual: string)
+    (handles: HandleMapping array)
+    (sKeys: string array) (sIds: int array) (sClefNames: string array) (sCount: int)
+    : Result<ClassifiedType, string> =
+    let d = cleanCType desugared
+    let q = cleanCType qual
+    let dNoConst = stripTopConst d
+    let isConstCharPtr =
+        d = "const char *" || d = "const unsigned char *" || d = "char const *" || d = "unsigned char const *" ||
+        q = "const char *" || q = "const unsigned char *" || q = "char const *" || q = "unsigned char const *"
+    if dNoConst = "void" then
+        Ok { CarrierTag = CARRIER_VOID; WidthOrAux = 0; AttrName = ""; ClefType = "unit" }
+    elif dNoConst = "_Bool" || dNoConst = "bool" then
+        Ok { CarrierTag = CARRIER_BOOL; WidthOrAux = 0; AttrName = ""; ClefType = "bool" }
+    elif strContains d "(*)" then
+        Ok { CarrierTag = CARRIER_FN_ENTRY; WidthOrAux = -1; AttrName = ""; ClefType = "FnPtr<CHandle<unit> -> int>" }
+    elif strContains d "*" then
+        let qBase = stripPtrAndTagWords q
+        let dBase = stripPtrAndTagWords d
+        let h1 = findHandle handles qBase
+        let h = if h1.Length > 0 then h1 else findHandle handles dBase
+        if h.Length > 0 then Ok { CarrierTag = CARRIER_OPAQUE_HANDLE; WidthOrAux = 0; AttrName = ""; ClefType = $"CHandle<{h}>" }
+        elif isConstCharPtr then Ok { CarrierTag = CARRIER_OPAQUE_HANDLE; WidthOrAux = 0; AttrName = ""; ClefType = "string" }
+        else Ok { CarrierTag = CARRIER_OPAQUE_HANDLE; WidthOrAux = 0; AttrName = ""; ClefType = "CHandle<unit>" }
+    elif strStartsWith dNoConst "enum " then
+        Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W32; AttrName = "Sint32"; ClefType = "int" }
+    elif dNoConst = "signed char" || dNoConst = "char" || dNoConst = "int8_t" || dNoConst = "__int8_t" then
+        Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W8; AttrName = "Sint8"; ClefType = "int" }
+    elif dNoConst = "unsigned char" || dNoConst = "uint8_t" || dNoConst = "__uint8_t" then
+        Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W8; AttrName = "Uint8"; ClefType = "int" }
+    elif dNoConst = "short" || dNoConst = "short int" || dNoConst = "signed short" || dNoConst = "signed short int" || dNoConst = "int16_t" || dNoConst = "__int16_t" then
+        Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W16; AttrName = "Sint16"; ClefType = "int" }
+    elif dNoConst = "unsigned short" || dNoConst = "unsigned short int" || dNoConst = "uint16_t" || dNoConst = "__uint16_t" then
+        Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W16; AttrName = "Uint16"; ClefType = "int" }
+    elif dNoConst = "int" || dNoConst = "signed int" || dNoConst = "signed" || dNoConst = "int32_t" || dNoConst = "__int32_t" then
+        Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W32; AttrName = "Sint32"; ClefType = "int" }
+    elif dNoConst = "unsigned int" || dNoConst = "unsigned" || dNoConst = "uint32_t" || dNoConst = "__uint32_t" then
+        Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W32; AttrName = "Uint32"; ClefType = "int" }
+    elif dNoConst = "long" || dNoConst = "long int" || dNoConst = "signed long" || dNoConst = "signed long int" ||
+         dNoConst = "long long" || dNoConst = "long long int" || dNoConst = "signed long long" || dNoConst = "signed long long int" ||
+         dNoConst = "int64_t" || dNoConst = "__int64_t" || dNoConst = "ssize_t" || dNoConst = "__ssize_t" ||
+         dNoConst = "ptrdiff_t" || dNoConst = "__ptrdiff_t" || dNoConst = "intptr_t" || dNoConst = "__intptr_t" || dNoConst = "sqlite3_int64" then
+        Ok { CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W64; AttrName = "Sint64"; ClefType = "int" }
+    elif dNoConst = "unsigned long" || dNoConst = "unsigned long int" || dNoConst = "unsigned long long" || dNoConst = "unsigned long long int" ||
+         dNoConst = "size_t" || dNoConst = "__size_t" || dNoConst = "uint64_t" || dNoConst = "__uint64_t" ||
+         dNoConst = "uintptr_t" || dNoConst = "__uintptr_t" || dNoConst = "sqlite3_uint64" then
+        Ok { CarrierTag = CARRIER_UINT; WidthOrAux = WIDTH_W64; AttrName = "Uint64"; ClefType = "int" }
+    elif dNoConst = "float" then
+        Ok { CarrierTag = CARRIER_FLOAT; WidthOrAux = WIDTH_W32; AttrName = "Float32"; ClefType = "float" }
+    elif dNoConst = "double" then
+        Ok { CarrierTag = CARRIER_FLOAT; WidthOrAux = WIDTH_W64; AttrName = "Float64"; ClefType = "float" }
+    else
+        let (sid1, nm1) = findStructByKey sKeys sIds sClefNames sCount dNoConst
+        if sid1 >= 0 then Ok { CarrierTag = CARRIER_STRUCT; WidthOrAux = sid1; AttrName = $"Struct(\"{nm1}\")"; ClefType = nm1 }
+        else
+            let qNoConst = stripTopConst q
+            let (sid2, nm2) = findStructByKey sKeys sIds sClefNames sCount qNoConst
+            if sid2 >= 0 then Ok { CarrierTag = CARRIER_STRUCT; WidthOrAux = sid2; AttrName = $"Struct(\"{nm2}\")"; ClefType = nm2 }
+            else
+                let bare = stripPtrAndTagWords dNoConst
+                let (sid3, nm3) = findStructByKey sKeys sIds sClefNames sCount bare
+                if sid3 >= 0 then Ok { CarrierTag = CARRIER_STRUCT; WidthOrAux = sid3; AttrName = $"Struct(\"{nm3}\")"; ClefType = nm3 }
+                else Error $"Unsupported or unmapped C type '{qual}' (desugared: '{desugared}'); declare an [[structs]] ABI layout or use a supported C ABI type"
+
+/// Enforce zero implicit C conversions: an overlay ABI override must preserve C ABI register category and bit width
+/// (except `ByRef` pointer parameters, where `abi` specifies the pointed-to element carrier).
+let validateAbiOverride (ctx: string) (cTag: int) (cW: int) (ovTag: int) (ovW: int) (isByRef: bool) : Result<unit, string> =
+    if isByRef then
+        if cTag <> CARRIER_OPAQUE_HANDLE then
+            Error $"Implicit conversion rejected at {ctx}: ByRef requires a C pointer parameter"
+        elif ovTag = CARRIER_VOID || ovTag = CARRIER_FN_ENTRY then
+            Error $"Implicit conversion rejected at {ctx}: ByRef element carrier cannot be Void or FnEntry"
+        else Ok ()
+    elif cTag = CARRIER_VOID then
+        if ovTag = CARRIER_VOID then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C 'void' cannot be overridden"
+    elif cTag = CARRIER_BOOL then
+        if ovTag = CARRIER_BOOL then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C '_Bool' cannot be overridden"
+    elif cTag = CARRIER_FLOAT then
+        if ovTag = CARRIER_FLOAT && ovW = cW then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C float carrier width mismatch"
+    elif cTag = CARRIER_SINT || cTag = CARRIER_UINT then
+        if (ovTag = CARRIER_SINT || ovTag = CARRIER_UINT) && ovW = cW then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C integer carrier width mismatch"
+    elif cTag = CARRIER_OPAQUE_HANDLE then
+        if ovTag = CARRIER_OPAQUE_HANDLE then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C pointer cannot be converted to non-pointer without ByRef"
+    elif cTag = CARRIER_FN_ENTRY then
+        if ovTag = CARRIER_FN_ENTRY then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C function pointer cannot be converted to non-FnEntry"
+    elif cTag = CARRIER_STRUCT then
+        if ovTag = CARRIER_STRUCT && ovW = cW then Ok ()
+        else Error $"Implicit conversion rejected at {ctx}: C struct-by-value mismatch"
+    else
+        Error $"Implicit conversion rejected at {ctx}: unknown C carrier tag {cTag}"
+
+let sanitizeClefIdent (raw: string) : string =
+    if raw.Length = 0 then "arg"
+    elif raw = "and" || raw = "as" || raw = "assert" || raw = "base" || raw = "begin" || raw = "class" ||
+         raw = "default" || raw = "delegate" || raw = "do" || raw = "done" || raw = "downcast" || raw = "elif" ||
+         raw = "else" || raw = "end" || raw = "exception" || raw = "extern" || raw = "false" || raw = "finally" ||
+         raw = "fixed" || raw = "for" || raw = "fun" || raw = "function" || raw = "global" || raw = "if" ||
+         raw = "in" || raw = "inherit" || raw = "inline" || raw = "interface" || raw = "internal" || raw = "lazy" ||
+         raw = "let" || raw = "match" || raw = "member" || raw = "module" || raw = "mutable" || raw = "namespace" ||
+         raw = "new" || raw = "not" || raw = "null" || raw = "of" || raw = "open" || raw = "or" || raw = "override" ||
+         raw = "private" || raw = "public" || raw = "rec" || raw = "return" || raw = "select" || raw = "sig" ||
+         raw = "static" || raw = "struct" || raw = "then" || raw = "to" || raw = "true" || raw = "try" ||
+         raw = "type" || raw = "upcast" || raw = "use" || raw = "val" || raw = "void" || raw = "when" ||
+         raw = "while" || raw = "with" || raw = "yield" then
+        String.concat2 raw "_"
+    else raw
+
+let boundaryCarrierOfRepr (repr: int) : int * int * string * string =
+    if repr = ReprI8 then (CARRIER_SINT, WIDTH_W8, "Sint8", "int")
+    elif repr = ReprI16 then (CARRIER_SINT, WIDTH_W16, "Sint16", "int")
+    elif repr = ReprI32 then (CARRIER_SINT, WIDTH_W32, "Sint32", "int")
+    elif repr = ReprI64 then (CARRIER_SINT, WIDTH_W64, "Sint64", "int")
+    elif repr = ReprU8 then (CARRIER_UINT, WIDTH_W8, "Uint8", "int")
+    elif repr = ReprU16 then (CARRIER_UINT, WIDTH_W16, "Uint16", "int")
+    elif repr = ReprU32 then (CARRIER_UINT, WIDTH_W32, "Uint32", "int")
+    elif repr = ReprU64 then (CARRIER_UINT, WIDTH_W64, "Uint64", "int")
+    elif repr = ReprF32 then (CARRIER_FLOAT, WIDTH_W32, "Float32", "float")
+    elif repr = ReprF64 then (CARRIER_FLOAT, WIDTH_W64, "Float64", "float")
+    elif repr = ReprBool then (CARRIER_BOOL, 0, "Bool", "bool")
+    elif repr = ReprPointer then (CARRIER_OPAQUE_HANDLE, 0, "OpaqueHandle", "option<CHandle<unit>>")
+    else (CARRIER_UINT, WIDTH_W64, "Uint64", "int")
+
+let parseWireAccessName (acc: string) : int =
+    if acc = "ReadOnly" then WIRE_ACC_READONLY
+    elif acc = "WriteOnly" then WIRE_ACC_WRITEONLY
+    elif acc = "ReadWrite" then WIRE_ACC_READWRITE
+    else -1
+
+let findCDecl (decls: CFunctionDecl array) (name: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < decls.Length && found < 0 do
+        if decls.[i].Name = name then found <- i
+        i <- i + 1
+    found
+
+let findFnOverlay (fns: FunctionOverlay array) (cName: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < fns.Length && found < 0 do
+        if fns.[i].CName = cName then found <- i
+        i <- i + 1
+    found
+
+let findParamOverlay (ps: ParamOverlay array) (rawName: string) (sanitized: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < ps.Length && found < 0 do
+        if ps.[i].ParamName = rawName || ps.[i].ParamName = sanitized then found <- i
+        i <- i + 1
+    found
+
+let findNameSlot (names1: string array) (names2: string array) (cnt: int) (target: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < cnt && found < 0 do
+        if names1.[i] = target || names2.[i] = target then found <- i
+        i <- i + 1
+    found
+
+/// Synthesize contracts, validate `BoundaryStore`, round-trip BAREWire binary interchange descriptor,
+/// emit pure-NTU `.clef` bindings, and enforce fail-closed `FAR001`/`FAR002` output linting!
+let buildAndEmit
+    (overlay: FarscapeOverlay)
+    (cDecls: CFunctionDecl array)
+    (measuredStructs: MeasuredStruct array) : Result<GeneratedOutput, string> =
+    let abi = abiProfileOfTriple overlay.TargetTriple
+
+    // Hypotheses
+    let hyps : BoundaryHypothesis array = Array.zeroCreate overlay.Hypotheses.Length
+    let mutable hi = 0
+    while hi < overlay.Hypotheses.Length do
+        let h = overlay.Hypotheses.[hi]
+        hyps.[hi] <- { Identity = h.Id; Version = h.Version; Source = h.Source }
+        hi <- hi + 1
+
+    // Structs & Fields
+    let structCap = if measuredStructs.Length > 0 then measuredStructs.Length else 1
+    let bStructs : BoundaryStruct array = Array.zeroCreate structCap
+    let mutable totalFields = 0
+    let mutable msi = 0
+    while msi < measuredStructs.Length do
+        totalFields <- totalFields + measuredStructs.[msi].Fields.Length
+        msi <- msi + 1
+    let bFields : BoundaryField array = Array.zeroCreate (if totalFields > 0 then totalFields else 1)
+    let mutable bFieldCount = 0
+
+    let sKeyCap = structCap * 4 + 8
+    let sKeys : string array = Array.zeroCreate sKeyCap
+    let sIds : int array = Array.zeroCreate sKeyCap
+    let sClefNames : string array = Array.zeroCreate sKeyCap
+    let mutable sKeyCount = 0
+
+    let mutable buildErr = ""
+    let mutable si = 0
+    while si < measuredStructs.Length && buildErr.Length = 0 do
+        let ms = measuredStructs.[si]
+        match validateMeasuredStruct abi ms with
+        | Error e -> buildErr <- e
+        | Ok () ->
+            let fStart = bFieldCount
+            let mutable fi = 0
+            while fi < ms.Fields.Length do
+                let mf = ms.Fields.[fi]
+                let (cTag, wAux, _, _) = boundaryCarrierOfRepr mf.Repr
+                bFields.[bFieldCount] <- {
+                    Name = mf.ClefName
+                    Offset = mf.Offset
+                    Size = mf.Size
+                    Align = mf.Align
+                    CarrierTag = cTag
+                    WidthOrAux = wAux
+                    AccessTag = WIRE_ACC_READWRITE
+                }
+                bFieldCount <- bFieldCount + 1
+                fi <- fi + 1
+            bStructs.[si] <- {
+                Name = ms.ClefName
+                Size = ms.Size
+                Align = ms.Align
+                IsUnion = ms.IsUnion
+                MayAlias = false
+                FieldStart = fStart
+                FieldCount = ms.Fields.Length
+            }
+            if sKeyCount < sKeyCap then
+                sKeys.[sKeyCount] <- ms.ClefName; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+            if sKeyCount < sKeyCap then
+                sKeys.[sKeyCount] <- ms.CName; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+            let bareC = stripPtrAndTagWords ms.CName
+            if bareC.Length > 0 && sKeyCount < sKeyCap then
+                sKeys.[sKeyCount] <- bareC; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+            if bareC.Length > 0 && sKeyCount < sKeyCap then
+                let tagged = if ms.IsUnion then $"union {bareC}" else $"struct {bareC}"
+                sKeys.[sKeyCount] <- tagged; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+        si <- si + 1
+
+    // Callbacks SoA
+    let cbCap = 128
+    let bCallbacks : BoundaryCallbackSig array = Array.zeroCreate cbCap
+    let mutable bCbCount = 0
+    let cbParamCap = 512
+    let bCbParamC : int array = Array.zeroCreate cbParamCap
+    let bCbParamA : int array = Array.zeroCreate cbParamCap
+    let mutable bCbParamCount = 0
+
+    // Externs SoA
+    let fnOrder = collectWantedFunctions overlay
+    let extCap = if fnOrder.Length > 0 then fnOrder.Length else 1
+    let bExterns : BoundaryExtern array = Array.zeroCreate extCap
+    let mutable bExtCount = 0
+    let bExtCName : string array = Array.zeroCreate extCap
+    let bExtClefName : string array = Array.zeroCreate extCap
+
+    let paramCap = extCap * 16 + 32
+    let bParams : BoundaryParam array = Array.zeroCreate paramCap
+    let mutable bParamCount = 0
+    let pRawNames : string array = Array.zeroCreate paramCap
+    let pSanNames : string array = Array.zeroCreate paramCap
+
+    let compArgCap = extCap * 8 + 16
+    let bCompArgs : int array = Array.zeroCreate compArgCap
+    let mutable bCompArgCount = 0
+
+    let invCap = extCap * 8 + 16
+    let bInvs : BoundaryEdgeTarget array = Array.zeroCreate invCap
+    let mutable bInvCount = 0
+
+    // Emit body declarations into a secondary buffer first so we know whether CHandle/FnPtr/ReadOnlyView are needed in the prelude
+    let bodyBuf : int array = Array.zeroCreate (16384 + fnOrder.Length * 1024 + measuredStructs.Length * 512)
+    let bodyPos : int array = Array.zeroCreate 1
+
+    // Emit ABI structs/unions
+    let mutable smi = 0
+    while smi < measuredStructs.Length && buildErr.Length = 0 do
+        let ms = measuredStructs.[smi]
+        let sAttr = if ms.IsUnion then "AbiUnion" else "AbiStruct"
+        fdEmitStr bodyBuf bodyPos $"[<{sAttr}(Size = {ms.Size}, Align = {ms.Align})>]\n"
+        fdEmitStr bodyBuf bodyPos $"type {ms.ClefName} = {{\n"
+        let mutable fi = 0
+        while fi < ms.Fields.Length do
+            let mf = ms.Fields.[fi]
+            let (_, _, carrier, clefTy) = boundaryCarrierOfRepr mf.Repr
+            fdEmitStr bodyBuf bodyPos $"    {mf.ClefName}: {clefTy} // AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = {carrier})\n"
+            fi <- fi + 1
+        fdEmitStr bodyBuf bodyPos "}\n\n"
+        smi <- smi + 1
+
+    // Pass 1: synthesize each extern
+    let extHasOv : int array = Array.zeroCreate extCap
+    let mutable fnIdx = 0
+    while fnIdx < fnOrder.Length && buildErr.Length = 0 do
+        let cName = fnOrder.[fnIdx]
+        let dIdx = findCDecl cDecls cName
+        if dIdx < 0 then
+            buildErr <- $"Function '{cName}' declared in overlay was not found in ingested C declarations"
+        else
+            let decl = cDecls.[dIdx]
+            if decl.IsVariadic then
+                buildErr <- $"Variadic C function '{cName}' is not supported by Farscape's fixed-ABI boundary contract"
+            else
+                let ovIdx = findFnOverlay overlay.Functions cName
+                let hasOv = ovIdx >= 0
+                let clefName =
+                    if hasOv && overlay.Functions.[ovIdx].ClefName.Length > 0 then overlay.Functions.[ovIdx].ClefName
+                    else cName
+
+                match classifyCType decl.ReturnDesugaredType decl.ReturnQualType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount with
+                | Error e -> buildErr <- $"Function '{cName}' return type error: {e}"
+                | Ok infRet ->
+                    let infRetC = infRet.CarrierTag
+                    let infRetW = infRet.WidthOrAux
+                    let infRetAbiAttr = infRet.AttrName
+                    let infRetClefTy = infRet.ClefType
+                    let mutable retC = infRetC
+                    let mutable retW = infRetW
+                    let mutable retAbiAttr = infRetAbiAttr
+                    if hasOv && overlay.Functions.[ovIdx].RetAbiOverride.Length > 0 then
+                        match parseAbiName sKeys sIds sClefNames sKeyCount overlay.Functions.[ovIdx].RetAbiOverride with
+                        | Error e -> buildErr <- e
+                        | Ok ovAbi ->
+                            match validateAbiOverride $"function '{cName}' return" infRetC infRetW ovAbi.CarrierTag ovAbi.WidthOrAux false with
+                            | Error e -> buildErr <- e
+                            | Ok () -> retC <- ovAbi.CarrierTag; retW <- ovAbi.WidthOrAux; retAbiAttr <- ovAbi.AttrName
+
+                    let retClefTy =
+                        if hasOv && overlay.Functions.[ovIdx].RetClefTypeOverride.Length > 0 then
+                            overlay.Functions.[ovIdx].RetClefTypeOverride
+                        elif hasOv && overlay.Functions.[ovIdx].RetNullable && not (strStartsWith infRetClefTy "option<") then
+                            $"option<{infRetClefTy}>"
+                        else infRetClefTy
+
+                    // Validate fixed slots for bounds & duplicates
+                    let pLen = decl.Params.Length
+                    let fixedIdxForSlot : int array = Array.zeroCreate (if pLen > 0 then pLen else 1)
+                    let mutable fi0 = 0
+                    while fi0 < fixedIdxForSlot.Length do fixedIdxForSlot.[fi0] <- -1; fi0 <- fi0 + 1
+                    if hasOv && buildErr.Length = 0 then
+                        let fslots = overlay.Functions.[ovIdx].FixedSlots
+                        let mutable fsi = 0
+                        while fsi < fslots.Length && buildErr.Length = 0 do
+                            let fs = fslots.[fsi]
+                            if fs.CSlot < 0 || fs.CSlot >= pLen then
+                                buildErr <- $"Function '{cName}' fixed slot {fs.CSlot} is out of bounds for C parameter count {pLen}"
+                            elif fixedIdxForSlot.[fs.CSlot] >= 0 then
+                                buildErr <- $"Function '{cName}' declares duplicate fixed slot {fs.CSlot}"
+                            else
+                                fixedIdxForSlot.[fs.CSlot] <- fsi
+                            fsi <- fsi + 1
+
+                    let pStart = bParamCount
+                    let paramStrs : string array = Array.zeroCreate (if pLen > 0 then pLen else 1)
+                    let mutable clefOrd = 0
+                    let mutable pi = 0
+                    while pi < pLen && buildErr.Length = 0 do
+                        let cp = decl.Params.[pi]
+                        let pName = sanitizeClefIdent cp.Name
+                        pRawNames.[pStart + pi] <- cp.Name
+                        pSanNames.[pStart + pi] <- pName
+
+                        match classifyCType cp.DesugaredType cp.QualType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount with
+                        | Error e -> buildErr <- $"Function '{cName}' param '{cp.Name}' type error: {e}"
+                        | Ok infP ->
+                            let infPC = infP.CarrierTag
+                            let infPW = infP.WidthOrAux
+                            let infPAbiAttr = infP.AttrName
+                            let infPClefTy = infP.ClefType
+                            if fixedIdxForSlot.[pi] >= 0 then
+                                let fs = overlay.Functions.[ovIdx].FixedSlots.[fixedIdxForSlot.[pi]]
+                                match parseAbiName sKeys sIds sClefNames sKeyCount fs.Carrier with
+                                | Error e -> buildErr <- e
+                                | Ok fAbi ->
+                                    let fc = fAbi.CarrierTag
+                                    let fw = fAbi.WidthOrAux
+                                    let fixedOk : Result<unit, string> =
+                                        if fc = CARRIER_OPAQUE_HANDLE && (infPC = CARRIER_OPAQUE_HANDLE || infPC = CARRIER_FN_ENTRY) then Ok ()
+                                        else validateAbiOverride $"function '{cName}' fixed slot {pi} ('{cp.Name}')" infPC infPW fc fw false
+                                    match fixedOk with
+                                    | Error e -> buildErr <- e
+                                    | Ok () ->
+                                        bParams.[bParamCount] <- {
+                                            CarrierTag = fc
+                                            WidthOrAux = fw
+                                            RoleTag = ROLE_FIXED_CONST
+                                            AccessTag = WIRE_ACC_READONLY
+                                            ExtentTag = EXTENT_SCALAR
+                                            ExtentAux = -1
+                                            NullabilityTag = NULL_NON_NULL
+                                            HypothesisId = -1
+                                            FixedValue = fs.Value
+                                            ClefParamOrd = -1
+                                        }
+                                        bParamCount <- bParamCount + 1
+                            else
+                                let poIdx =
+                                    if hasOv then findParamOverlay overlay.Functions.[ovIdx].Params cp.Name pName
+                                    else -1
+                                let mutable pC = infPC
+                                let mutable pW = infPW
+                                let mutable pAbiAttr = infPAbiAttr
+                                let mutable pRole = ROLE_BY_VALUE
+                                let mutable pAcc = WIRE_ACC_READWRITE
+                                let mutable pExt = if infPClefTy = "string" then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
+                                let mutable pNull = NULL_NON_NULL
+                                let mutable pClefTy = infPClefTy
+                                let attrParts : string array = Array.zeroCreate 8
+                                let mutable attrCnt = 0
+
+                                if poIdx >= 0 then
+                                    let po = overlay.Functions.[ovIdx].Params.[poIdx]
+                                    let hasByRef = po.ByRefAccess.Length > 0
+                                    if hasByRef then
+                                        let reqWire = parseWireAccessName po.ByRefAccess
+                                        if infPC <> CARRIER_OPAQUE_HANDLE then
+                                            buildErr <- $"Implicit conversion rejected in '{cName}' param '{cp.Name}': ByRef({po.ByRefAccess}) requires a C pointer parameter"
+                                        elif reqWire < 0 then
+                                            buildErr <- $"Invalid ByRef access kind '{po.ByRefAccess}' in '{cName}' param '{cp.Name}' (expected ReadOnly, WriteOnly, or ReadWrite)"
+                                        else
+                                            // Option 3 AccessLattice narrowing check: const pointee = ReadOnly (0), non-const = ReadWrite (2)
+                                            let intrinsicWire = if isConstPointee cp.DesugaredType then WIRE_ACC_READONLY else WIRE_ACC_READWRITE
+                                            if not (canNarrowWireAccess intrinsicWire reqWire) then
+                                                buildErr <- $"CCS8022 Const-correctness / AccessLattice violation in '{cName}' param '{cp.Name}' ({cp.DesugaredType}): cannot widen const C pointer to ByRef({po.ByRefAccess})"
+                                            else
+                                                pRole <- ROLE_BY_REF
+                                                pAcc <- reqWire
+                                                attrParts.[attrCnt] <- $"ByRef({po.ByRefAccess})"
+                                                attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.AbiOverride.Length > 0 then
+                                        match parseAbiName sKeys sIds sClefNames sKeyCount po.AbiOverride with
+                                        | Error e -> buildErr <- e
+                                        | Ok ovP ->
+                                            match validateAbiOverride $"function '{cName}' param '{cp.Name}'" infPC infPW ovP.CarrierTag ovP.WidthOrAux hasByRef with
+                                            | Error e -> buildErr <- e
+                                            | Ok () -> pC <- ovP.CarrierTag; pW <- ovP.WidthOrAux; pAbiAttr <- ovP.AttrName
+                                    if buildErr.Length = 0 && po.NullTerminated then
+                                        pExt <- EXTENT_NUL_TERMINATED
+                                        attrParts.[attrCnt] <- "NullTerminated"
+                                        attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.CountedBy.Length > 0 then
+                                        attrParts.[attrCnt] <- $"CountedBy(\"{po.CountedBy}\")"
+                                        attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.CallbackSpec.Length > 0 then
+                                        if infPC <> CARRIER_FN_ENTRY then
+                                            buildErr <- $"Implicit conversion rejected in '{cName}' param '{cp.Name}': Callback requires a C function pointer parameter"
+                                        else
+                                            // Parse callback spec `"OpaqueHandle, Sint32, ..., Ret = Sint32"`
+                                            let cbBs = fdStrToBytes po.CallbackSpec
+                                            let cbN = po.CallbackSpec.Length
+                                            let cbPStart = bCbParamCount
+                                            let mutable cbPCnt = 0
+                                            let mutable cbRetC = CARRIER_VOID
+                                            let mutable cbRetA = 0
+                                            let mutable cs = 0
+                                            let mutable j = 0
+                                            while j <= cbN && buildErr.Length = 0 do
+                                                if j = cbN || cbBs.[j] = 44 then
+                                                    let part = trimAscii (fdSliceToStr cbBs cs (j - cs))
+                                                    if part.Length > 0 then
+                                                        if strStartsWith part "Ret" && strContains part "=" then
+                                                            let pbs = fdStrToBytes part
+                                                            let mutable eq = 0
+                                                            while eq < part.Length && pbs.[eq] <> 61 do eq <- eq + 1
+                                                            let rhs = trimAscii (fdSliceToStr pbs (eq + 1) (part.Length - eq - 1))
+                                                            match parseAbiName sKeys sIds sClefNames sKeyCount rhs with
+                                                            | Error e -> buildErr <- e
+                                                            | Ok rAbi -> cbRetC <- rAbi.CarrierTag; cbRetA <- rAbi.WidthOrAux
+                                                        else
+                                                            match parseAbiName sKeys sIds sClefNames sKeyCount part with
+                                                            | Error e -> buildErr <- e
+                                                            | Ok pAbi ->
+                                                                if bCbParamCount < cbParamCap then
+                                                                    bCbParamC.[bCbParamCount] <- pAbi.CarrierTag
+                                                                    bCbParamA.[bCbParamCount] <- pAbi.WidthOrAux
+                                                                    bCbParamCount <- bCbParamCount + 1
+                                                                    cbPCnt <- cbPCnt + 1
+                                                    cs <- j + 1
+                                                j <- j + 1
+                                            if buildErr.Length = 0 then
+                                                let sigId = bCbCount
+                                                if bCbCount < cbCap then
+                                                    bCallbacks.[bCbCount] <- {
+                                                        ParamStart = cbPStart
+                                                        ParamCount = cbPCnt
+                                                        RetCarrierTag = cbRetC
+                                                        RetWidthOrAux = cbRetA
+                                                    }
+                                                    bCbCount <- bCbCount + 1
+                                                pC <- CARRIER_FN_ENTRY
+                                                pW <- sigId
+                                                pAbiAttr <- ""
+                                                attrParts.[attrCnt] <- $"Callback({po.CallbackSpec})"
+                                                attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.Nullable then pNull <- NULL_NULLABLE
+                                    if buildErr.Length = 0 then
+                                        if po.ClefTypeOverride.Length > 0 then
+                                            pClefTy <- po.ClefTypeOverride
+                                            if strStartsWith pClefTy "option<" then pNull <- NULL_NULLABLE
+                                        elif po.Nullable && not (strStartsWith pClefTy "option<") then
+                                            pClefTy <- $"option<{pClefTy}>"
+                                else
+                                    if infPClefTy = "string" then
+                                        attrParts.[attrCnt] <- "NullTerminated"
+                                        attrCnt <- attrCnt + 1
+
+                                if buildErr.Length = 0 then
+                                    if pAbiAttr.Length > 0 && (pC = CARRIER_SINT || pC = CARRIER_UINT || pC = CARRIER_FLOAT || pC = CARRIER_STRUCT) then
+                                        attrParts.[attrCnt] <- $"Abi({pAbiAttr})"
+                                        attrCnt <- attrCnt + 1
+                                    bParams.[bParamCount] <- {
+                                        CarrierTag = pC
+                                        WidthOrAux = pW
+                                        RoleTag = pRole
+                                        AccessTag = pAcc
+                                        ExtentTag = pExt
+                                        ExtentAux = -1
+                                        NullabilityTag = pNull
+                                        HypothesisId = -1
+                                        FixedValue = 0
+                                        ClefParamOrd = clefOrd
+                                    }
+                                    bParamCount <- bParamCount + 1
+                                    let attrPrefix =
+                                        if attrCnt = 0 then ""
+                                        else
+                                            let ab : int array = Array.zeroCreate 512
+                                            let ap : int array = Array.zeroCreate 1
+                                            fdEmitStr ab ap "[<"
+                                            let mutable ai = 0
+                                            while ai < attrCnt do
+                                                if ai > 0 then fdEmitStr ab ap "; "
+                                                fdEmitStr ab ap attrParts.[ai]
+                                                ai <- ai + 1
+                                            fdEmitStr ab ap ">] "
+                                            fdSliceToStr ab 0 ap.[0]
+                                    paramStrs.[clefOrd] <- $"({attrPrefix}{pName}: {pClefTy})"
+                                    clefOrd <- clefOrd + 1
+                        pi <- pi + 1
+
+                    // Resolve CountedByParam links & collect count parameter names for `require` contracts
+                    let reqCounts : string array = Array.zeroCreate 8
+                    let mutable reqCountN = 0
+                    if buildErr.Length = 0 && hasOv then
+                        let ov = overlay.Functions.[ovIdx]
+                        let mutable pi2 = 0
+                        while pi2 < pLen && buildErr.Length = 0 do
+                            let cp = decl.Params.[pi2]
+                            let pName = sanitizeClefIdent cp.Name
+                            let poIdx = findParamOverlay ov.Params cp.Name pName
+                            if poIdx >= 0 && ov.Params.[poIdx].CountedBy.Length > 0 then
+                                let tgtNm = ov.Params.[poIdx].CountedBy
+                                let mutable tgtSlot = -1
+                                let mutable k = 0
+                                while k < pLen && tgtSlot < 0 do
+                                    if pRawNames.[pStart + k] = tgtNm || pSanNames.[pStart + k] = tgtNm then tgtSlot <- k
+                                    k <- k + 1
+                                if tgtSlot < 0 then
+                                    buildErr <- $"Function '{cName}' param '{cp.Name}' CountedBy target '{tgtNm}' not found"
+                                else
+                                    let oldP = bParams.[pStart + pi2]
+                                    bParams.[pStart + pi2] <- { oldP with ExtentTag = EXTENT_COUNTED_BY_PARAM; ExtentAux = tgtSlot }
+                                    let tgtSan = pSanNames.[pStart + tgtSlot]
+                                    let mutable dup = false
+                                    let mutable rc = 0
+                                    while rc < reqCountN && not dup do
+                                        if reqCounts.[rc] = tgtSan then dup <- true
+                                        rc <- rc + 1
+                                    if not dup && reqCountN < 8 && bParams.[pStart + tgtSlot].RoleTag <> ROLE_FIXED_CONST then
+                                        reqCounts.[reqCountN] <- tgtSan
+                                        reqCountN <- reqCountN + 1
+                            pi2 <- pi2 + 1
+
+                    if buildErr.Length = 0 then
+                        let extId = bExtCount
+                        let clefParamCount = if clefOrd = 0 then 1 else clefOrd
+                        let retNullTag = if strStartsWith retClefTy "option<" then NULL_NULLABLE else NULL_NON_NULL
+                        let retExt0 = if hasOv && overlay.Functions.[ovIdx].RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
+                        bExterns.[extId] <- {
+                            BindingNodeG = -1
+                            Library = overlay.Library
+                            CName = cName
+                            ParamStart = pStart
+                            ParamCount = pLen
+                            ClefParamCount = clefParamCount
+                            RetCarrierTag = retC
+                            RetWidthOrAux = retW
+                            RetExtentTag = retExt0
+                            RetExtentAux = -1
+                            RetCompanionArgStart = 0
+                            RetCompanionArgCount = 0
+                            RetLifetimeTag = LIFE_UNDECLARED
+                            RetOwnerOrReleaseExt = -1
+                            RetReleaseParamOrd = -1
+                            RetNullabilityTag = retNullTag
+                            RetHypothesisId = -1
+                            InvalidatorStart = 0
+                            InvalidatorCount = 0
+                        }
+                        bExtCName.[extId] <- cName
+                        bExtClefName.[extId] <- clefName
+                        extHasOv.[extId] <- ovIdx
+                        bExtCount <- bExtCount + 1
+
+                        // Emit clean pure-NTU `[<FidelityExtern>]` + bodyless `val` declaration
+                        if retAbiAttr.Length > 0 then
+                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\", Ret = {retAbiAttr})>]\n"
+                        else
+                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\")>]\n"
+
+                        if hasOv then
+                            let ov = overlay.Functions.[ovIdx]
+                            let mutable fsi = 0
+                            while fsi < ov.FixedSlots.Length do
+                                let fs = ov.FixedSlots.[fsi]
+                                fdEmitStr bodyBuf bodyPos $"[<Fixed({fs.CSlot}, {fs.Carrier}, {fs.Value})>]\n"
+                                fsi <- fsi + 1
+                            if ov.RetNullTerminated && ov.BorrowedFromOwner.Length = 0 then
+                                fdEmitStr bodyBuf bodyPos "[<NullTerminated>]\n"
+                            if ov.OwnedReturnRelease.Length > 0 then
+                                fdEmitStr bodyBuf bodyPos $"[<OwnedReturn(\"{ov.OwnedReturnRelease}\")>]\n"
+                            if ov.BorrowedFromOwner.Length > 0 then
+                                fdEmitStr bodyBuf bodyPos $"[<BorrowedFrom(\"{ov.BorrowedFromOwner}\""
+                                if ov.CompanionFn.Length > 0 then
+                                    fdEmitStr bodyBuf bodyPos $", Companion = \"{ov.CompanionFn}\""
+                                    if ov.CompanionArgs.Length > 0 then
+                                        fdEmitStr bodyBuf bodyPos ", CompanionArgs = \""
+                                        let mutable cai = 0
+                                        while cai < ov.CompanionArgs.Length do
+                                            if cai > 0 then fdEmitByte bodyBuf bodyPos 44
+                                            fdEmitStr bodyBuf bodyPos ov.CompanionArgs.[cai]
+                                            cai <- cai + 1
+                                        fdEmitByte bodyBuf bodyPos 34
+                                elif ov.RetNullTerminated then
+                                    fdEmitStr bodyBuf bodyPos ", Extent = NullTerminated"
+                                if ov.InvalidatedBy.Length > 0 then
+                                    fdEmitStr bodyBuf bodyPos ", InvalidatedBy = \""
+                                    let mutable ivi = 0
+                                    while ivi < ov.InvalidatedBy.Length do
+                                        if ivi > 0 then fdEmitByte bodyBuf bodyPos 59
+                                        fdEmitStr bodyBuf bodyPos ov.InvalidatedBy.[ivi]
+                                        ivi <- ivi + 1
+                                    fdEmitByte bodyBuf bodyPos 34
+                                fdEmitStr bodyBuf bodyPos ")>]\n"
+                            if ov.DuringCall then
+                                fdEmitStr bodyBuf bodyPos "[<DuringCall>]\n"
+
+                        fdEmitStr bodyBuf bodyPos $"val {clefName} "
+                        if clefOrd = 0 then
+                            fdEmitStr bodyBuf bodyPos "()"
+                        else
+                            let mutable k = 0
+                            while k < clefOrd do
+                                if k > 0 then fdEmitByte bodyBuf bodyPos 32
+                                fdEmitStr bodyBuf bodyPos paramStrs.[k]
+                                k <- k + 1
+                        fdEmitStr bodyBuf bodyPos $" : {retClefTy}\n"
+                        // Emit zero-runtime-cost `require` contract for counted buffer parameters
+                        if reqCountN > 0 then
+                            let mutable rc = 0
+                            while rc < reqCountN do
+                                fdEmitStr bodyBuf bodyPos $"    require ({reqCounts.[rc]} >= 0)\n"
+                                rc <- rc + 1
+                        fdEmitByte bodyBuf bodyPos 10
+        fnIdx <- fnIdx + 1
+
+    // Pass 2: cross-extern resolution (CompanionFn, OwnedReturn, BorrowedFrom, InvalidatedBy)
+    let mutable ei = 0
+    while ei < bExtCount && buildErr.Length = 0 do
+        let ovIdx = extHasOv.[ei]
+        if ovIdx >= 0 then
+            let ov = overlay.Functions.[ovIdx]
+            let ex = bExterns.[ei]
+            let mutable retExtTag = if ov.RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
+            let mutable retExtAux = -1
+            let compStart = bCompArgCount
+            let mutable compCnt = 0
+            if ov.CompanionFn.Length > 0 then
+                let cid = findNameSlot bExtCName bExtClefName bExtCount ov.CompanionFn
+                if cid < 0 then
+                    buildErr <- $"Companion extern '{ov.CompanionFn}' not found"
+                else
+                    retExtTag <- EXTENT_COMPANION_FN
+                    retExtAux <- cid
+                    let mutable ai = 0
+                    while ai < ov.CompanionArgs.Length && buildErr.Length = 0 do
+                        let aNm = ov.CompanionArgs.[ai]
+                        let mutable ord = -1
+                        let mutable k = 0
+                        while k < ex.ParamCount && ord < 0 do
+                            if pRawNames.[ex.ParamStart + k] = aNm || pSanNames.[ex.ParamStart + k] = aNm then ord <- k
+                            k <- k + 1
+                        if ord < 0 then
+                            buildErr <- $"Companion arg '{aNm}' not found in '{ov.CName}'"
+                        else
+                            if bCompArgCount < compArgCap then
+                                bCompArgs.[bCompArgCount] <- ord
+                                bCompArgCount <- bCompArgCount + 1
+                                compCnt <- compCnt + 1
+                        ai <- ai + 1
+
+            let mutable retLifeTag = if ov.DuringCall then LIFE_DURING_CALL else LIFE_UNDECLARED
+            let mutable retOwnerOrRel = -1
+            let mutable retRelOrd = -1
+            let invStart = bInvCount
+            let mutable invCnt = 0
+
+            if buildErr.Length = 0 && ov.OwnedReturnRelease.Length > 0 then
+                let rid = findNameSlot bExtCName bExtClefName bExtCount ov.OwnedReturnRelease
+                if rid < 0 then
+                    buildErr <- $"OwnedReturn release extern '{ov.OwnedReturnRelease}' not found"
+                else
+                    retLifeTag <- LIFE_OWNED_RETURN
+                    retOwnerOrRel <- rid
+                    retRelOrd <- 0
+
+            if buildErr.Length = 0 && ov.BorrowedFromOwner.Length > 0 then
+                let ownerNm = ov.BorrowedFromOwner
+                let mutable ord = -1
+                let mutable k = 0
+                while k < ex.ParamCount && ord < 0 do
+                    if pRawNames.[ex.ParamStart + k] = ownerNm || pSanNames.[ex.ParamStart + k] = ownerNm then ord <- k
+                    k <- k + 1
+                if ord < 0 then
+                    buildErr <- $"BorrowedFrom owner '{ownerNm}' not found in '{ov.CName}'"
+                else
+                    retLifeTag <- LIFE_BORROWED_FROM
+                    retOwnerOrRel <- ord
+                    let mutable ii = 0
+                    while ii < ov.InvalidatedBy.Length && buildErr.Length = 0 do
+                        let invFn = ov.InvalidatedBy.[ii]
+                        let iid = findNameSlot bExtCName bExtClefName bExtCount invFn
+                        if iid < 0 then
+                            buildErr <- $"Invalidator extern '{invFn}' not found"
+                        else
+                            if bInvCount < invCap then
+                                bInvs.[bInvCount] <- { ExternId = iid; ParamOrd = 0 }
+                                bInvCount <- bInvCount + 1
+                                invCnt <- invCnt + 1
+                        ii <- ii + 1
+
+            if buildErr.Length = 0 then
+                bExterns.[ei] <- {
+                    ex with
+                        RetExtentTag = retExtTag
+                        RetExtentAux = retExtAux
+                        RetCompanionArgStart = compStart
+                        RetCompanionArgCount = compCnt
+                        RetLifetimeTag = retLifeTag
+                        RetOwnerOrReleaseExt = retOwnerOrRel
+                        RetReleaseParamOrd = retRelOrd
+                        InvalidatorStart = invStart
+                        InvalidatorCount = invCnt
+                }
+        ei <- ei + 1
+
+    if buildErr.Length > 0 then Error buildErr
+    else
+        let store : BoundaryStore = {
+            Hypotheses = hyps
+            HypothesisCount = hyps.Length
+            Structs = bStructs
+            StructCount = measuredStructs.Length
+            Fields = bFields
+            FieldCount = bFieldCount
+            Callbacks = bCallbacks
+            CallbackCount = bCbCount
+            CbParamCarriers = bCbParamC
+            CbParamAux = bCbParamA
+            CbParamCount = bCbParamCount
+            Externs = bExterns
+            ExternCount = bExtCount
+            Params = bParams
+            ParamCount = bParamCount
+            CompanionArgs = bCompArgs
+            CompanionArgCount = bCompArgCount
+            Invalidators = bInvs
+            InvalidatorCount = bInvCount
+        }
+        // Validate BoundaryStore (Rocq-aligned well-formedness & struct layout checks)
+        match validateBoundaryStore store with
+        | Error e -> Error $"BoundaryStore validation failed: {e}"
+        | Ok () ->
+            match encodeBoundaryStoreBare store with
+            | Error e -> Error e
+            | Ok bareBytes ->
+                match verifyBoundaryStoreBare bareBytes store with
+                | Error e -> Error $"BAREWire interchange verification failed: {e}"
+                | Ok () ->
+                    // Assemble final `.clef` source with module header, open modules, opaque carriers, handles, and body
+                    let bodyStr = fdSliceToStr bodyBuf 0 bodyPos.[0]
+                    let hdrBuf : int array = Array.zeroCreate (bodyPos.[0] + 4096)
+                    let hdrPos : int array = Array.zeroCreate 1
+                    fdEmitStr hdrBuf hdrPos "// Generated by Farscape (pure-NTU Clef, PHG-native, BAREWire interchange, zero legacy formats).\n"
+                    fdEmitStr hdrBuf hdrPos $"// Library: {overlay.Library} | Target: {overlay.TargetTriple}\n"
+                    fdEmitStr hdrBuf hdrPos $"module {overlay.ModuleName}\n\n"
+                    let mutable omi = 0
+                    while omi < overlay.OpenModules.Length do
+                        fdEmitStr hdrBuf hdrPos $"open {overlay.OpenModules.[omi]}\n"
+                        omi <- omi + 1
+                    if overlay.OpenModules.Length > 0 then fdEmitByte hdrBuf hdrPos 10
+
+                    if overlay.EmitHandles then
+                        let mutable emittedCarrier = false
+                        if strContains bodyStr "CHandle<" then
+                            fdEmitStr hdrBuf hdrPos "type CHandle<'T> = | CHandle\n"
+                            emittedCarrier <- true
+                        if strContains bodyStr "FnPtr<" then
+                            fdEmitStr hdrBuf hdrPos "type FnPtr<'F> = | FnPtr\n"
+                            emittedCarrier <- true
+                        if strContains bodyStr "ReadOnlyView<" then
+                            fdEmitStr hdrBuf hdrPos "type ReadOnlyView<'T> = | ReadOnlyView\n"
+                            emittedCarrier <- true
+                        if emittedCarrier then fdEmitByte hdrBuf hdrPos 10
+                        let mutable hi2 = 0
+                        while hi2 < overlay.OpaqueHandles.Length do
+                            let h = overlay.OpaqueHandles.[hi2].ClefHandleName
+                            fdEmitStr hdrBuf hdrPos $"type {h} = | {h}\n"
+                            hi2 <- hi2 + 1
+                        if overlay.OpaqueHandles.Length > 0 then fdEmitByte hdrBuf hdrPos 10
+
+                    fdEmitSlice hdrBuf hdrPos bodyBuf 0 bodyPos.[0]
+                    let clefSource = fdSliceToStr hdrBuf 0 hdrPos.[0]
+
+                    // Fail-closed FAR001/FAR002 surface lint
+                    match lintClefSurface clefSource with
+                    | Error e -> Error e
+                    | Ok () ->
+                        Ok {
+                            ClefSource = clefSource
+                            Store = store
+                            BareInterchangeBytes = bareBytes
+                            FunctionCount = store.ExternCount
+                            StructCount = store.StructCount
+                        }

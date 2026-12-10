@@ -1,0 +1,62 @@
+[library]
+module = "Fidelity.SQLite.Connection"
+name = "sqlite3"
+target = "x86_64-unknown-linux-gnu"
+headers = ["sqlite3.h"]
+open_modules = ["Fidelity.SQLite.Types"]
+emit_handles = false
+functions = [
+  "sqlite3_close_v2",
+  "sqlite3_exec",
+  "sqlite3_extended_result_codes",
+  "sqlite3_last_insert_rowid",
+  "sqlite3_changes64",
+  "sqlite3_total_changes64",
+  "sqlite3_interrupt",
+  "sqlite3_busy_handler",
+  "sqlite3_busy_timeout",
+  "sqlite3_open_v2",
+  "sqlite3_errcode",
+  "sqlite3_extended_errcode",
+  "sqlite3_errmsg",
+  "sqlite3_get_autocommit"
+]
+
+[handles]
+sqlite3 = "sqlite3"
+
+[functions.sqlite3_open_v2.params.ppDb]
+by_ref = "WriteOnly"
+clef_type = "option<CHandle<sqlite3>> array"
+
+[functions.sqlite3_open_v2.params.zVfs]
+nullable = true
+clef_type = "option<string>"
+
+[functions.sqlite3_exec]
+fixed = ["4:OpaqueHandle:0"]
+
+[functions.sqlite3_exec.params.callback]
+callback = "OpaqueHandle, Sint32, OpaqueHandle, OpaqueHandle, Ret = Sint32"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> int -> CHandle<unit> -> CHandle<unit> -> int>>"
+
+[functions.sqlite3_exec.params.arg3]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.sqlite3_busy_handler.params.arg1]
+callback = "OpaqueHandle, Sint32, Ret = Sint32"
+nullable = true
+clef_type = "option<FnPtr<CHandle<unit> -> int -> int>>"
+
+[functions.sqlite3_busy_handler.params.arg2]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.sqlite3_errmsg]
+borrowed_from = "arg0"
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+invalidated_by = ["sqlite3_close_v2"]

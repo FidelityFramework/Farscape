@@ -1,0 +1,114 @@
+module Farscape.Main
+
+open Fidelity.Data.SpanScanner
+open Clef.Arena.SyntaxKinds
+open Composer.Hosting.HostPlatform
+open Farscape.BoundaryTypes
+open Farscape.Overlay
+open Farscape.HeaderIngest
+open Farscape.ContractBuilder
+
+let ensureParentDir (path: string) : unit =
+    let bs = fdStrToBytes path
+    let n = path.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        if bs.[i] = 47 || bs.[i] = 92 then lastSep <- i
+        i <- i + 1
+    if lastSep > 0 then
+        let dir = fdSliceToStr bs 0 lastSep
+        if hiIsWindows () then
+            let _ = w_create_directory dir 0
+            ()
+        else
+            let args : string array = Array.zeroCreate 3
+            args.[0] <- "mkdir"
+            args.[1] <- "-p"
+            args.[2] <- dir
+            let _ = hiRunExec "mkdir" args "" "" true
+            ()
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 1 && (argv.[0] = "--help" || argv.[0] = "-h") then
+        Console.writeln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        0
+    elif argv.Length >= 1 && (argv.[0] = "--version" || argv.[0] = "-V") then
+        Console.writeln "Farscape 0.5.0 (pure-NTU Clef C-header FFI generator, zero .NET)"
+        0
+    elif argv.Length < 3 || argv.[0] <> "generate" then
+        Console.ewriteln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        1
+    else
+        let overlayPath = argv.[1]
+        let mutable outPath = ""
+        let mutable bareOutPath = ""
+        let mutable headerPath = ""
+        let mutable i = 2
+        while i < argv.Length do
+            if (argv.[i] = "--out" || argv.[i] = "-o") && i + 1 < argv.Length then
+                outPath <- argv.[i + 1]
+                i <- i + 2
+            elif argv.[i] = "--bare-out" && i + 1 < argv.Length then
+                bareOutPath <- argv.[i + 1]
+                i <- i + 2
+            elif argv.[i] = "--header" && i + 1 < argv.Length then
+                headerPath <- argv.[i + 1]
+                i <- i + 2
+            else
+                i <- i + 1
+        if outPath.Length = 0 then
+            Console.ewriteln "Missing --out <Output.clef>"
+            1
+        else
+            match parseOverlayFile overlayPath with
+            | Error e ->
+                Console.ewriteln $"Overlay error: {e}"
+                1
+            | Ok ov ->
+                let declsRes : Result<CFunctionDecl array, string> =
+                    if headerPath.Length > 0 then
+                        let hSt : int array = Array.zeroCreate 64
+                        let hBytes = readFileBytes headerPath hSt
+                        if hSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                            Error $"Header file not found or unreadable: '{headerPath}'"
+                        else
+                            let wanted = collectWantedFunctions ov
+                            Ok (scanCDeclarationsBytes hBytes hSt.[(stSlotIdx StateSlot.SrcLen)] wanted)
+                    else
+                        ingestFunctionsLive ov
+                match declsRes with
+                | Error e ->
+                    Console.ewriteln $"Header ingest error: {e}"
+                    1
+                | Ok cDecls ->
+                    let structsRes : Result<MeasuredStruct array, string> =
+                        if headerPath.Length > 0 then Ok (Array.zeroCreate 0)
+                        else probeAndValidateStructsLive ov
+                    match structsRes with
+                    | Error e ->
+                        Console.ewriteln $"ABI struct probe error: {e}"
+                        1
+                    | Ok measuredStructs ->
+                        match buildAndEmit ov cDecls measuredStructs with
+                        | Error e ->
+                            Console.ewriteln $"Contract build/lint error: {e}"
+                            1
+                        | Ok gen ->
+                            ensureParentDir outPath
+                            let outBytes = fdStrToBytes gen.ClefSource
+                            if writeFileBytes outPath outBytes gen.ClefSource.Length <> 0 then
+                                Console.ewriteln $"Failed to write output file: '{outPath}'"
+                                1
+                            else
+                                let mutable bareOk = true
+                                if bareOutPath.Length > 0 then
+                                    ensureParentDir bareOutPath
+                                    if writeFileBytes bareOutPath gen.BareInterchangeBytes gen.BareInterchangeBytes.Length <> 0 then
+                                        Console.ewriteln $"Failed to write BAREWire interchange file: '{bareOutPath}'"
+                                        bareOk <- false
+                                if not bareOk then 1
+                                else
+                                    Console.writeln $"Farscape OK: {overlayPath} -> {outPath} ({gen.FunctionCount} externs, {gen.StructCount} structs, {gen.BareInterchangeBytes.Length} BARE interchange bytes, lint=PASS)"
+                                    0

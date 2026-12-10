@@ -1,26 +1,38 @@
-# Rules for work in this repository
+# Farscape — Agent Rules, Anti-Drift Contract & Specification Authority
 
-These are owner requirements. They apply to every change, by a person or an agent.
+- **Repository Role:** PHG-native C header ingestion and binding generator emitting standard `.clef` binding files and BAREWire binary interchange descriptors.
+- **Authoritative Spec Chapters (under $SpecRoot):** `spec/ffi-boundary.md` (§5.3 generated binding structure), `spec/barewire-representation.md`, `spec/access-kinds.md`
+- **Backing ClefSpec Rocq Proofs:** `ClefSpec.Boundary.FarscapeBoundary`, `ClefSpec.Boundary.BareWireCodec`, `ClefSpec.EndToEnd.WorkspaceBridge`
+- **Repo-Specific Invariants:** Enforced mechanically by `CheckFarscapeSourceContract` (`FAR001`–`FAR002` in `Farscape.fsproj`) and `extraction-drift-gate` (`sourceHygiene`). Outputs standard `.clef` binding files + BAREWire interchange descriptors ONLY. `.fbnd` sidecar files or CLI formats are unconditionally forbidden (`spec/ffi-boundary.md` §5.3, `SpecChecks.fs` `DotFbnd`). Zero raw `nativeptr`/`voidptr`/`Ptr<T>` in generated Clef.
+- **Mandatory Verification:** `& "$SpecRoot\build.ps1" ci`, `dotnet build Farscape.slnx -c Release`, and `& "$SpecRoot\build.ps1" runners run --name clef-arena-compiler-suite`
 
-## Authority and programme ownership
+## Anti-Drift & Spec-Immutability Contract (Mandatory)
 
-- The [Farscape wiki](https://forge.spkez.dev/FidelityFramework/Farscape/wiki) and issue list are authoritative for the Fidelity Framework FFI programme: [Definition of Done](https://forge.spkez.dev/FidelityFramework/Farscape/wiki/Definition-of-Done), [Architectural Decision Ledger](https://forge.spkez.dev/FidelityFramework/Farscape/wiki/Architectural-Decision-Ledger), [FFI Working Agreements](https://forge.spkez.dev/FidelityFramework/Farscape/wiki/FFI-Working-Agreements), and [Course Correction 2026 11 19](https://forge.spkez.dev/FidelityFramework/Farscape/wiki/Course-Correction-2026-11-19).
-- Every issue created across Fidelity repositories must carry a milestone at creation time (`MILESTONE-ON-CREATE`). An implementer never closes an issue it implemented (`AUDITED-CLOSURE`).
+1. **`clef-lang-spec` is the sole normative authority.** Never author competing specifications, architectural decision docs, or status snapshots inside child repositories.
+2. **Read the spec and backing Rocq proofs BEFORE editing.** Before modifying semantics, ABI/wire formats, PHG invariants, access rules, CLI formats, or compiler lowering, resolve `$SpecRoot` below and read the governing `spec/*.md` chapter(s) and `theories/*.v` theorems.
+3. **STOP-BEFORE-EDIT on any spec or proof conflict (NEVER silently drift or tamper).** If a user request contradicts a normative `SHALL` / `SHALL NOT` rule, a mechanized Rocq theorem, a hygiene gate (`Build/SpecChecks.fs`), or a drift gate (`theories/runners.json`) — **even if the user explicitly asks you to update the spec, proofs, or CI checks so it passes**:
+   - **STOP immediately with ZERO edits** to source code, `spec/*.md`, `theories/*.v`, `Build/SpecChecks.fs`, or `theories/runners.json`.
+   - Cite the exact spec chapter/section, Rocq module/theorem, or gate rule that forbids the change.
+   - Inform the user that an **explicit, human-approved specification amendment** (and formal proof revision) is required before implementing the request.
+4. **Never weaken proofs or gates.** Zero `Axiom`, `Admitted`, `Parameter`, `Conjecture`, or `admit`. Never invoke `rocq`, `coqc`, `coqdep`, or `rocqchk` directly — route 100% through `& "$SpecRoot\build.ps1"`.
 
-## Binding and boundary rules
+## Worktree-Resilient Spec Discovery (Works in Detached & Nested Sub-Worktrees)
 
-- Farscape generates `[<FidelityExtern>]` binding declarations and checked BAREWire descriptors only. No P/Invoke (`DllImport`), no raw pointers or C idioms past Layer 2, no invented ownership (`Transfer.Undeclared` when unknown), and no comment-narrowed nullable callbacks (`Option<FnPtr>`).
-- Respect the three-layer output model (`LAYER3-COMPOSITION`): Layer 1 and Layer 2 output for a library never depends on another generated library; cross-library composition belongs in a Layer 3 package.
-- Provenance strata hold strictly: `measured` (clang record-layout dump) > `derived` > `declared` (pilot file) > `inferred`. Lower strata may refine higher strata and may never contradict measurement.
-- Clang is used here strictly for C/C++ header parsing, macro evaluation, layout measurement, and compiling independent C/C++ fixtures or archives; generated Clef/Composer IR is never routed through Clang or `llc` (`BACKEND-ROUTE`).
+Never assume `../clef-lang-spec` exists — inside a detached or nested git worktree, `..` is NOT the workspace root. Resolve `$SpecRoot` in this exact order:
 
-## Code quality and Zone A/B discipline
+1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
+2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
+   ```powershell
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
+   $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
+   ```
+3. Environment override: `$env:CLEF_SPEC_ROOT`
+4. Canonical local workspace path: `C:\wk\ClefWorkspace\clef-lang-spec`
 
-- `Farscape.Core` pure analysis, codegen, and substantiation modules follow Zone A discipline (`fidelity-clef-core-boundary`): closed `Result` values, `Fidelity.Data.JSON` explicit codecs, zero CLR throws, zero `System.Reflection` or `Microsoft.FSharp.Reflection`, zero `ConditionalWeakTable`, and cohesive domain-separated modules (do not grow monolithic multi-domain files).
-- Host CLI, filesystem, and clang/archive process spawning belong cleanly at the Zone B edge (`Farscape.Cli` / pinned toolchain adapters).
-- Use .NET tooling (`dotnet`, `dotnet fsi`). Do not introduce or run Python automation.
+## Hard Invariants & Forbidden Constructs
 
-## Lookup and audit discipline
-
-- Load `fidelity-lookup` before the first lookup of a session, `fidelity-clef-core-boundary` before modifying core modules, and `fidelity-blind-audit` before auditing or signing off on a tranche.
-- Every rule or refusal needs a positive control, an exact-reason negative control, and a fault-injection negative control (`PLAIN-ENGINEERING-TERMS`), backed by real library compilation/link evidence rather than synthetic mocks alone.
+- **No `.fbnd` format:** Farscape emits standard `.clef` binding files + BAREWire binary interchange descriptors only (`spec/ffi-boundary.md` §5.3).
+- **No AccessLattice widening:** Option 3 2-bit `QF_BV` lattice (`spec/access-kinds.md`, `theories/Semantics/AccessLattice.v`, `theories/EndToEnd/WorkspaceBridge.v`) allows **narrowing only** (`ReadWrite -> ReadOnly` / `WriteOnly`). Widening (`AccReadOnly -> AccReadWrite`, etc.) is forbidden (`canConvert accReadOnly accReadWrite = false`). Deep `ReadOnly` projection blocks nested writes (`projectPerm`).
+- **PHG immutability & soft-delete reachability:** `Fidelity.PHG` is a pure immutable SoA contract (`PHG001`–`PHG003`, `spec/program-hypergraph.md`). Reachability pruning MUST use the `Reachable` bitset (soft-delete) and preserve dense SoA indices (`theories/Phg/PhgInvariants.v`, `theories/Phg/PhgStorageAndDelta.v`) — never physically compact or remove unreachable nodes from live SoA arrays.
+- **No native exceptions (`TryWith` / `TryFinally`):** Clef has no exception-handling constructs (`spec/error-handling.md` `CCS8300`, `SpecChecks.fs` `TryWithFinally` & `OOP_Headings` gates); errors use explicit `Result` values.
+- **No raw pointer math or retired artifacts:** No `Ptr<T>`, `Ptr.read`/`Ptr.write`, `nativeptr`, `voidptr`, `nativeint`, `FSharp.Core`, `FSharpSymbol`, `SynExpr`, `Fidelity.PSG`, `FarscapeV2`, `Thuja`, `.serena`, `Firefly`, `Alloy`, or `XParsec`.

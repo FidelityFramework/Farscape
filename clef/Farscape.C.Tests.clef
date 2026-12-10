@@ -1,0 +1,608 @@
+module Farscape.C.Tests
+
+open BAREWire.Cursor
+open BAREWire.Hardware
+open Fidelity.Data.SpanScanner
+open Clef.Arena.SyntaxKinds
+open Farscape.BoundaryTypes
+open Farscape.Overlay
+open Farscape.HeaderIngest
+open Farscape.ContractBuilder
+
+// =========================================================================
+// Pure-NTU Clef Comprehensive Red-to-Green & Adversarial Test Suite
+// Covers:
+//   1. Canonical 5-primitive calculus, AccessLattice narrowing & typestate
+//   2. Vectorized Fidelity.Data.Toml parsing of ALL 14 real overlays
+//   3. Vectorized SpanScanner C scanner & Fidelity.Data.Json Clang AST parser
+//   4. Contract synthesis, BAREWire.Hardware struct/union validation & BAREWire round-trip
+//   5. Live end-to-end Clang + ABI struct probe across real C libraries
+//   6. Adversarial negative & fail-closed diagnostics (CCS8022, CCS8207, FAR001, FAR002)
+// =========================================================================
+
+let checkTest (st: int array) (cond: bool) (name: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"  [FAIL] {name}"
+
+let expectErrContains (res: Result<'T, string>) (needle: string) : bool =
+    match res with
+    | Ok _ -> false
+    | Error e -> needle.Length = 0 || strContains e needle
+
+let makeSimpleOverlay (modName: string) (lib: string) (fns: string array) (handles: HandleMapping array) (structs: StructProbeSpec array) (fnOvs: FunctionOverlay array) : FarscapeOverlay =
+    let hdrs : string array = Array.zeroCreate 1
+    hdrs.[0] <- "test.h"
+    {
+        ModuleName = modName
+        Library = lib
+        TargetTriple = "x86_64-unknown-linux-gnu"
+        Headers = hdrs
+        Defines = Array.zeroCreate 0
+        IncludeDirs = Array.zeroCreate 0
+        OpenModules = Array.zeroCreate 0
+        EmitHandles = true
+        IncludeFunctions = fns
+        OpaqueHandles = handles
+        Structs = structs
+        Functions = fnOvs
+        Hypotheses = Array.zeroCreate 0
+    }
+
+let makeEmptyFnOv (cName: string) (pOvs: ParamOverlay array) : FunctionOverlay =
+    {
+        CName = cName
+        ClefName = ""
+        RetAbiOverride = ""
+        RetClefTypeOverride = ""
+        RetNullTerminated = false
+        RetNullable = false
+        OwnedReturnRelease = ""
+        BorrowedFromOwner = ""
+        CompanionFn = ""
+        CompanionArgs = Array.zeroCreate 0
+        InvalidatedBy = Array.zeroCreate 0
+        DuringCall = false
+        FixedSlots = Array.zeroCreate 0
+        Params = pOvs
+    }
+
+let makeEmptyParamOv (pName: string) : ParamOverlay =
+    {
+        ParamName = pName
+        AbiOverride = ""
+        ByRefAccess = ""
+        CountedBy = ""
+        NullTerminated = false
+        Nullable = false
+        CallbackSpec = ""
+        ClefTypeOverride = ""
+    }
+
+let resolveOverlaysDir (argv: string array) : string =
+    if argv.Length >= 1 && argv.[0].Length > 0 then argv.[0]
+    else "C:/wk/ClefWorkspace/Farscape/overlays"
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let st : int array = Array.zeroCreate 2
+    let overlaysDir = resolveOverlaysDir argv
+
+    // -----------------------------------------------------------------------
+    // 1. Canonical 5-Primitive Calculus, AccessLattice & Typestate Automata
+    // -----------------------------------------------------------------------
+    checkTest st (abiWidthBits WIDTH_W8 = 8 && abiWidthBits WIDTH_W16 = 16 && abiWidthBits WIDTH_W32 = 32 && abiWidthBits WIDTH_W64 = 64 && abiWidthBits 99 = 0) "abiWidthBits canonical 8/16/32/64"
+    checkTest st (abiWidthOfBits 8 = WIDTH_W8 && abiWidthOfBits 16 = WIDTH_W16 && abiWidthOfBits 32 = WIDTH_W32 && abiWidthOfBits 64 = WIDTH_W64 && abiWidthOfBits 128 = -1) "abiWidthOfBits rejects 128-bit width"
+    checkTest st (not (isValidFloatWidthTag WIDTH_W8) && not (isValidFloatWidthTag WIDTH_W16) && isValidFloatWidthTag WIDTH_W32 && isValidFloatWidthTag WIDTH_W64) "float width allows W32/W64 only"
+    checkTest st (not (isNumericCarrier CARRIER_OPAQUE_HANDLE) && isHandleCarrier CARRIER_OPAQUE_HANDLE) "OpaqueHandle is non-numeric"
+
+    // Option 3 AccessLattice narrowing only (widening strictly forbidden)
+    checkTest st (canNarrowWireAccess WIRE_ACC_READWRITE WIRE_ACC_READONLY) "AccessLattice allows RW -> RO"
+    checkTest st (canNarrowWireAccess WIRE_ACC_READWRITE WIRE_ACC_WRITEONLY) "AccessLattice allows RW -> WO"
+    checkTest st (canNarrowWireAccess WIRE_ACC_READWRITE WIRE_ACC_READWRITE) "AccessLattice allows RW -> RW"
+    checkTest st (not (canNarrowWireAccess WIRE_ACC_READONLY WIRE_ACC_READWRITE)) "AccessLattice forbids RO -> RW widening"
+    checkTest st (not (canNarrowWireAccess WIRE_ACC_WRITEONLY WIRE_ACC_READWRITE)) "AccessLattice forbids WO -> RW widening"
+    checkTest st (not (canNarrowWireAccess WIRE_ACC_READONLY WIRE_ACC_WRITEONLY)) "AccessLattice forbids RO -> WO flip"
+    checkTest st (not (canNarrowWireAccess WIRE_ACC_WRITEONLY WIRE_ACC_READONLY)) "AccessLattice forbids WO -> RO flip"
+
+    // Borrowed-view & owned-handle typestate automata
+    let bs1 = borrowStep 0 0 // Acquire -> Live (1)
+    let bs2 = borrowStep bs1 1 // Read -> Live (1)
+    let bs3 = borrowStep bs2 2 // Invalidate -> Invalidated (2)
+    let bs4 = borrowStep bs3 1 // Read after Invalidate -> Error (3)
+    checkTest st (bs1 = 1 && bs2 = 1 && bs3 = 2 && bs4 = 3 && borrowStep 3 1 = 3) "borrowStep automaton rejects read-after-invalidation"
+
+    let os1 = ownedStep 0 0 // AcquireSome -> Live (1)
+    let os2 = ownedStep os1 2 // Use -> Live (1)
+    let os3 = ownedStep os2 3 // Release -> Retired (2)
+    let os4 = ownedStep os3 3 // Double release -> Error (3)
+    let osNone = ownedStep 0 1 // AcquireNone -> Retired (2)
+    let osNoneRel = ownedStep osNone 3 // Release on None -> Error (3)
+    checkTest st (os1 = 1 && os2 = 1 && os3 = 2 && os4 = 3 && osNone = 2 && osNoneRel = 3) "ownedStep automaton enforces single-release discipline"
+
+    // -----------------------------------------------------------------------
+    // 2. Parse & Validate ALL 14 Real Overlays via Vectorized Fidelity.Data.Toml
+    // -----------------------------------------------------------------------
+    let all14 : string array = Array.zeroCreate 14
+    all14.[0] <- "bzlib.farscape.toml"
+    all14.[1] <- "expat.farscape.toml"
+    all14.[2] <- "libc.farscape.toml"
+    all14.[3] <- "math.farscape.toml"
+    all14.[4] <- "pcre2.farscape.toml"
+    all14.[5] <- "pthread.farscape.toml"
+    all14.[6] <- "sqlite3.farscape.toml"
+    all14.[7] <- "sqlite3_connection.farscape.toml"
+    all14.[8] <- "sqlite3_function.farscape.toml"
+    all14.[9] <- "sqlite3_library.farscape.toml"
+    all14.[10] <- "sqlite3_statement.farscape.toml"
+    all14.[11] <- "time_struct.farscape.toml"
+    all14.[12] <- "wayland_core.farscape.toml"
+    all14.[13] <- "zlib.farscape.toml"
+
+    let expectedFnCounts : int array = Array.zeroCreate 14
+    expectedFnCounts.[0] <- 3
+    expectedFnCounts.[1] <- 8
+    expectedFnCounts.[2] <- 10
+    expectedFnCounts.[3] <- 9
+    expectedFnCounts.[4] <- 6
+    expectedFnCounts.[5] <- 5
+    expectedFnCounts.[6] <- 9
+    expectedFnCounts.[7] <- 14
+    expectedFnCounts.[8] <- 19
+    expectedFnCounts.[9] <- 8
+    expectedFnCounts.[10] <- 25
+    expectedFnCounts.[11] <- 4
+    expectedFnCounts.[12] <- 6
+    expectedFnCounts.[13] <- 6
+
+    let mutable oi = 0
+    while oi < 14 do
+        let path = $"{overlaysDir}/{all14.[oi]}"
+        match parseOverlayFile path with
+        | Error e ->
+            checkTest st false $"TOML parse {all14.[oi]}: {e}"
+        | Ok ov ->
+            let okBasic = ov.ModuleName.Length > 0 && ov.Library.Length > 0 && ov.Headers.Length >= 1 && ov.IncludeFunctions.Length = expectedFnCounts.[oi]
+            checkTest st okBasic $"TOML parse & validate real overlay {all14.[oi]}"
+            if oi = 2 then
+                // libc.farscape.toml has 3 [[structs]]
+                checkTest st (ov.Structs.Length = 3 && ov.Structs.[0].ClefName = "TimeSpec") "libc overlay parsed 3 [[structs]]"
+            elif oi = 4 then
+                // pcre2.farscape.toml has defines + 5 handles
+                checkTest st (ov.Defines.Length = 1 && ov.OpaqueHandles.Length = 5) "pcre2 overlay parsed defines & 5 handles"
+            elif oi = 6 then
+                // sqlite3.farscape.toml has fixed slots, callback, borrowed_from + companion
+                let execIdx = findFnOverlay ov.Functions "sqlite3_exec"
+                let colIdx = findFnOverlay ov.Functions "sqlite3_column_text"
+                checkTest st (execIdx >= 0 && ov.Functions.[execIdx].FixedSlots.Length = 1 && colIdx >= 0 && ov.Functions.[colIdx].CompanionFn = "sqlite3_column_bytes") "sqlite3 overlay parsed fixed slots & companion"
+            elif oi = 11 then
+                // time_struct.farscape.toml has 2 structs (TimeSpec, BrokenDownTime with 11 fields)
+                checkTest st (ov.Structs.Length = 2 && ov.Structs.[1].Fields.Length = 11) "time_struct overlay parsed 2 structs (11 tm fields)"
+            elif oi = 12 then
+                // wayland_core.farscape.toml has emit_handles = false & open_modules
+                checkTest st (not ov.EmitHandles && ov.OpenModules.Length = 1 && ov.OpenModules.[0] = "Fidelity.Wayland.Types") "wayland_core overlay parsed emit_handles=false & open_modules"
+        oi <- oi + 1
+
+    // -----------------------------------------------------------------------
+    // 3. Vectorized SpanScanner C Scanner & Fidelity.Data.Json Clang AST Parser
+    // -----------------------------------------------------------------------
+    let offlineHeader =
+        "#include <stdint.h>\n" +
+        "#include <stddef.h>\n" +
+        "// Line comment\n" +
+        "/* Multi-line\n   block comment */\n" +
+        "typedef unsigned long uLong;\n" +
+        "typedef struct sqlite3 sqlite3;\n" +
+        "typedef int (*adv_cmp_fn)(const void *a, const void *b, void *ctx);\n" +
+        "struct adv_unregistered { int a; int b; };\n" +
+        "uLong compressBound(uLong sourceLen);\n" +
+        "int sqlite3_open(const char *filename, sqlite3 **ppDb);\n" +
+        "int sqlite3_close_v2(sqlite3 *db);\n" +
+        "const unsigned char *sqlite3_column_text(sqlite3 *stmt, int iCol);\n" +
+        "int sqlite3_column_bytes(sqlite3 *stmt, int iCol);\n" +
+        "int sqlite3_step(sqlite3 *stmt);\n" +
+        "int sqlite3_exec(sqlite3 *db, const char *sql, adv_cmp_fn callback, void *ctx, char **errmsg);\n" +
+        "void adv_consume_ro_int(const int *buf, size_t n);\n" +
+        "void adv_consume_ro_str(const char *s, size_t n);\n" +
+        "void adv_mutate_const_ptr(int * const buf, size_t n);\n" +
+        "void adv_mutate_buf(int *buf, size_t n);\n" +
+        "void adv_sort_cb(void *base, size_t n, adv_cmp_fn cmp);\n" +
+        "int adv_take_scalar(int x, double y, float z, void *p);\n" +
+        "void adv_void_fn(int x);\n" +
+        "double adv_ret_double(int x);\n" +
+        "long double adv_long_double(long double x);\n" +
+        "struct adv_unregistered adv_ret_unregistered(int x);\n" +
+        "int adv_variadic_fn(const char *fmt, ...);\n" +
+        "int adv_keywords(int match, int end, int type, int val, int fun, int let, int class, int mutable);\n"
+    let scannedDecls = scanCDeclarationsString offlineHeader (Array.zeroCreate 0)
+    checkTest st (scannedDecls.Length = 19) "SpanScanner C prototype scanner extracted all 19 declarations"
+    let cbIdx = findCDecl scannedDecls "compressBound"
+    checkTest st (cbIdx >= 0 && scannedDecls.[cbIdx].ReturnDesugaredType = "unsigned long" && scannedDecls.[cbIdx].Params.Length = 1 && scannedDecls.[cbIdx].Params.[0].DesugaredType = "unsigned long") "SpanScanner resolved typedef uLong -> unsigned long"
+    let varIdx = findCDecl scannedDecls "adv_variadic_fn"
+    checkTest st (varIdx >= 0 && scannedDecls.[varIdx].IsVariadic) "SpanScanner detected variadic C function"
+    let sortIdx = findCDecl scannedDecls "adv_sort_cb"
+    checkTest st (sortIdx >= 0 && scannedDecls.[sortIdx].Params.Length = 3 && strContains scannedDecls.[sortIdx].Params.[2].DesugaredType "(*)") "SpanScanner resolved function-pointer typedef adv_cmp_fn"
+
+    // Clang JSON AST ingestion via Fidelity.Data.Json
+    let sampleClangAstJson =
+        "{\"kind\":\"TranslationUnitDecl\",\"inner\":[" +
+        "{\"kind\":\"TypedefDecl\",\"name\":\"uLong\",\"type\":{\"qualType\":\"unsigned long\",\"desugaredQualType\":\"unsigned long\"}}," +
+        "{\"kind\":\"FunctionDecl\",\"name\":\"compressBound\",\"type\":{\"qualType\":\"uLong (uLong)\",\"desugaredQualType\":\"uLong (uLong)\"}," +
+        "\"inner\":[{\"kind\":\"ParmVarDecl\",\"name\":\"sourceLen\",\"type\":{\"qualType\":\"uLong\",\"desugaredQualType\":\"uLong\"}}]}," +
+        "{\"kind\":\"FunctionDecl\",\"name\":\"unnamed_fn\",\"type\":{\"qualType\":\"double (int, const char *)\",\"desugaredQualType\":\"double (int, const char *)\"}," +
+        "\"inner\":[{\"kind\":\"ParmVarDecl\",\"name\":\"\",\"type\":{\"qualType\":\"int\",\"desugaredQualType\":\"int\"}}," +
+        "{\"kind\":\"ParmVarDecl\",\"name\":\"\",\"type\":{\"qualType\":\"const char *\",\"desugaredQualType\":\"const char *\"}}]}" +
+        "]}"
+    match parseClangAstJsonString sampleClangAstJson (Array.zeroCreate 0) with
+    | Error e -> checkTest st false $"Fidelity.Data.Json Clang AST parse failed: {e}"
+    | Ok astDecls ->
+        checkTest st (astDecls.Length = 2 && astDecls.[0].Name = "compressBound" && astDecls.[0].ReturnDesugaredType = "unsigned long") "Fidelity.Data.Json Clang AST parsed TypedefDecl + FunctionDecl"
+        checkTest st (astDecls.[1].Name = "unnamed_fn" && astDecls.[1].Params.Length = 2 && astDecls.[1].Params.[0].Name = "arg0" && astDecls.[1].Params.[1].Name = "arg1") "Fidelity.Data.Json Clang AST synthesized arg0/arg1 for unnamed params"
+
+    // -----------------------------------------------------------------------
+    // 4. Field Repr Inference, Struct/Union BAREWire Validation & Full Synthesis
+    // -----------------------------------------------------------------------
+    checkTest st (
+        inferReprFromKind 1 1 "sint" = ReprI8 &&
+        inferReprFromKind 2 2 "sint" = ReprI16 &&
+        inferReprFromKind 4 4 "sint" = ReprI32 &&
+        inferReprFromKind 8 8 "sint" = ReprI64 &&
+        inferReprFromKind 1 1 "uint" = ReprU8 &&
+        inferReprFromKind 2 2 "uint" = ReprU16 &&
+        inferReprFromKind 4 4 "uint" = ReprU32 &&
+        inferReprFromKind 8 8 "uint" = ReprU64 &&
+        inferReprFromKind 4 4 "float" = ReprF32 &&
+        inferReprFromKind 8 8 "float" = ReprF64 &&
+        inferReprFromKind 1 1 "bool" = ReprBool &&
+        inferReprFromKind 8 8 "ptr" = ReprPointer
+    ) "inferReprFromKind preserves all 12 scalar/bool/pointer representations"
+
+    // Mixed AbiStruct (size 40, align 8)
+    let mixedFields : MeasuredField array = Array.zeroCreate 9
+    mixedFields.[0] <- { CName = "flag"; ClefName = "Flag"; Offset = 0; Size = 1; Align = 1; Repr = ReprBool }
+    mixedFields.[1] <- { CName = "u8"; ClefName = "U8"; Offset = 1; Size = 1; Align = 1; Repr = ReprU8 }
+    mixedFields.[2] <- { CName = "u16"; ClefName = "U16"; Offset = 2; Size = 2; Align = 2; Repr = ReprU16 }
+    mixedFields.[3] <- { CName = "u32"; ClefName = "U32"; Offset = 4; Size = 4; Align = 4; Repr = ReprU32 }
+    mixedFields.[4] <- { CName = "f32"; ClefName = "F32"; Offset = 8; Size = 4; Align = 4; Repr = ReprF32 }
+    mixedFields.[5] <- { CName = "i32"; ClefName = "I32"; Offset = 12; Size = 4; Align = 4; Repr = ReprI32 }
+    mixedFields.[6] <- { CName = "f64"; ClefName = "F64"; Offset = 16; Size = 8; Align = 8; Repr = ReprF64 }
+    mixedFields.[7] <- { CName = "u64"; ClefName = "U64"; Offset = 24; Size = 8; Align = 8; Repr = ReprU64 }
+    mixedFields.[8] <- { CName = "handle"; ClefName = "Handle"; Offset = 32; Size = 8; Align = 8; Repr = ReprPointer }
+    let mixedStruct : MeasuredStruct = { CName = "struct mixed_abi"; ClefName = "MixedAbi"; Size = 40; Align = 8; IsUnion = false; Fields = mixedFields }
+    let mixedStructsArr : MeasuredStruct array = Array.zeroCreate 1
+    mixedStructsArr.[0] <- mixedStruct
+    let ovMixed = makeSimpleOverlay "Farscape.Test.Mixed" "c" (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)
+    match buildAndEmit ovMixed (Array.zeroCreate 0) mixedStructsArr with
+    | Error e -> checkTest st false $"Mixed AbiStruct buildAndEmit failed: {e}"
+    | Ok gen ->
+        let hasAll =
+            strContains gen.ClefSource "Carrier = Bool" &&
+            strContains gen.ClefSource "Carrier = Uint8" &&
+            strContains gen.ClefSource "Carrier = Uint16" &&
+            strContains gen.ClefSource "Carrier = Uint32" &&
+            strContains gen.ClefSource "Carrier = Float32" &&
+            strContains gen.ClefSource "Carrier = Sint32" &&
+            strContains gen.ClefSource "Carrier = Float64" &&
+            strContains gen.ClefSource "Carrier = Uint64" &&
+            strContains gen.ClefSource "Carrier = OpaqueHandle"
+        checkTest st (hasAll && gen.StructCount = 1 && gen.BareInterchangeBytes.Length > 0) "Mixed AbiStruct emits all 9 carriers and round-trips BAREWire"
+
+    // Synthetic AbiUnion (size 8, align 8)
+    let unionFields : MeasuredField array = Array.zeroCreate 4
+    unionFields.[0] <- { CName = "u32"; ClefName = "AsU32"; Offset = 0; Size = 4; Align = 4; Repr = ReprU32 }
+    unionFields.[1] <- { CName = "f32"; ClefName = "AsF32"; Offset = 0; Size = 4; Align = 4; Repr = ReprF32 }
+    unionFields.[2] <- { CName = "f64"; ClefName = "AsF64"; Offset = 0; Size = 8; Align = 8; Repr = ReprF64 }
+    unionFields.[3] <- { CName = "ptr"; ClefName = "AsPtr"; Offset = 0; Size = 8; Align = 8; Repr = ReprPointer }
+    let unionStruct : MeasuredStruct = { CName = "union value_u"; ClefName = "ValueUnion"; Size = 8; Align = 8; IsUnion = true; Fields = unionFields }
+    let unionArr : MeasuredStruct array = Array.zeroCreate 1
+    unionArr.[0] <- unionStruct
+    match buildAndEmit ovMixed (Array.zeroCreate 0) unionArr with
+    | Error e -> checkTest st false $"Synthetic AbiUnion failed: {e}"
+    | Ok gen ->
+        checkTest st (strContains gen.ClefSource "[<AbiUnion(Size = 8, Align = 8)>]") "Synthetic AbiUnion emits AbiUnion and round-trips BAREWire"
+
+    // Full offline synthesis: handles, Fixed slot, Callback, BorrowedFrom + Companion + InvalidatedBy, CountedBy + require, keyword sanitization, BAREWire corruption detection
+    let synthFns : string array = Array.zeroCreate 7
+    synthFns.[0] <- "sqlite3_open"
+    synthFns.[1] <- "sqlite3_close_v2"
+    synthFns.[2] <- "sqlite3_column_bytes"
+    synthFns.[3] <- "sqlite3_step"
+    synthFns.[4] <- "sqlite3_column_text"
+    synthFns.[5] <- "sqlite3_exec"
+    synthFns.[6] <- "adv_keywords"
+    let synthHandles : HandleMapping array = Array.zeroCreate 1
+    synthHandles.[0] <- { CTypeName = "sqlite3"; ClefHandleName = "SqliteDb" }
+    let pOpen : ParamOverlay array = Array.zeroCreate 1
+    pOpen.[0] <- { makeEmptyParamOv "ppDb" with ByRefAccess = "WriteOnly"; ClefTypeOverride = "option<CHandle<SqliteDb>> array" }
+    let pExec : ParamOverlay array = Array.zeroCreate 2
+    pExec.[0] <- { makeEmptyParamOv "callback" with CallbackSpec = "OpaqueHandle, OpaqueHandle, OpaqueHandle, Ret = Sint32"; Nullable = true; ClefTypeOverride = "option<FnPtr<CHandle<unit> -> CHandle<unit> -> CHandle<unit> -> int>>" }
+    pExec.[1] <- { makeEmptyParamOv "ctx" with Nullable = true; ClefTypeOverride = "option<CHandle<unit>>" }
+    let fixedExec : FixedSlotOverlay array = Array.zeroCreate 1
+    fixedExec.[0] <- { CSlot = 4; Carrier = "OpaqueHandle"; Value = 0 }
+    let compArgs : string array = Array.zeroCreate 2
+    compArgs.[0] <- "stmt"
+    compArgs.[1] <- "iCol"
+    let invs : string array = Array.zeroCreate 1
+    invs.[0] <- "sqlite3_step"
+    let synthFnOvs : FunctionOverlay array = Array.zeroCreate 3
+    synthFnOvs.[0] <- makeEmptyFnOv "sqlite3_open" pOpen
+    synthFnOvs.[1] <- { makeEmptyFnOv "sqlite3_exec" pExec with FixedSlots = fixedExec }
+    synthFnOvs.[2] <- { makeEmptyFnOv "sqlite3_column_text" (Array.zeroCreate 0) with BorrowedFromOwner = "stmt"; CompanionFn = "sqlite3_column_bytes"; CompanionArgs = compArgs; InvalidatedBy = invs; RetNullable = true; RetClefTypeOverride = "option<ReadOnlyView<int>>" }
+    let ovSynth = makeSimpleOverlay "Farscape.Test.Synth" "sqlite3" synthFns synthHandles (Array.zeroCreate 0) synthFnOvs
+    match buildAndEmit ovSynth scannedDecls (Array.zeroCreate 0) with
+    | Error e -> checkTest st false $"Full offline synthesis failed: {e}"
+    | Ok gen ->
+        checkTest st (gen.FunctionCount = 7 && gen.Store.CallbackCount = 1) "Full synthesis built 7 externs & 1 callback signature"
+        checkTest st (strContains gen.ClefSource "match_: int" && strContains gen.ClefSource "end_: int" && strContains gen.ClefSource "mutable_: int") "Clef keyword parameter names sanitized with trailing underscore"
+        checkTest st (strContains gen.ClefSource "[<Fixed(4, OpaqueHandle, 0)>]" && strContains gen.ClefSource "Companion = \"sqlite3_column_bytes\"") "Emitted Fixed sentinel & BorrowedFrom Companion attributes"
+        // Verify BAREWire corruption detection: truncated stream and trailing byte both fail
+        let trunc : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length - 1)
+        Array.blit gen.BareInterchangeBytes 0 trunc 0 trunc.Length
+        let trailing : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length + 1)
+        Array.blit gen.BareInterchangeBytes 0 trailing 0 gen.BareInterchangeBytes.Length
+        checkTest st (expectErrContains (verifyBoundaryStoreBare trunc gen.Store) "") "BAREWire verifier rejects truncated interchange stream"
+        checkTest st (expectErrContains (verifyBoundaryStoreBare trailing gen.Store) "") "BAREWire verifier rejects trailing bytes in interchange stream"
+
+    // -----------------------------------------------------------------------
+    // 5. Live End-to-End Clang + Struct ABI Probe Verification
+    // -----------------------------------------------------------------------
+    let liveOverlays : string array = Array.zeroCreate 4
+    liveOverlays.[0] <- "math.farscape.toml"
+    liveOverlays.[1] <- "time_struct.farscape.toml"
+    liveOverlays.[2] <- "libc.farscape.toml"
+    liveOverlays.[3] <- "expat.farscape.toml"
+
+    let mutable li = 0
+    while li < liveOverlays.Length do
+        let path = $"{overlaysDir}/{liveOverlays.[li]}"
+        match parseOverlayFile path with
+        | Error e -> checkTest st false $"Live E2E parse {liveOverlays.[li]}: {e}"
+        | Ok ov ->
+            match ingestFunctionsLive ov with
+            | Error e -> checkTest st false $"Live E2E ingest {liveOverlays.[li]}: {e}"
+            | Ok decls ->
+                match probeAndValidateStructsLive ov with
+                | Error e -> checkTest st false $"Live E2E struct probe {liveOverlays.[li]}: {e}"
+                | Ok measured ->
+                    match buildAndEmit ov decls measured with
+                    | Error e -> checkTest st false $"Live E2E buildAndEmit {liveOverlays.[li]}: {e}"
+                    | Ok gen ->
+                        if li = 0 then
+                            checkTest st (gen.FunctionCount = 9 && strContains gen.ClefSource "Ret = Float64") "Live E2E math.farscape.toml (9 Float64 externs)"
+                        elif li = 1 then
+                            let tmS = gen.Store.Structs.[1]
+                            let zoneF = gen.Store.Fields.[tmS.FieldStart + tmS.FieldCount - 1]
+                            checkTest st (gen.StructCount = 2 && gen.FunctionCount = 4 && zoneF.Name = "Zone" && zoneF.CarrierTag = CARRIER_OPAQUE_HANDLE && zoneF.Offset = 48) "Live E2E time_struct.farscape.toml (BrokenDownTime.Zone@48 OpaqueHandle)"
+                        elif li = 2 then
+                            checkTest st (gen.StructCount = 3 && gen.FunctionCount = 10 && strContains gen.ClefSource "Ret = Struct(\"DivT\")" && strContains gen.ClefSource "require (__n >= 0)") "Live E2E libc.farscape.toml (3 structs + Struct(\"DivT\") + require)"
+                        else
+                            checkTest st (gen.FunctionCount = 8 && gen.Store.CallbackCount = 3 && strContains gen.ClefSource "CHandle<XmlParser>") "Live E2E expat.farscape.toml (8 externs, 3 callbacks, XmlParser)"
+        li <- li + 1
+
+    // -----------------------------------------------------------------------
+    // 6. Adversarial Negative & Fail-Closed Diagnostic Tests
+    // -----------------------------------------------------------------------
+
+    // 6a. AccessLattice / const-correctness widening rejected (`CCS8022`)
+    let fRoInt : string array = Array.zeroCreate 1
+    fRoInt.[0] <- "adv_consume_ro_int"
+    let pRoToWo : ParamOverlay array = Array.zeroCreate 1
+    pRoToWo.[0] <- { makeEmptyParamOv "buf" with ByRefAccess = "WriteOnly"; AbiOverride = "Sint32"; ClefTypeOverride = "int array" }
+    let fnRoToWo : FunctionOverlay array = Array.zeroCreate 1
+    fnRoToWo.[0] <- makeEmptyFnOv "adv_consume_ro_int" pRoToWo
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fRoInt (Array.zeroCreate 0) (Array.zeroCreate 0) fnRoToWo) scannedDecls (Array.zeroCreate 0)) "CCS8022") "Adversarial: const int* widened to WriteOnly rejected with CCS8022"
+
+    let fRoStr : string array = Array.zeroCreate 1
+    fRoStr.[0] <- "adv_consume_ro_str"
+    let pRoToRw : ParamOverlay array = Array.zeroCreate 1
+    pRoToRw.[0] <- { makeEmptyParamOv "s" with ByRefAccess = "ReadWrite"; AbiOverride = "Uint8"; ClefTypeOverride = "int array" }
+    let fnRoToRw : FunctionOverlay array = Array.zeroCreate 1
+    fnRoToRw.[0] <- makeEmptyFnOv "adv_consume_ro_str" pRoToRw
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fRoStr (Array.zeroCreate 0) (Array.zeroCreate 0) fnRoToRw) scannedDecls (Array.zeroCreate 0)) "CCS8022") "Adversarial: const char* widened to ReadWrite rejected with CCS8022"
+
+    // Positive control: const int* -> ReadOnly + CountedBy accepted; int * const -> ReadWrite accepted
+    let pRoOk : ParamOverlay array = Array.zeroCreate 1
+    pRoOk.[0] <- { makeEmptyParamOv "buf" with ByRefAccess = "ReadOnly"; AbiOverride = "Sint32"; CountedBy = "n"; ClefTypeOverride = "int array" }
+    let fnRoOk : FunctionOverlay array = Array.zeroCreate 1
+    fnRoOk.[0] <- makeEmptyFnOv "adv_consume_ro_int" pRoOk
+    match buildAndEmit (makeSimpleOverlay "Adv" "adv" fRoInt (Array.zeroCreate 0) (Array.zeroCreate 0) fnRoOk) scannedDecls (Array.zeroCreate 0) with
+    | Ok gen -> checkTest st (strContains gen.ClefSource "ByRef(ReadOnly)" && strContains gen.ClefSource "require (n >= 0)") "Adversarial: const int* with ByRef(ReadOnly) & CountedBy accepted"
+    | Error _ -> checkTest st false "Adversarial: const int* with ByRef(ReadOnly) should succeed"
+
+    let fMutConstPtr : string array = Array.zeroCreate 1
+    fMutConstPtr.[0] <- "adv_mutate_const_ptr"
+    let pConstPtrOk : ParamOverlay array = Array.zeroCreate 1
+    pConstPtrOk.[0] <- { makeEmptyParamOv "buf" with ByRefAccess = "ReadWrite"; AbiOverride = "Sint32"; CountedBy = "n"; ClefTypeOverride = "int array" }
+    let fnConstPtrOk : FunctionOverlay array = Array.zeroCreate 1
+    fnConstPtrOk.[0] <- makeEmptyFnOv "adv_mutate_const_ptr" pConstPtrOk
+    match buildAndEmit (makeSimpleOverlay "Adv" "adv" fMutConstPtr (Array.zeroCreate 0) (Array.zeroCreate 0) fnConstPtrOk) scannedDecls (Array.zeroCreate 0) with
+    | Ok _ -> checkTest st true "Adversarial: int * const (mutable pointee) with ByRef(ReadWrite) accepted"
+    | Error _ -> checkTest st false "Adversarial: int * const should allow ByRef(ReadWrite)"
+
+    let fMutBuf : string array = Array.zeroCreate 1
+    fMutBuf.[0] <- "adv_mutate_buf"
+    let pBogusAcc : ParamOverlay array = Array.zeroCreate 1
+    pBogusAcc.[0] <- { makeEmptyParamOv "buf" with ByRefAccess = "BogusMode"; AbiOverride = "Sint32" }
+    let fnBogusAcc : FunctionOverlay array = Array.zeroCreate 1
+    fnBogusAcc.[0] <- makeEmptyFnOv "adv_mutate_buf" pBogusAcc
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fMutBuf (Array.zeroCreate 0) (Array.zeroCreate 0) fnBogusAcc) scannedDecls (Array.zeroCreate 0)) "Invalid ByRef") "Adversarial: invalid ByRef mode rejected"
+
+    // 6b. Built-in FAR001 / FAR002 Surface Linter negative & positive tests
+    let sBadPtr1 = String.concat2 "let x : " (String.concat2 "native" "ptr<int> = 0")
+    let sBadPtr2 = String.concat2 "let x : " (String.concat2 "void" "ptr = 0")
+    let sBadPtr3 = String.concat2 "let x : " (String.concat2 "native" "int = 0")
+    let sSidecarLower = String.concat2 "// sidecar: out" (String.concat2 ".fb" "nd")
+    let sSidecarUpper = String.concat2 "// sidecar: out" (String.concat2 ".FB" "ND")
+    let sPtrRead = String.concat2 "let v = " (String.concat2 "Pt" "r.read p")
+    let sPtrGen = String.concat2 "let p : " (String.concat2 "Pt" "r<int> = 0")
+    let sDllImp = String.concat2 "[<" (String.concat2 "Dll" "Import(\"c\")>]")
+    let sZeroed = String.concat2 "val f () : int = " (String.concat2 "NativeDefault" ".zeroed ()")
+    let sFsharpCore = String.concat2 "open " (String.concat2 "FSharp" ".Core")
+    let sExnConstruct = String.concat2 "let f x = " (String.concat2 "tr" "y with _ -> 0")
+    let sWidthByte = "val f (b: byte array) : int"
+    let sWidthU64 = "val f (n: uint64) : int"
+    checkTest st (expectErrContains (lintClefSurface sBadPtr1) "FAR001") "Linter FAR001 rejects raw pointer token 1"
+    checkTest st (expectErrContains (lintClefSurface sBadPtr2) "FAR001") "Linter FAR001 rejects raw pointer token 2"
+    checkTest st (expectErrContains (lintClefSurface sBadPtr3) "FAR001") "Linter FAR001 rejects raw pointer token 3"
+    checkTest st (expectErrContains (lintClefSurface sSidecarLower) "FAR002") "Linter FAR002 rejects lowercase sidecar extension"
+    checkTest st (expectErrContains (lintClefSurface sSidecarUpper) "FAR002") "Linter FAR002 rejects uppercase sidecar extension"
+    checkTest st (expectErrContains (lintClefSurface sPtrRead) "FAR001") "Linter FAR001 rejects raw Ptr module"
+    checkTest st (expectErrContains (lintClefSurface sPtrGen) "FAR001") "Linter FAR001 rejects raw Ptr generic"
+    checkTest st (expectErrContains (lintClefSurface sDllImp) "FAR001") "Linter FAR001 rejects P/Invoke attribute"
+    checkTest st (expectErrContains (lintClefSurface sZeroed) "FAR001") "Linter FAR001 rejects zeroed placeholder body"
+    checkTest st (expectErrContains (lintClefSurface sFsharpCore) "FAR001") "Linter FAR001 rejects managed core library reference"
+    checkTest st (expectErrContains (lintClefSurface sExnConstruct) "FAR001") "Linter FAR001 rejects exception construct"
+    checkTest st (expectErrContains (lintClefSurface sWidthByte) "CCS8706") "Linter FAR001/CCS8706 rejects width-named byte type"
+    checkTest st (expectErrContains (lintClefSurface sWidthU64) "CCS8706") "Linter FAR001/CCS8706 rejects width-named uint64 type"
+    match lintClefSurface "module Clean\n[<FidelityExtern(\"c\", \"f\", Ret = Uint64)>]\nval f (cb: FnPtr<CHandle<unit> -> int>) ([<Abi(Uint64)>] n: int) : int\n" with
+    | Ok () -> checkTest st true "Linter accepts legitimate FnPtr and [<Abi(Uint64)>] attributes"
+    | Error _ -> checkTest st false "Linter falsely rejected clean .clef surface"
+
+    // 6c. Malformed TOML overlays rejected fail-closed
+    checkTest st (expectErrContains (parseOverlayString "[library]\nmodule = \"OnlyModule\"\n" "incomplete") "must specify") "Negative: incomplete [library] rejected"
+    checkTest st (expectErrContains (parseOverlayString "[library\nmodule = \"M\"\nname = \"c\"\nheaders = [\"stdlib.h\"]\n" "unclosed_hdr") "Malformed TOML") "Negative: unclosed section header rejected"
+    checkTest st (expectErrContains (parseOverlayString "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"stdlib.h\"\n" "unclosed_arr") "Malformed TOML") "Negative: unclosed array literal rejected"
+    checkTest st (expectErrContains (parseOverlayString "[library]\nmodule = \"M\nname = \"c\"\nheaders = [\"stdlib.h\"]\n" "unterm_str") "Malformed TOML") "Negative: unterminated string literal rejected"
+    checkTest st (expectErrContains (parseOverlayString "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"stdlib.h\"]\nthis is garbage\n" "garbage") "Malformed TOML") "Negative: garbage TOML line rejected"
+    checkTest st (expectErrContains (parseOverlayString "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"stdlib.h\"]\n[functions.foo]\nfixed = [\"bad:slot\"]\n" "bad_fixed") "invalid fixed slot") "Negative: malformed fixed slot spec rejected"
+    checkTest st (expectErrContains (parseOverlayFile "C:/wk/ClefWorkspace/Farscape/overlays/does_not_exist_999.farscape.toml") "not found") "Negative: missing overlay file rejected"
+
+    // 6d. Zero implicit conversions, unknown ABI widths, unsupported C types, variadic, fixed slots
+    let fScalar : string array = Array.zeroCreate 1
+    fScalar.[0] <- "adv_take_scalar"
+    let pBadWidth : ParamOverlay array = Array.zeroCreate 1
+    pBadWidth.[0] <- { makeEmptyParamOv "x" with AbiOverride = "Sint128" }
+    let fnBadWidth : FunctionOverlay array = Array.zeroCreate 1
+    fnBadWidth.[0] <- makeEmptyFnOv "adv_take_scalar" pBadWidth
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnBadWidth) scannedDecls (Array.zeroCreate 0)) "Unknown ABI carrier") "Adversarial: unknown ABI width Sint128 rejected"
+
+    let pFloat16 : ParamOverlay array = Array.zeroCreate 1
+    pFloat16.[0] <- { makeEmptyParamOv "z" with AbiOverride = "Float16" }
+    let fnFloat16 : FunctionOverlay array = Array.zeroCreate 1
+    fnFloat16.[0] <- makeEmptyFnOv "adv_take_scalar" pFloat16
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnFloat16) scannedDecls (Array.zeroCreate 0)) "Unknown ABI carrier") "Adversarial: unknown float width Float16 rejected"
+
+    let pDblToI32 : ParamOverlay array = Array.zeroCreate 1
+    pDblToI32.[0] <- { makeEmptyParamOv "y" with AbiOverride = "Sint32" }
+    let fnDblToI32 : FunctionOverlay array = Array.zeroCreate 1
+    fnDblToI32.[0] <- makeEmptyFnOv "adv_take_scalar" pDblToI32
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnDblToI32) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: double -> Sint32 implicit conversion rejected"
+
+    let pI32ToI64 : ParamOverlay array = Array.zeroCreate 1
+    pI32ToI64.[0] <- { makeEmptyParamOv "x" with AbiOverride = "Sint64" }
+    let fnI32ToI64 : FunctionOverlay array = Array.zeroCreate 1
+    fnI32ToI64.[0] <- makeEmptyFnOv "adv_take_scalar" pI32ToI64
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnI32ToI64) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: int32 -> Sint64 implicit conversion rejected"
+
+    let pPtrToU64 : ParamOverlay array = Array.zeroCreate 1
+    pPtrToU64.[0] <- { makeEmptyParamOv "p" with AbiOverride = "Uint64" }
+    let fnPtrToU64 : FunctionOverlay array = Array.zeroCreate 1
+    fnPtrToU64.[0] <- makeEmptyFnOv "adv_take_scalar" pPtrToU64
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnPtrToU64) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: void* -> Uint64 without ByRef rejected"
+
+    let pByRefScalar : ParamOverlay array = Array.zeroCreate 1
+    pByRefScalar.[0] <- { makeEmptyParamOv "x" with ByRefAccess = "ReadOnly" }
+    let fnByRefScalar : FunctionOverlay array = Array.zeroCreate 1
+    fnByRefScalar.[0] <- makeEmptyFnOv "adv_take_scalar" pByRefScalar
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnByRefScalar) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: ByRef on scalar int rejected"
+
+    let pCbOnInt : ParamOverlay array = Array.zeroCreate 1
+    pCbOnInt.[0] <- { makeEmptyParamOv "x" with CallbackSpec = "Sint32, Ret = Sint32" }
+    let fnCbOnInt : FunctionOverlay array = Array.zeroCreate 1
+    fnCbOnInt.[0] <- makeEmptyFnOv "adv_take_scalar" pCbOnInt
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnCbOnInt) scannedDecls (Array.zeroCreate 0)) "Callback requires") "Adversarial: Callback on non-fnptr rejected"
+
+    let fSort : string array = Array.zeroCreate 1
+    fSort.[0] <- "adv_sort_cb"
+    let pFnToU64 : ParamOverlay array = Array.zeroCreate 1
+    pFnToU64.[0] <- { makeEmptyParamOv "cmp" with AbiOverride = "Uint64" }
+    let fnFnToU64 : FunctionOverlay array = Array.zeroCreate 1
+    fnFnToU64.[0] <- makeEmptyFnOv "adv_sort_cb" pFnToU64
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fSort (Array.zeroCreate 0) (Array.zeroCreate 0) fnFnToU64) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: fnptr -> Uint64 rejected"
+
+    let fLd : string array = Array.zeroCreate 1
+    fLd.[0] <- "adv_long_double"
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fLd (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)) scannedDecls (Array.zeroCreate 0)) "Unsupported or unmapped C type") "Adversarial: long double rejected fail-closed"
+
+    let fUnreg : string array = Array.zeroCreate 1
+    fUnreg.[0] <- "adv_ret_unregistered"
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fUnreg (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)) scannedDecls (Array.zeroCreate 0)) "Unsupported or unmapped C type") "Adversarial: unregistered struct-by-value rejected fail-closed"
+
+    let fVar : string array = Array.zeroCreate 1
+    fVar.[0] <- "adv_variadic_fn"
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fVar (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)) scannedDecls (Array.zeroCreate 0)) "Variadic C function") "Adversarial: variadic function rejected fail-closed"
+
+    let fMissing : string array = Array.zeroCreate 1
+    fMissing.[0] <- "definitely_missing_c_symbol_42"
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fMissing (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)) scannedDecls (Array.zeroCreate 0)) "definitely_missing_c_symbol_42") "Adversarial: missing C function rejected with symbol name"
+
+    // Invalid fixed slots: OOB, duplicate, carrier mismatch
+    let fsOob : FixedSlotOverlay array = Array.zeroCreate 1
+    fsOob.[0] <- { CSlot = 9; Carrier = "OpaqueHandle"; Value = 0 }
+    let fnFsOob : FunctionOverlay array = Array.zeroCreate 1
+    fnFsOob.[0] <- { makeEmptyFnOv "adv_take_scalar" (Array.zeroCreate 0) with FixedSlots = fsOob }
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnFsOob) scannedDecls (Array.zeroCreate 0)) "out of bounds") "Adversarial: out-of-bounds fixed slot rejected"
+
+    let fsDup : FixedSlotOverlay array = Array.zeroCreate 2
+    fsDup.[0] <- { CSlot = 3; Carrier = "OpaqueHandle"; Value = 0 }
+    fsDup.[1] <- { CSlot = 3; Carrier = "OpaqueHandle"; Value = 1 }
+    let fnFsDup : FunctionOverlay array = Array.zeroCreate 1
+    fnFsDup.[0] <- { makeEmptyFnOv "adv_take_scalar" (Array.zeroCreate 0) with FixedSlots = fsDup }
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnFsDup) scannedDecls (Array.zeroCreate 0)) "duplicate fixed") "Adversarial: duplicate fixed slot rejected"
+
+    let fsBadC : FixedSlotOverlay array = Array.zeroCreate 1
+    fsBadC.[0] <- { CSlot = 1; Carrier = "OpaqueHandle"; Value = 0 }
+    let fnFsBadC : FunctionOverlay array = Array.zeroCreate 1
+    fnFsBadC.[0] <- { makeEmptyFnOv "adv_take_scalar" (Array.zeroCreate 0) with FixedSlots = fsBadC }
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnFsBadC) scannedDecls (Array.zeroCreate 0)) "Implicit conversion") "Adversarial: fixed slot carrier mismatch rejected"
+
+    // 6e. Invalid AbiStruct / AbiUnion layouts rejected by BAREWire.Hardware AND BoundaryStore
+    let abi64 = sysvAmd64 ()
+    let misF : MeasuredField array = Array.zeroCreate 1
+    misF.[0] <- { CName = "a"; ClefName = "A"; Offset = 2; Size = 4; Align = 4; Repr = ReprI32 }
+    let misS : MeasuredStruct = { CName = "struct bad_align"; ClefName = "BadAlign"; Size = 8; Align = 4; IsUnion = false; Fields = misF }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 misS) "BAREWire.Hardware") "Adversarial: misaligned AbiStruct rejected"
+
+    let ovF : MeasuredField array = Array.zeroCreate 2
+    ovF.[0] <- { CName = "a"; ClefName = "A"; Offset = 0; Size = 8; Align = 8; Repr = ReprI64 }
+    ovF.[1] <- { CName = "b"; ClefName = "B"; Offset = 4; Size = 8; Align = 8; Repr = ReprI64 }
+    let ovS : MeasuredStruct = { CName = "struct bad_overlap"; ClefName = "BadOverlap"; Size = 16; Align = 8; IsUnion = false; Fields = ovF }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 ovS) "BAREWire.Hardware") "Adversarial: overlapping AbiStruct fields rejected"
+
+    let badSzF : MeasuredField array = Array.zeroCreate 1
+    badSzF.[0] <- { CName = "a"; ClefName = "A"; Offset = 0; Size = 8; Align = 8; Repr = ReprU64 }
+    let badSzS : MeasuredStruct = { CName = "struct bad_size"; ClefName = "BadSize"; Size = 10; Align = 8; IsUnion = false; Fields = badSzF }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 badSzS) "BAREWire.Hardware") "Adversarial: unaligned AbiStruct total size rejected"
+
+    let badUOffF : MeasuredField array = Array.zeroCreate 1
+    badUOffF.[0] <- { CName = "a"; ClefName = "A"; Offset = 4; Size = 4; Align = 4; Repr = ReprI32 }
+    let badUOff : MeasuredStruct = { CName = "union bad_off"; ClefName = "BadUnionOff"; Size = 8; Align = 8; IsUnion = true; Fields = badUOffF }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 badUOff) "BAREWire.Hardware") "Adversarial: AbiUnion with non-zero member offset rejected"
+
+    let badUSzF : MeasuredField array = Array.zeroCreate 1
+    badUSzF.[0] <- { CName = "d"; ClefName = "D"; Offset = 0; Size = 8; Align = 8; Repr = ReprF64 }
+    let badUSz : MeasuredStruct = { CName = "union bad_sz"; ClefName = "BadUnionSz"; Size = 4; Align = 4; IsUnion = true; Fields = badUSzF }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 badUSz) "BAREWire.Hardware") "Adversarial: undersized AbiUnion rejected"
+
+    // Direct BoundaryStore validator negative check (`CCS8207`)
+    let badStoreStructs : BoundaryStruct array = Array.zeroCreate 1
+    badStoreStructs.[0] <- { Name = "Bad"; Size = 8; Align = 4; IsUnion = false; MayAlias = false; FieldStart = 0; FieldCount = 1 }
+    let badStoreFields : BoundaryField array = Array.zeroCreate 1
+    badStoreFields.[0] <- { Name = "A"; Offset = 2; Size = 4; Align = 4; CarrierTag = CARRIER_SINT; WidthOrAux = WIDTH_W32; AccessTag = WIRE_ACC_READWRITE }
+    let badStore : BoundaryStore = {
+        Hypotheses = Array.zeroCreate 0; HypothesisCount = 0
+        Structs = badStoreStructs; StructCount = 1
+        Fields = badStoreFields; FieldCount = 1
+        Callbacks = Array.zeroCreate 0; CallbackCount = 0
+        CbParamCarriers = Array.zeroCreate 0; CbParamAux = Array.zeroCreate 0; CbParamCount = 0
+        Externs = Array.zeroCreate 0; ExternCount = 0
+        Params = Array.zeroCreate 0; ParamCount = 0
+        CompanionArgs = Array.zeroCreate 0; CompanionArgCount = 0
+        Invalidators = Array.zeroCreate 0; InvalidatorCount = 0
+    }
+    checkTest st (expectErrContains (validateBoundaryStore badStore) "CCS8207") "Adversarial: validateBoundaryStore rejects misaligned struct with CCS8207"
+
+    Console.writeln $"Farscape.C.Tests: passed={st.[0]}, failed={st.[1]}"
+    if st.[1] = 0 then 0 else 1

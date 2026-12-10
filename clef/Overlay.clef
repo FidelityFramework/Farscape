@@ -1,0 +1,442 @@
+module Farscape.Overlay
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
+open Clef.Arena.SyntaxKinds
+open Composer.Hosting.HostPlatform
+
+// =========================================================================
+// Pure-NTU Clef `.farscape.toml` Overlay Parser over Fidelity.Data.Toml
+// Uses vectorized `SpanScanner` + flat SoA TOML 1.0 parser (zero regex, zero .NET).
+// Covers all 14 real overlays in `overlays/*.farscape.toml`.
+// =========================================================================
+
+type ParamOverlay = {
+    ParamName: string
+    AbiOverride: string
+    ByRefAccess: string          // "" | "ReadOnly" | "WriteOnly" | "ReadWrite"
+    CountedBy: string
+    NullTerminated: bool
+    Nullable: bool
+    CallbackSpec: string
+    ClefTypeOverride: string
+}
+
+type FixedSlotOverlay = {
+    CSlot: int
+    Carrier: string
+    Value: int
+}
+
+type FunctionOverlay = {
+    CName: string
+    ClefName: string
+    RetAbiOverride: string
+    RetClefTypeOverride: string
+    RetNullTerminated: bool
+    RetNullable: bool
+    OwnedReturnRelease: string
+    BorrowedFromOwner: string
+    CompanionFn: string
+    CompanionArgs: string array
+    InvalidatedBy: string array
+    DuringCall: bool
+    FixedSlots: FixedSlotOverlay array
+    Params: ParamOverlay array
+}
+
+type StructFieldMapping = {
+    CName: string
+    ClefName: string
+}
+
+type StructProbeSpec = {
+    CName: string
+    ClefName: string
+    IsUnion: bool
+    Fields: StructFieldMapping array
+}
+
+type HandleMapping = {
+    CTypeName: string
+    ClefHandleName: string
+}
+
+type HypothesisSpec = {
+    Id: string
+    Version: string
+    Source: string
+}
+
+type FarscapeOverlay = {
+    ModuleName: string
+    Library: string
+    TargetTriple: string
+    Headers: string array
+    Defines: string array
+    IncludeDirs: string array
+    OpenModules: string array
+    EmitHandles: bool
+    IncludeFunctions: string array
+    OpaqueHandles: HandleMapping array
+    Structs: StructProbeSpec array
+    Functions: FunctionOverlay array
+    Hypotheses: HypothesisSpec array
+}
+
+let trimAscii (s: string) : string =
+    let bs = fdStrToBytes s
+    let n = s.Length
+    let mutable a = 0
+    while a < n && fdIsWs bs.[a] do
+        a <- a + 1
+    let mutable b = n
+    while b > a && fdIsWs bs.[b - 1] do
+        b <- b - 1
+    fdSliceToStr bs a (b - a)
+
+let readTomlStringArray (nodes: TomlNodeSoA) (textPool: int array) (arrId: int) : string array =
+    if arrId < 0 then Array.zeroCreate 0
+    elif tomlKind nodes arrId = TOML_STRING then
+        let single : string array = Array.zeroCreate 1
+        single.[0] <- tomlAsString nodes textPool arrId
+        single
+    elif tomlKind nodes arrId <> TOML_ARRAY then
+        Array.zeroCreate 0
+    else
+        let cnt = tomlChildCount nodes arrId
+        let tmp : string array = Array.zeroCreate (if cnt > 0 then cnt else 0)
+        let mutable cur = tomlFirstChild nodes arrId
+        let mutable k = 0
+        let mutable guard = 0
+        while cur >= 0 && k < cnt && guard < 65536 do
+            if tomlKind nodes cur = TOML_STRING then
+                tmp.[k] <- tomlAsString nodes textPool cur
+                k <- k + 1
+            cur <- tomlNextSibling nodes cur
+            guard <- guard + 1
+        if k = cnt then tmp
+        else
+            let exact : string array = Array.zeroCreate k
+            let mutable i = 0
+            while i < k do
+                exact.[i] <- tmp.[i]
+                i <- i + 1
+            exact
+
+let readTomlOptString (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) : string =
+    let nid = tomlTableFindStr nodes textPool tblId key
+    if nid >= 0 && tomlKind nodes nid = TOML_STRING then tomlAsString nodes textPool nid
+    else ""
+
+let readTomlOptBool (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) (defaultVal: bool) : bool =
+    let nid = tomlTableFindStr nodes textPool tblId key
+    if nid >= 0 && tomlKind nodes nid = TOML_BOOL then tomlAsBool nodes nid <> 0
+    else defaultVal
+
+let parseFixedSlotSpec (spec: string) : Result<FixedSlotOverlay, string> =
+    let bs = fdStrToBytes spec
+    let n = spec.Length
+    let mutable c1 = -1
+    let mutable c2 = -1
+    let mutable i = 0
+    while i < n do
+        if bs.[i] = 58 then
+            if c1 < 0 then c1 <- i
+            elif c2 < 0 then c2 <- i
+            else c2 <- -2
+        i <- i + 1
+    if c1 <= 0 || c2 <= c1 + 1 || c2 >= n - 1 then
+        Error $"Malformed TOML: invalid fixed slot spec '{spec}' (expected 'slot:Carrier:value')"
+    else
+        let slotStr = trimAscii (fdSliceToStr bs 0 c1)
+        let carrierStr = trimAscii (fdSliceToStr bs (c1 + 1) (c2 - c1 - 1))
+        let valStr = trimAscii (fdSliceToStr bs (c2 + 1) (n - c2 - 1))
+        let slotB = fdStrToBytes slotStr
+        let valB = fdStrToBytes valStr
+        let slotOut : int array = Array.zeroCreate 1
+        let valOut : int array = Array.zeroCreate 1
+        if carrierStr.Length = 0 || fdTryParseInt64Slice slotB 0 slotStr.Length slotOut = 0 || fdTryParseInt64Slice valB 0 valStr.Length valOut = 0 then
+            Error $"Malformed TOML: invalid fixed slot spec '{spec}' (expected 'slot:Carrier:value')"
+        else
+            Ok { CSlot = slotOut.[0]; Carrier = carrierStr; Value = valOut.[0] }
+
+let parseStructFieldSpec (spec: string) : StructFieldMapping =
+    let bs = fdStrToBytes spec
+    let n = spec.Length
+    let mutable col = -1
+    let mutable i = 0
+    while i < n && col < 0 do
+        if bs.[i] = 58 then col <- i
+        i <- i + 1
+    if col > 0 && col < n - 1 then
+        { CName = trimAscii (fdSliceToStr bs 0 col); ClefName = trimAscii (fdSliceToStr bs (col + 1) (n - col - 1)) }
+    else
+        let t = trimAscii spec
+        { CName = t; ClefName = t }
+
+let parseParamTable (nodes: TomlNodeSoA) (textPool: int array) (pName: string) (pTblId: int) : ParamOverlay =
+    {
+        ParamName = pName
+        AbiOverride = readTomlOptString nodes textPool pTblId "abi"
+        ByRefAccess = readTomlOptString nodes textPool pTblId "by_ref"
+        CountedBy = readTomlOptString nodes textPool pTblId "counted_by"
+        NullTerminated = readTomlOptBool nodes textPool pTblId "null_terminated" false
+        Nullable = readTomlOptBool nodes textPool pTblId "nullable" false
+        CallbackSpec = readTomlOptString nodes textPool pTblId "callback"
+        ClefTypeOverride = readTomlOptString nodes textPool pTblId "clef_type"
+    }
+
+let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string) (fnTblId: int) : Result<FunctionOverlay, string> =
+    let mutable err = ""
+    let fixedRaw =
+        let fid = tomlTableFindStr nodes textPool fnTblId "fixed"
+        readTomlStringArray nodes textPool fid
+    let fixedArr : FixedSlotOverlay array = Array.zeroCreate fixedRaw.Length
+    let mutable fi = 0
+    while fi < fixedRaw.Length && err.Length = 0 do
+        match parseFixedSlotSpec fixedRaw.[fi] with
+        | Ok fs -> fixedArr.[fi] <- fs
+        | Error e -> err <- e
+        fi <- fi + 1
+    if err.Length > 0 then Error err
+    else
+        let paramsTblId = tomlTableFindStr nodes textPool fnTblId "params"
+        let pArr =
+            if paramsTblId >= 0 && tomlKind nodes paramsTblId = TOML_TABLE then
+                let pCnt = tomlChildCount nodes paramsTblId
+                let tmp : ParamOverlay array = Array.zeroCreate (if pCnt > 0 then pCnt else 0)
+                let mutable cur = tomlFirstChild nodes paramsTblId
+                let mutable pi = 0
+                let mutable guard = 0
+                while cur >= 0 && pi < pCnt && guard < 65536 do
+                    if tomlKind nodes cur = TOML_TABLE || tomlKind nodes cur = TOML_INLINE_TABLE then
+                        let pName = tomlEntryKey nodes textPool cur
+                        tmp.[pi] <- parseParamTable nodes textPool pName cur
+                        pi <- pi + 1
+                    cur <- tomlNextSibling nodes cur
+                    guard <- guard + 1
+                if pi = pCnt then tmp
+                else
+                    let exact : ParamOverlay array = Array.zeroCreate pi
+                    let mutable j = 0
+                    while j < pi do
+                        exact.[j] <- tmp.[j]
+                        j <- j + 1
+                    exact
+            else Array.zeroCreate 0
+        Ok {
+            CName = cName
+            ClefName = readTomlOptString nodes textPool fnTblId "clef_name"
+            RetAbiOverride = readTomlOptString nodes textPool fnTblId "ret_abi"
+            RetClefTypeOverride = readTomlOptString nodes textPool fnTblId "ret_clef_type"
+            RetNullTerminated = readTomlOptBool nodes textPool fnTblId "ret_null_terminated" false
+            RetNullable = readTomlOptBool nodes textPool fnTblId "ret_nullable" false
+            OwnedReturnRelease = readTomlOptString nodes textPool fnTblId "owned_return"
+            BorrowedFromOwner = readTomlOptString nodes textPool fnTblId "borrowed_from"
+            CompanionFn = readTomlOptString nodes textPool fnTblId "companion"
+            CompanionArgs = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "companion_args")
+            InvalidatedBy = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "invalidated_by")
+            DuringCall = readTomlOptBool nodes textPool fnTblId "during_call" false
+            FixedSlots = fixedArr
+            Params = pArr
+        }
+
+/// Parse a `.farscape.toml` overlay from raw bytes using `Fidelity.Data.Toml` (`SpanScanner` arena).
+let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<FarscapeOverlay, string> =
+    let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
+    // Strip UTF-8 BOM if present
+    let startOff = if safeLen >= 3 && src.[0] = 239 && src.[1] = 187 && src.[2] = 191 then 3 else 0
+    let bodyLen = safeLen - startOff
+    let body : int array =
+        if startOff = 0 then src
+        else
+            let b : int array = Array.zeroCreate (if bodyLen > 0 then bodyLen else 1)
+            if bodyLen > 0 then Array.blit src startOff b 0 bodyLen
+            b
+    let nodeCap = if bodyLen * 2 > 8192 then bodyLen * 2 else 8192
+    let textCap = if bodyLen * 2 + 4096 > 16384 then bodyLen * 2 + 4096 else 16384
+    let nodes = tomlNodeSoaCreate nodeCap
+    let textPool : int array = Array.zeroCreate textCap
+    let meta : int array = Array.zeroCreate 8
+    let rc = tomlParseBytes body bodyLen nodes textPool meta
+    if rc <> FD_OK then
+        Error $"Malformed TOML in '{label}': parse error code {rc} at byte offset {meta.[3]}"
+    else
+        let rootId = meta.[4]
+        let libId = tomlTableFindStr nodes textPool rootId "library"
+        if libId < 0 || tomlKind nodes libId <> TOML_TABLE then
+            Error $"Overlay '{label}' must specify [library] module, name, and headers"
+        else
+            let moduleName = readTomlOptString nodes textPool libId "module"
+            let library = readTomlOptString nodes textPool libId "name"
+            let targetRaw = readTomlOptString nodes textPool libId "target"
+            let targetTriple = if targetRaw.Length > 0 then targetRaw else "x86_64-unknown-linux-gnu"
+            let headers = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool libId "headers")
+            if moduleName.Length = 0 || library.Length = 0 || headers.Length = 0 then
+                Error $"Overlay '{label}' must specify [library] module, name, and headers"
+            else
+                let defines = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool libId "defines")
+                let includeDirs = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool libId "include_dirs")
+                let openModules = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool libId "open_modules")
+                let emitHandles = readTomlOptBool nodes textPool libId "emit_handles" true
+                let includeFns = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool libId "functions")
+
+                // [handles]
+                let handlesId = tomlTableFindStr nodes textPool rootId "handles"
+                let handles =
+                    if handlesId >= 0 && tomlKind nodes handlesId = TOML_TABLE then
+                        let hCnt = tomlChildCount nodes handlesId
+                        let tmp : HandleMapping array = Array.zeroCreate (if hCnt > 0 then hCnt else 0)
+                        let mutable cur = tomlFirstChild nodes handlesId
+                        let mutable hi = 0
+                        let mutable guard = 0
+                        while cur >= 0 && hi < hCnt && guard < 65536 do
+                            if tomlKind nodes cur = TOML_STRING then
+                                tmp.[hi] <- { CTypeName = tomlEntryKey nodes textPool cur; ClefHandleName = tomlAsString nodes textPool cur }
+                                hi <- hi + 1
+                            cur <- tomlNextSibling nodes cur
+                            guard <- guard + 1
+                        if hi = hCnt then tmp
+                        else
+                            let exact : HandleMapping array = Array.zeroCreate hi
+                            let mutable j = 0
+                            while j < hi do
+                                exact.[j] <- tmp.[j]
+                                j <- j + 1
+                            exact
+                    else
+                        let emptyHandles : HandleMapping array = Array.zeroCreate 0
+                        emptyHandles
+
+                // [hypotheses]
+                let hypsId = tomlTableFindStr nodes textPool rootId "hypotheses"
+                let hypotheses =
+                    if hypsId >= 0 && tomlKind nodes hypsId = TOML_TABLE then
+                        let hyCnt = tomlChildCount nodes hypsId
+                        let tmp : HypothesisSpec array = Array.zeroCreate (if hyCnt > 0 then hyCnt else 0)
+                        let mutable cur = tomlFirstChild nodes hypsId
+                        let mutable k = 0
+                        let mutable guard = 0
+                        while cur >= 0 && k < hyCnt && guard < 65536 do
+                            let parts = readTomlStringArray nodes textPool cur
+                            if parts.Length >= 2 then
+                                tmp.[k] <- { Id = tomlEntryKey nodes textPool cur; Version = parts.[0]; Source = parts.[1] }
+                                k <- k + 1
+                            cur <- tomlNextSibling nodes cur
+                            guard <- guard + 1
+                        if k = hyCnt then tmp
+                        else
+                            let exact : HypothesisSpec array = Array.zeroCreate k
+                            let mutable j = 0
+                            while j < k do
+                                exact.[j] <- tmp.[j]
+                                j <- j + 1
+                            exact
+                    else
+                        let emptyHyps : HypothesisSpec array = Array.zeroCreate 0
+                        emptyHyps
+
+                // [[structs]]
+                let structsId = tomlTableFindStr nodes textPool rootId "structs"
+                let structs =
+                    if structsId >= 0 && tomlKind nodes structsId = TOML_ARRAY then
+                        let sCnt = tomlChildCount nodes structsId
+                        let tmp : StructProbeSpec array = Array.zeroCreate (if sCnt > 0 then sCnt else 0)
+                        let mutable cur = tomlFirstChild nodes structsId
+                        let mutable si = 0
+                        let mutable guard = 0
+                        while cur >= 0 && si < sCnt && guard < 65536 do
+                            if tomlKind nodes cur = TOML_TABLE then
+                                let rawFields = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool cur "fields")
+                                let fArr : StructFieldMapping array = Array.zeroCreate rawFields.Length
+                                let mutable fi = 0
+                                while fi < rawFields.Length do
+                                    fArr.[fi] <- parseStructFieldSpec rawFields.[fi]
+                                    fi <- fi + 1
+                                tmp.[si] <- {
+                                    CName = readTomlOptString nodes textPool cur "c_name"
+                                    ClefName = readTomlOptString nodes textPool cur "clef_name"
+                                    IsUnion = readTomlOptBool nodes textPool cur "is_union" false
+                                    Fields = fArr
+                                }
+                                si <- si + 1
+                            cur <- tomlNextSibling nodes cur
+                            guard <- guard + 1
+                        if si = sCnt then tmp
+                        else
+                            let exact : StructProbeSpec array = Array.zeroCreate si
+                            let mutable j = 0
+                            while j < si do
+                                exact.[j] <- tmp.[j]
+                                j <- j + 1
+                            exact
+                    else
+                        let emptyStructs : StructProbeSpec array = Array.zeroCreate 0
+                        emptyStructs
+
+                // [functions.<name>]
+                let mutable fnErr = ""
+                let fnsId = tomlTableFindStr nodes textPool rootId "functions"
+                let fnArr =
+                    if fnsId >= 0 && tomlKind nodes fnsId = TOML_TABLE then
+                        let fCnt = tomlChildCount nodes fnsId
+                        let tmp : FunctionOverlay array = Array.zeroCreate (if fCnt > 0 then fCnt else 0)
+                        let mutable cur = tomlFirstChild nodes fnsId
+                        let mutable fi = 0
+                        let mutable guard = 0
+                        while cur >= 0 && fi < fCnt && guard < 65536 && fnErr.Length = 0 do
+                            if tomlKind nodes cur = TOML_TABLE then
+                                let fnName = tomlEntryKey nodes textPool cur
+                                match parseFunctionTable nodes textPool fnName cur with
+                                | Ok fo ->
+                                    tmp.[fi] <- fo
+                                    fi <- fi + 1
+                                | Error e -> fnErr <- e
+                            cur <- tomlNextSibling nodes cur
+                            guard <- guard + 1
+                        if fnErr.Length > 0 then
+                            let emptyFnsErr : FunctionOverlay array = Array.zeroCreate 0
+                            emptyFnsErr
+                        elif fi = fCnt then tmp
+                        else
+                            let exact : FunctionOverlay array = Array.zeroCreate fi
+                            let mutable j = 0
+                            while j < fi do
+                                exact.[j] <- tmp.[j]
+                                j <- j + 1
+                            exact
+                    else
+                        let emptyFns : FunctionOverlay array = Array.zeroCreate 0
+                        emptyFns
+
+                if fnErr.Length > 0 then Error fnErr
+                else
+                    Ok {
+                        ModuleName = moduleName
+                        Library = library
+                        TargetTriple = targetTriple
+                        Headers = headers
+                        Defines = defines
+                        IncludeDirs = includeDirs
+                        OpenModules = openModules
+                        EmitHandles = emitHandles
+                        IncludeFunctions = includeFns
+                        OpaqueHandles = handles
+                        Structs = structs
+                        Functions = fnArr
+                        Hypotheses = hypotheses
+                    }
+
+let parseOverlayString (tomlText: string) (label: string) : Result<FarscapeOverlay, string> =
+    let bs = fdStrToBytes tomlText
+    parseOverlayBytes bs tomlText.Length label
+
+/// Read and parse a `.farscape.toml` overlay file from disk via `Composer.Hosting.HostPlatform.readFileBytes`.
+let parseOverlayFile (path: string) : Result<FarscapeOverlay, string> =
+    let st : int array = Array.zeroCreate 64
+    let raw = readFileBytes path st
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+        Error $"Overlay file not found or unreadable: '{path}'"
+    else
+        parseOverlayBytes raw st.[(stSlotIdx StateSlot.SrcLen)] path

@@ -1,0 +1,28 @@
+[library]
+module = "Fidelity.Wayland.Core"
+name = "wayland-client"
+target = "x86_64-unknown-linux-gnu"
+headers = ["wayland-client-core.h"]
+open_modules = ["Fidelity.Wayland.Types"]
+emit_handles = false
+functions = [
+  "wl_proxy_destroy",
+  "wl_proxy_get_version",
+  "wl_display_connect",
+  "wl_display_disconnect",
+  "wl_display_dispatch",
+  "wl_display_roundtrip"
+]
+
+[handles]
+wl_display = "wl_display"
+wl_proxy = "wl_proxy"
+
+[functions.wl_display_connect]
+owned_return = "wl_display_disconnect"
+ret_nullable = true
+ret_clef_type = "option<CHandle<wl_display>>"
+
+[functions.wl_display_connect.params.name]
+nullable = true
+clef_type = "option<string>"

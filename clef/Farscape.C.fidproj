@@ -1,0 +1,32 @@
+# Pure-NTU Clef Farscape C-Header FFI Binding Generator Library
+# Authoritative specs:
+#   - clef-lang-spec/spec/ffi-boundary.md (§5.1-5.6)
+#   - clef-lang-spec/spec/access-kinds.md (Option 3 2-bit AccessLattice)
+#   - clef-lang-spec/theories/Boundary/FarscapeBoundary.v
+
+[package]
+name = "Farscape.C"
+version = "0.5.0"
+description = "Pure-NTU Clef C-header FFI binding generator over Fidelity.Data vectorized TOML/JSON/SpanScanner arenas, BAREWire binary interchange, and Composer.Hosting."
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Clef.Arena = { path = "../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
+Composer.Hosting = { path = "../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
+
+[build]
+output = "farscape_c"
+output_kind = "library"
+sources = [
+    "BoundaryTypes.clef",
+    "Overlay.clef",
+    "HeaderIngest.clef",
+    "ContractBuilder.clef"
+]

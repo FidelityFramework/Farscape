@@ -1,0 +1,67 @@
+[library]
+module = "Farscape.Generated.Pcre2"
+name = "pcre2-8"
+target = "x86_64-unknown-linux-gnu"
+defines = ["PCRE2_CODE_UNIT_WIDTH=8"]
+headers = ["pcre2.h"]
+functions = [
+  "pcre2_compile_8",
+  "pcre2_code_free_8",
+  "pcre2_match_data_create_from_pattern_8",
+  "pcre2_match_data_free_8",
+  "pcre2_match_8",
+  "pcre2_get_ovector_pointer_8"
+]
+
+[handles]
+pcre2_real_code_8 = "Pcre2Code"
+pcre2_real_match_data_8 = "Pcre2MatchData"
+pcre2_real_compile_context_8 = "Pcre2CompileContext"
+pcre2_real_general_context_8 = "Pcre2GeneralContext"
+pcre2_real_match_context_8 = "Pcre2MatchContext"
+
+[functions.pcre2_compile_8]
+owned_return = "pcre2_code_free_8"
+ret_nullable = true
+ret_clef_type = "option<CHandle<Pcre2Code>>"
+
+[functions.pcre2_compile_8.params.arg0]
+counted_by = "arg1"
+clef_type = "ReadOnlyView<int>"
+
+[functions.pcre2_compile_8.params.arg3]
+by_ref = "WriteOnly"
+abi = "Sint32"
+clef_type = "int array"
+
+[functions.pcre2_compile_8.params.arg4]
+by_ref = "WriteOnly"
+abi = "Uint64"
+clef_type = "int array"
+
+[functions.pcre2_compile_8.params.arg5]
+nullable = true
+clef_type = "option<CHandle<Pcre2CompileContext>>"
+
+[functions.pcre2_match_data_create_from_pattern_8]
+owned_return = "pcre2_match_data_free_8"
+ret_nullable = true
+ret_clef_type = "option<CHandle<Pcre2MatchData>>"
+
+[functions.pcre2_match_data_create_from_pattern_8.params.arg1]
+nullable = true
+clef_type = "option<CHandle<Pcre2GeneralContext>>"
+
+[functions.pcre2_match_8.params.arg1]
+counted_by = "arg2"
+clef_type = "ReadOnlyView<int>"
+
+[functions.pcre2_match_8.params.arg6]
+nullable = true
+clef_type = "option<CHandle<Pcre2MatchContext>>"
+
+[functions.pcre2_get_ovector_pointer_8]
+borrowed_from = "arg0"
+invalidated_by = ["pcre2_match_data_free_8"]
+ret_nullable = true
+ret_clef_type = "option<CHandle<unit>>"

@@ -1,0 +1,25 @@
+# Pure-NTU Clef Farscape JSIR Boundary Analyzer & Xantham.TypeScript.Wire Cross-Checker
+# Authoritative specs:
+#   - clef-lang-spec/spec/javascript-boundary.md (§5.1-5.3, §7.1-7.3, §9)
+#   - clef-lang-spec/spec/ffi-boundary.md (§5.3: .clef bindings + BAREWire descriptors only)
+#   - clef-lang-spec/spec/access-kinds.md (Option 3 2-bit AccessLattice)
+
+[package]
+name = "Farscape.Jsir"
+version = "0.2.0"
+description = "Pure-NTU Clef implementation-first JSIR boundary analyzer, monotonic fixpoint saturator, tiered witness BAREWire codec, and Xantham.TypeScript.Wire cross-checker."
+
+[compilation]
+target = "library"
+
+[dependencies]
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
+
+[build]
+output = "farscape_jsir"
+output_kind = "library"
+sources = [
+    "JsirIngest.clef",
+    "JsirSaturation.clef",
+    "XanthamWire.clef"
+]

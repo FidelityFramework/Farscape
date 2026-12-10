@@ -1,0 +1,749 @@
+module Farscape.Jsir.Tests
+
+open BAREWire.Cursor
+open BAREWire.Primitives
+open Farscape.Jsir.Ingest
+open Farscape.Jsir.Saturation
+open Farscape.Jsir.XanthamWire
+
+// Standalone Pure-NTU Clef verification suite for Phase 5C (Farscape.Jsir).
+// Exercises real `jsir_gen --passes=source2ast,ast2jsir` MLIR snippets paired with
+// `.d.ts` / `Xantham.TypeScript.Wire` declarations across all 4 witness tiers,
+// transitive interprocedural call-graph saturation, `'k' in o` / `Object.hasOwn`
+// three-case presence detection, Option 3 AccessLattice checks, and BAREWire
+// binary witness descriptor round-trips.
+
+let verify (stats: int array) (name: string) (cond: bool) : unit =
+    if cond then
+        stats.[0] <- stats.[0] + 1
+    else
+        stats.[1] <- stats.[1] + 1
+        Console.writeln (String.concat2 "FAIL: " name)
+
+let strContains (haystack: string) (needle: string) : bool =
+    let hb = String.toBytes haystack
+    findSubstring hb 0 hb.Length needle >= 0
+
+let catLines (lines: string array) : string =
+    let mutable total = 0
+    let mutable i = 0
+    while i < lines.Length do
+        total <- total + (String.toBytes lines.[i]).Length + 1
+        i <- i + 1
+    let buf : int array = Array.zeroCreate (total + 16)
+    let pos : int array = Array.zeroCreate 1
+    let mutable k = 0
+    while k < lines.Length do
+        emitStr buf pos lines.[k]
+        emitStr buf pos "\n"
+        k <- k + 1
+    bytesSliceToString buf 0 pos.[0]
+
+// ===========================================================================
+// 1. Tier 0 Proven Elision (Pure JSIR returning null | number, no undef/throw)
+// ===========================================================================
+let testTier0ProvenElision (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"lookupCount\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"key\"}> : () -> !jsir.any"
+        "    \"jshir.if_statement\"(%0) ({"
+        "      %1 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "      \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "    }, {"
+        "      %2 = \"jsir.numeric_literal\"() <{value = 42 : i64}> : () -> !jsir.any"
+        "      \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "    }) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"addOne\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    %1 = \"jsir.binary_expression\"(%arg0, %0) <{operator_ = \"+\"}> : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function lookupCount(key: string): number | null;"
+        "export declare function addOne(x: number): number;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Tier0" "host_mod" dm jm sat
+
+    verify stats "tier0.fnCount" (jm.FnCount = 2 && dm.FnCount = 2 && res.WitnessCount = 2)
+    verify stats "tier0.satConverged" sat.Converged
+    verify stats "tier0.lookupFactsNullOnly" (sat.SatFacts.[0] = FACT_RET_NULL)
+    verify stats "tier0.lookupTier0" (res.WitnessTiers.[0] = TIER_0_ELIDED)
+    verify stats "tier0.lookupElidedOpt" (res.WitnessAbsence.[0] = ABS_OPT)
+    verify stats "tier0.lookupReadOnly" (res.WitnessAccess.[0] = AccReadOnly)
+    verify stats "tier0.lookupNoContradiction" (res.WitnessContradictions.[0] = 0)
+    verify stats "tier0.addOneFactsClean" (sat.SatFacts.[1] = FACT_NONE)
+    verify stats "tier0.addOneTier0" (res.WitnessTiers.[1] = TIER_0_ELIDED)
+    verify stats "tier0.addOnePlain" (res.WitnessAbsence.[1] = ABS_PLAIN)
+    verify stats "tier0.zeroDiags" (res.DiagCount = 0)
+    verify stats "tier0.emitsJsExternTier0" (strContains res.ClefSource "[<JsExtern(\"host_mod\", \"lookupCount\", Tier = 0)>]")
+    verify stats "tier0.emitsReadOnlyAttr" (strContains res.ClefSource "[<ReadOnly>]")
+    verify stats "tier0.emitsElidedOptionInt" (strContains res.ClefSource "val lookupCount ([<ReadOnly>] key: string) : option<int>")
+    verify stats "tier0.noNestedOptWhenElided" (not (strContains res.ClefSource "option<option<int>>"))
+    verify stats "tier0.noResultWhenElided" (not (strContains res.ClefSource "Result<"))
+    verify stats "tier0.emitsPlainAddOne" (strContains res.ClefSource "val addOne ([<ReadOnly>] x: int) : int")
+
+// ===========================================================================
+// 2. Tier 1 Guarded Boundary (Throwing / T | null | undefined / Promise.reject)
+// ===========================================================================
+let testTier1GuardedBoundary (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"parseMaybe\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.string_literal\"() <{value = \"bad\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "    %2 = \"jsir.identifier\"() <{name = \"undefined\"}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"fetchAsync\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"Promise\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.member_expression\"(%0) <{property = #jsir<identifier <{name = \"reject\"}>>}> : (!jsir.any) -> !jsir.any"
+        "    %2 = \"jsir.call_expression\"(%1) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"optLabel\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"undefined\"}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"dynamicBag\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.object_expression\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "// @throws"
+        "export declare function parseMaybe(s: string): number | null | undefined;"
+        "export declare function fetchAsync(url: string): Promise<string>;"
+        "export declare function optLabel(id?: number): string | undefined;"
+        "export declare function dynamicBag(x: any): unknown;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Tier1" "host_mod" dm jm sat
+
+    verify stats "tier1.parseMaybeFacts" (sat.SatFacts.[0] = (FACT_THROWS ||| FACT_RET_NULL ||| FACT_RET_UNDEF))
+    verify stats "tier1.parseMaybeTier1" (res.WitnessTiers.[0] = TIER_1_GUARDED)
+    verify stats "tier1.parseMaybeNestedOpt" (res.WitnessAbsence.[0] = ABS_NESTED_OPT)
+    verify stats "tier1.parseMaybeResultSig" (strContains res.ClefSource "Result<option<option<int>>, JsValue>")
+
+    verify stats "tier1.fetchAsyncFacts" (sat.SatFacts.[1] = FACT_REJECTS)
+    verify stats "tier1.fetchAsyncNoFalseEscape" ((sat.SatFacts.[1] &&& FACT_DYNAMIC_ESCAPE) = 0)
+    verify stats "tier1.fetchAsyncTier1" (res.WitnessTiers.[1] = TIER_1_GUARDED)
+    verify stats "tier1.fetchAsyncEmitsAsyncAttr" (strContains res.ClefSource "[<JsExtern(\"host_mod\", \"fetchAsync\", Tier = 1, Async = true)>]")
+    verify stats "tier1.fetchAsyncResultSig" (strContains res.ClefSource "val fetchAsync ([<ReadOnly>] url: string) : Result<string, JsValue>")
+
+    verify stats "tier1.optLabelTier1" (res.WitnessTiers.[2] = TIER_1_GUARDED)
+    verify stats "tier1.optLabelOptParam" (strContains res.ClefSource "([<ReadOnly>] id: option<int>)")
+    verify stats "tier1.optLabelOptRet" (strContains res.ClefSource " : option<string>")
+
+    verify stats "tier1.dynamicBagTier1" (res.WitnessTiers.[3] = TIER_1_GUARDED)
+    verify stats "tier1.dynamicBagJsValShape" (res.WitnessAbsence.[3] = ABS_OPAQUE_JSVAL)
+    verify stats "tier1.dynamicBagJsValSig" (strContains res.ClefSource "val dynamicBag ([<ReadOnly>] x: JsValue) : JsValue")
+    verify stats "tier1.zeroDiags" (res.DiagCount = 0)
+
+// ===========================================================================
+// 3. Tier 2 Contradiction Trap (.d.ts lies caught by JSIR + AccessLattice)
+// ===========================================================================
+let testTier2ContradictionTrap (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"fastParse\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.string_literal\"() <{value = \"boom\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 7 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"getPort\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"findIdx\"}>>}> ({"
+        "  ^bb0():"
+        "    \"jsir.return_statement\"() : () -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"silentReject\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"Promise\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.member_expression\"(%0) <{property = #jsir<identifier <{name = \"reject\"}>>}> : (!jsir.any) -> !jsir.any"
+        "    %2 = \"jsir.call_expression\"(%1) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"peekConfig\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.member_expression_ref\"(%arg0) <{property = #jsir<identifier <{name = \"dirty\"}>>}> : (!jsir.any) -> !jsir.any"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    %2 = \"jsir.assignment_expression\"(%0, %1) <{operator_ = \"=\"}> : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"maybePositive\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    \"jshir.if_statement\"(%arg0) ({"
+        "      %0 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "      \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "    }) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function fastParse(s: string): number;"
+        "export declare function getPort(): number;"
+        "export declare function findIdx(): number;"
+        "export declare function silentReject(): number;"
+        "export declare function peekConfig(readonly cfg: Config): number;"
+        "export declare function maybePositive(x: number): number;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Tier2" "host_mod" dm jm sat
+
+    verify stats "tier2.allSixDiagnosed" (res.DiagCount = 6)
+    verify stats "tier2.fastParseTier2" (res.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "tier2.fastParseContrThrows" (res.WitnessContradictions.[0] = FACT_THROWS)
+    verify stats "tier2.fastParseTrapsResult" (strContains res.ClefSource "val fastParse ([<ReadOnly>] s: string) : Result<int, JsValue>")
+    verify stats "tier2.fastParseDiagEmitted" (strContains res.ClefSource "[JSIR-TIER2-CONTRADICTION] fastParse: impl-throws-vs-nonthrowing-dts")
+
+    verify stats "tier2.getPortTier2" (res.WitnessTiers.[1] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "tier2.getPortContrNull" (res.WitnessContradictions.[1] = FACT_RET_NULL)
+    verify stats "tier2.getPortTrapsNestedOpt" (strContains res.ClefSource "val getPort () : option<option<int>>")
+
+    verify stats "tier2.findIdxTier2" (res.WitnessTiers.[2] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "tier2.findIdxContrUndef" (res.WitnessContradictions.[2] = FACT_RET_UNDEF)
+    verify stats "tier2.findIdxTrapsOpt" (strContains res.ClefSource "val findIdx () : option<int>")
+
+    verify stats "tier2.silentRejectTier2" (res.WitnessTiers.[3] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "tier2.silentRejectContrRej" (res.WitnessContradictions.[3] = FACT_REJECTS)
+    verify stats "tier2.silentRejectTrapsResult" (strContains res.ClefSource "val silentReject () : Result<int, JsValue>")
+
+    verify stats "tier2.peekConfigMutates" ((sat.SatFacts.[4] &&& FACT_MUTATES_PARAM) <> 0)
+    verify stats "tier2.peekConfigAccessRW" (res.WitnessAccess.[4] = AccReadWrite)
+    verify stats "tier2.peekConfigTier2" (res.WitnessTiers.[4] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "tier2.peekConfigContrMut" (res.WitnessContradictions.[4] = FACT_MUTATES_PARAM)
+    verify stats "tier2.peekConfigOmitsReadOnlyAttr" (strContains res.ClefSource "val peekConfig (cfg: JsRef<Config>) : int")
+    verify stats "tier2.maybePositiveFallthroughUndef" ((sat.SatFacts.[5] &&& FACT_RET_UNDEF) <> 0)
+    verify stats "tier2.maybePositiveTier2Trap" (res.WitnessTiers.[5] = TIER_2_CONTRADICTION_TRAP && res.WitnessContradictions.[5] = FACT_RET_UNDEF)
+    verify stats "tier2.maybePositiveTrapsOpt" (strContains res.ClefSource "val maybePositive ([<ReadOnly>] x: int) : option<int>")
+    verify stats "tier2.accessLatticeBlocksWiden" (not (checkReceiverAccess AccReadOnly AccReadWrite))
+    verify stats "tier2.accessLatticeAllowsNarrow" (checkReceiverAccess AccReadWrite AccReadOnly)
+
+// ===========================================================================
+// 4. Tier 3 HostOpaque (Missing Impl, eval, Proxy, Reflect, Unknown Callee, with)
+// ===========================================================================
+let testTier3HostOpaque (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"evalCode\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"eval\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0, %arg0) : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"wrapProxy\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"Proxy\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.new_expression\"(%0, %arg0) : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"reflectApply\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"Reflect\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.member_expression\"(%0) <{property = #jsir<identifier <{name = \"apply\"}>>}> : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"callUnknownExt\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"mysteryNativeHook\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0, %arg0) : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"useWith\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    \"jsir.with_statement\"(%arg0) : (!jsir.any) -> ()"
+        "    %0 = \"jsir.numeric_literal\"() <{value = 0 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"newFnEscape\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"Function\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.new_expression\"(%0, %arg0) : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function nativeCrypto(data: string): number;"
+        "export declare function evalCode(src: string): number;"
+        "export declare function wrapProxy(obj: Config): number;"
+        "export declare function reflectApply(fn: Config): number;"
+        "export declare function callUnknownExt(x: number): number;"
+        "export declare function useWith(o: Config): number;"
+        "export declare function newFnEscape(body: string): number;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Tier3" "host_mod" dm jm sat
+
+    verify stats "tier3.nativeCryptoMissingImpl" (res.WitnessTiers.[0] = TIER_3_HOST_OPAQUE && res.WitnessAbsence.[0] = ABS_OPAQUE_JSVAL && res.WitnessAccess.[0] = AccReadWrite)
+    verify stats "tier3.evalCodeOpaque" (res.WitnessTiers.[1] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[0] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.wrapProxyOpaque" (res.WitnessTiers.[2] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[1] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.reflectApplyOpaque" (res.WitnessTiers.[3] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[2] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.unknownExtOpaque" (res.WitnessTiers.[4] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[3] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.useWithOpaque" (res.WitnessTiers.[5] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[4] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.newFnEscapeOpaque" (res.WitnessTiers.[6] = TIER_3_HOST_OPAQUE && ((sat.SatFacts.[5] &&& FACT_DYNAMIC_ESCAPE) <> 0))
+    verify stats "tier3.nativeCryptoResultJsVal" (strContains res.ClefSource "val nativeCrypto (data: string) : Result<JsValue, JsValue>")
+    verify stats "tier3.evalCodeResultJsVal" (strContains res.ClefSource "val evalCode (src: string) : Result<JsValue, JsValue>")
+
+// ===========================================================================
+// 5. Transitive Interprocedural Propagation (Multi-Hop, Cycles & Return Flow)
+// ===========================================================================
+let testTransitiveSaturation (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"entryA\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"midB\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"midB\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"leafThrow\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"leafThrow\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.string_literal\"() <{value = \"err\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"ping\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"pong\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"pong\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"ping\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    %2 = \"jsir.identifier\"() <{name = \"leafThrow\"}> : () -> !jsir.any"
+        "    %3 = \"jsir.call_expression\"(%2) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%3) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"makeNull\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"retNullWrap\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"makeNull\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"ignoreNullCall\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.identifier\"() <{name = \"makeNull\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.call_expression\"(%0) : (!jsir.any) -> !jsir.any"
+        "    %2 = \"jsir.numeric_literal\"() <{value = 99 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function entryA(): number;"
+        "export declare function ping(): number;"
+        "export declare function retNullWrap(): number;"
+        "export declare function ignoreNullCall(): number;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Transitive" "host_mod" dm jm sat
+
+    // Before saturation, entryA had 0 direct facts; after saturation, it inherits FACT_THROWS!
+    verify stats "trans.converged" (sat.Converged && sat.Iterations >= 2)
+    verify stats "trans.entryADirectClean" (jm.FnFacts.[0] = FACT_NONE)
+    verify stats "trans.entryAInheritsThrow" ((sat.SatFacts.[0] &&& FACT_THROWS) <> 0)
+    verify stats "trans.midBInheritsThrow" ((sat.SatFacts.[1] &&& FACT_THROWS) <> 0)
+    verify stats "trans.cyclePingInheritsThrow" ((sat.SatFacts.[3] &&& FACT_THROWS) <> 0)
+    verify stats "trans.cyclePongInheritsThrow" ((sat.SatFacts.[4] &&& FACT_THROWS) <> 0)
+    verify stats "trans.retNullWrapInheritsNull" ((sat.SatFacts.[6] &&& FACT_RET_NULL) <> 0)
+    verify stats "trans.ignoreNullCallPrecision" (sat.SatFacts.[7] = FACT_NONE)
+
+    verify stats "trans.entryATier2Trap" (res.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "trans.pingTier2Trap" (res.WitnessTiers.[1] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "trans.retNullWrapTier2Trap" (res.WitnessTiers.[2] = TIER_2_CONTRADICTION_TRAP)
+    verify stats "trans.ignoreNullCallTier0" (res.WitnessTiers.[3] = TIER_0_ELIDED)
+
+// ===========================================================================
+// 6. `'k' in o` and `Object.hasOwn` Three-Case Presence Distinction
+// ===========================================================================
+let testPresenceDetection (stats: int array) : unit =
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"mergePatchIn\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.string_literal\"() <{value = \"k\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.binary_expression\"(%0, %arg0) <{operator_ = \"in\"}> : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"checkHasOwn\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.identifier\"() <{name = \"Object\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.member_expression\"(%0) <{property = #jsir<identifier <{name = \"hasOwn\"}>>}> : (!jsir.any) -> !jsir.any"
+        "    %2 = \"jsir.call_expression\"(%1, %arg0) : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function mergePatchIn(patch: Config): number | null;"
+        "export declare function checkHasOwn(obj: Config): string | null;"
+    ]
+
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Presence" "host_mod" dm jm sat
+
+    verify stats "pres.inOpDetected" ((sat.SatFacts.[0] &&& FACT_HAS_IN_CHECK) <> 0)
+    verify stats "pres.hasOwnDetected" ((sat.SatFacts.[1] &&& FACT_HAS_IN_CHECK) <> 0)
+    verify stats "pres.hasOwnNoFalseEscape" ((sat.SatFacts.[1] &&& FACT_DYNAMIC_ESCAPE) = 0)
+    verify stats "pres.shapeThreeCaseIn" (res.WitnessAbsence.[0] = ABS_PRESENCE_UNION)
+    verify stats "pres.shapeThreeCaseHasOwn" (res.WitnessAbsence.[1] = ABS_PRESENCE_UNION)
+    verify stats "pres.emitsUnionDef" (strContains res.ClefSource "type JsPresence<'T> =")
+    verify stats "pres.emitsAbsentNullPresent" (strContains res.ClefSource "| Absent" && strContains res.ClefSource "| Null" && strContains res.ClefSource "| Present of 'T")
+    verify stats "pres.emitsPresenceInt" (strContains res.ClefSource " : JsPresence<int>")
+    verify stats "pres.emitsPresenceStr" (strContains res.ClefSource " : JsPresence<string>")
+
+// ===========================================================================
+// 7. BAREWire Binary Witness Descriptor Round-Trip & Adversarial Fault Safety
+// ===========================================================================
+let testBareWitnessRoundTrip (stats: int array) : unit =
+    // Single-witness round-trip across all 4 tiers
+    let buf : int array = Array.zeroCreate 256
+    let o1 = encodeJsirWitnessBARE buf 0 "fnTier0" true DECL_ALLOWS_NULL FACT_RET_NULL TIER_0_ELIDED ABS_OPT AccReadOnly 0
+    let o2 = encodeJsirWitnessBARE buf o1 "fnTier2" true DECL_NONE FACT_THROWS TIER_2_CONTRADICTION_TRAP ABS_PLAIN AccReadOnly FACT_THROWS
+    let o3 = encodeJsirWitnessBARE buf o2 "fnTier3" false DECL_NONE FACT_NONE TIER_3_HOST_OPAQUE ABS_OPAQUE_JSVAL AccReadWrite 0
+    verify stats "bare.singleEncodeOk" (isOk o3 && o3 > 0)
+
+    let (w1, r1) = decodeJsirWitnessBARE buf 0
+    let (w2, r2) = decodeJsirWitnessBARE buf r1
+    let (w3, r3) = decodeJsirWitnessBARE buf r2
+    verify stats "bare.singleDecodeExactEnd" (r3 = o3)
+    verify stats "bare.w1RoundTrip" (w1.FnName = "fnTier0" && w1.HasImpl && w1.DeclFlags = DECL_ALLOWS_NULL && w1.SatFacts = FACT_RET_NULL && w1.WitnessTier = TIER_0_ELIDED && w1.AbsenceShape = ABS_OPT && w1.AccessPerm = AccReadOnly && w1.ContradictionMask = 0)
+    verify stats "bare.w2RoundTrip" (w2.FnName = "fnTier2" && w2.HasImpl && w2.WitnessTier = TIER_2_CONTRADICTION_TRAP && w2.ContradictionMask = FACT_THROWS)
+    verify stats "bare.w3RoundTrip" (w3.FnName = "fnTier3" && (not w3.HasImpl) && w3.WitnessTier = TIER_3_HOST_OPAQUE && w3.AbsenceShape = ABS_OPAQUE_JSVAL && w3.AccessPerm = AccReadWrite)
+
+    // Full crossCheckAndEmit BAREWire table round-trip
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"okNull\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"lieThrow\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.string_literal\"() <{value = \"x\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let dtsText = catLines [
+        "export declare function okNull(): number | null;"
+        "export declare function lieThrow(): number;"
+        "export declare function missingHost(): string;"
+    ]
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+    let res = crossCheckAndEmit "Host.Wire" "wire_mod" dm jm sat
+    let wire = res.BareWitnessBytes
+
+    // Verify exact little-endian magic "FJSW" = [0x46; 0x4A; 0x53; 0x57] and version 1
+    verify stats "bare.tableMagicFJSW" (wire.Length >= 6 && wire.[0] = 0x46 && wire.[1] = 0x4A && wire.[2] = 0x53 && wire.[3] = 0x57 && wire.[4] = 1)
+    let (tbl, endPos) = decodeWitnessTableBARE wire 0
+    verify stats "bare.tableDecodeExact" (endPos = wire.Length && tbl.Count = 3)
+    verify stats "bare.tableEntry0" (tbl.FnNames.[0] = "okNull" && tbl.HasImpls.[0] = 1 && tbl.Tiers.[0] = TIER_0_ELIDED && tbl.Shapes.[0] = ABS_OPT)
+    verify stats "bare.tableEntry1" (tbl.FnNames.[1] = "lieThrow" && tbl.HasImpls.[1] = 1 && tbl.Tiers.[1] = TIER_2_CONTRADICTION_TRAP && tbl.Contrs.[1] = FACT_THROWS)
+    verify stats "bare.tableEntry2" (tbl.FnNames.[2] = "missingHost" && tbl.HasImpls.[2] = 0 && tbl.Tiers.[2] = TIER_3_HOST_OPAQUE && tbl.Shapes.[2] = ABS_OPAQUE_JSVAL)
+
+    // Negative adversarial wire checks
+    let badEncTier = encodeJsirWitnessBARE buf 0 "bad" true 0 0 4 0 AccReadOnly 0
+    let badEncPerm = encodeJsirWitnessBARE buf 0 "bad" true 0 0 0 0 5 0
+    verify stats "bare.rejectInvalidTierEncode" (isFault badEncTier)
+    verify stats "bare.rejectInvalidPermEncode" (isFault badEncPerm)
+
+    let truncated = sliceBytes wire 0 (wire.Length - 3)
+    let (_, truncPos) = decodeWitnessTableBARE truncated 0
+    verify stats "bare.rejectTruncatedTable" (isFault truncPos)
+
+    let badMagic : int array = Array.zeroCreate wire.Length
+    Array.blit wire 0 badMagic 0 wire.Length
+    badMagic.[0] <- 0x00
+    let (_, badMagicPos) = decodeWitnessTableBARE badMagic 0
+    verify stats "bare.rejectBadMagic" (isFault badMagicPos)
+
+// ===========================================================================
+// 8. Exhaustive Classification Soundness Matrix (No Unsound Tier 0 Elision)
+// ===========================================================================
+let testClassificationMatrix (stats: int array) : unit =
+    let mutable allTier3Ok = true
+    let mutable allTier2Ok = true
+    let mutable allTier0Sound = true
+    let mutable allNestedOptOk = true
+
+    let mutable d = 0
+    while d <= 127 do
+        let mutable s = 0
+        while s <= 127 do
+            // Missing impl MUST always yield Tier 3
+            if classifyWitnessTier d s false <> TIER_3_HOST_OPAQUE then
+                allTier3Ok <- false
+            // Dynamic escape MUST always yield Tier 3
+            if (s &&& FACT_DYNAMIC_ESCAPE) <> 0 && classifyWitnessTier d s true <> TIER_3_HOST_OPAQUE then
+                allTier3Ok <- false
+            // Contradiction with impl & no dynamic escape MUST always yield Tier 2
+            let c = detectContradictions d s true
+            let t = classifyWitnessTier d s true
+            if (s &&& FACT_DYNAMIC_ESCAPE) = 0 && c <> 0 && t <> TIER_2_CONTRADICTION_TRAP then
+                allTier2Ok <- false
+            // Tier 0 MUST imply zero contradictions, zero throws/rejects/undef/escape
+            if t = TIER_0_ELIDED then
+                if c <> 0 || (s &&& (FACT_THROWS ||| FACT_REJECTS ||| FACT_RET_UNDEF ||| FACT_DYNAMIC_ESCAPE)) <> 0 then
+                    allTier0Sound <- false
+            s <- s + 1
+        d <- d + 1
+
+    // Nested option boundary invariant for T | null
+    let tNullClean = classifyWitnessTier DECL_ALLOWS_NULL FACT_RET_NULL true
+    let sNullClean = classifyAbsenceShape DECL_ALLOWS_NULL FACT_RET_NULL tNullClean
+    let tNullUndefLie = classifyWitnessTier DECL_ALLOWS_NULL (FACT_RET_NULL ||| FACT_RET_UNDEF) true
+    let sNullUndefLie = classifyAbsenceShape DECL_ALLOWS_NULL (FACT_RET_NULL ||| FACT_RET_UNDEF) tNullUndefLie
+    let tNullUndefDecl = classifyWitnessTier (DECL_ALLOWS_NULL ||| DECL_ALLOWS_UNDEF) (FACT_RET_NULL ||| FACT_RET_UNDEF) true
+    let sNullUndefDecl = classifyAbsenceShape (DECL_ALLOWS_NULL ||| DECL_ALLOWS_UNDEF) (FACT_RET_NULL ||| FACT_RET_UNDEF) tNullUndefDecl
+    if not (tNullClean = TIER_0_ELIDED && sNullClean = ABS_OPT && tNullUndefLie = TIER_2_CONTRADICTION_TRAP && sNullUndefLie = ABS_NESTED_OPT && tNullUndefDecl = TIER_1_GUARDED && sNullUndefDecl = ABS_NESTED_OPT) then
+        allNestedOptOk <- false
+
+    verify stats "matrix.16384Tier3OpaqueExact" allTier3Ok
+    verify stats "matrix.16384Tier2ContradictionDominance" allTier2Ok
+    verify stats "matrix.16384Tier0Soundness" allTier0Sound
+    verify stats "matrix.nestedOptionElisionVsRetain" allNestedOptOk
+
+// ===========================================================================
+// 9. Interfaces, Properties, Globals, Callbacks, Overrides & Host Bridge
+// ===========================================================================
+let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
+    let dtsText = catLines [
+        "interface Document {"
+        "  createElement(tag: string): Element;"
+        "  createTextNode(data: string): Text;"
+        "  getElementById(id: string): Element | null;"
+        "}"
+        "interface Element {"
+        "  readonly tagName: string;"
+        "  className: string;"
+        "  setAttribute(name: string, value: string): void;"
+        "  addEventListener(evType: string, listener: (ev: Event) => void): void;"
+        "}"
+        "interface Text {"
+        "  data: string;"
+        "}"
+        "interface Event {"
+        "  readonly eventType: string;"
+        "}"
+        "declare var document: Document;"
+        "export declare function asNode(el: Element): Node;"
+    ]
+    let mlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"asNode\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    \"jsir.return_statement\"(%arg0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let jm = ingestJsirMlir mlir
+    let sat = saturateJsir jm
+    let dm = parseDtsDeclarations dtsText
+
+    verify stats "iface.count4" (dm.IfaceCount = 4)
+    verify stats "iface.fnCount13" (dm.FnCount = 13)
+
+    let ovNames = [ "Document_createElement"; "Document_createTextNode"; "Document_getElementById"; "Element_get_tagName"; "Element_addEventListener"; "document" ]
+    let ovTiers = [ TIER_1_GUARDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED ]
+    let ovRo    = [ 0; 0; 1; 1; 0; 1 ]
+    let ovRat   = [
+        "W3C DOM createElement throws InvalidCharacterError on malformed tag"
+        "W3C DOM createTextNode is total and non-throwing"
+        "W3C DOM getElementById returns Element | null, never undefined"
+        "W3C DOM Element.tagName is readonly and non-throwing"
+        "W3C DOM addEventListener registers callback without throwing"
+        "Browser global document singleton"
+    ]
+    let ov : JsirOverrides = {
+        Count = 6
+        FnNames = ovNames
+        ForcedTier = ovTiers
+        ForcedReadOnly = ovRo
+        Rationale = ovRat
+    }
+    let res = crossCheckAndEmitWithOverrides "Host.Dom" "dom" dm jm sat ov
+    let bridgeJs = emitHostBridgeJs "dom" dm
+
+    verify stats "iface.emitsNominalTags" (strContains res.ClefSource "type Document = | Document" && strContains res.ClefSource "type Element = | Element" && strContains res.ClefSource "type Text = | Text" && strContains res.ClefSource "type Event = | Event")
+    verify stats "iface.createElementTier1Result" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createElement\", Tier = 1)>]" && strContains res.ClefSource "val Document_createElement (self: JsRef<Document>) (tag: string) : Result<JsRef<Element>, JsValue>")
+    verify stats "iface.createTextNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createTextNode\", Tier = 0)>]" && strContains res.ClefSource "val Document_createTextNode (self: JsRef<Document>) (data: string) : JsRef<Text>")
+    verify stats "iface.getElementByIdElidedOpt" (strContains res.ClefSource "val Document_getElementById ([<ReadOnly>] self: JsRef<Document>) ([<ReadOnly>] id: string) : option<JsRef<Element>>")
+    verify stats "iface.readonlyGetterNoSetter" (strContains res.ClefSource "val Element_get_tagName ([<ReadOnly>] self: JsRef<Element>) : string" && not (strContains res.ClefSource "Element_set_tagName"))
+    verify stats "iface.mutablePropGetterAndSetter" (strContains res.ClefSource "val Element_get_className" && strContains res.ClefSource "val Element_set_className")
+    verify stats "iface.callbackParamType" (strContains res.ClefSource "(listener: (JsRef<Event> -> unit))")
+    verify stats "iface.bodylessGlobalVal" (strContains res.ClefSource "val document : JsRef<Document>")
+    verify stats "iface.overrideDocumented" (strContains res.ClefSource "// Override: W3C DOM createTextNode is total and non-throwing")
+    verify stats "iface.realJsirAsNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"asNode\", Tier = 0)>]" && strContains res.ClefSource "val asNode ([<ReadOnly>] el: JsRef<Element>) : JsRef<Node>")
+    verify stats "bridge.emitsGlobalGetter" (strContains bridgeJs "Object.defineProperty(host, \"document\"")
+    verify stats "bridge.emitsMethodForward" (strContains bridgeJs "host[\"Document_createElement\"] = (self, ...args) => self[\"createElement\"](...args);")
+    verify stats "bridge.emitsPropGetSet" (strContains bridgeJs "host[\"Text_get_data\"] = (self) => self[\"data\"];" && strContains bridgeJs "host[\"Text_set_data\"] = (self, value) => { self[\"data\"] = value; };")
+
+    // Adversarial: an override MUST NEVER silence a Tier-2 JSIR contradiction!
+    let lieMlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"badHost\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.string_literal\"() <{value = \"boom\"}> : () -> !jsir.any"
+        "    \"jsir.throw_statement\"(%0) : (!jsir.any) -> ()"
+        "    %1 = \"jsir.numeric_literal\"() <{value = 1 : i64}> : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let lieJm = ingestJsirMlir lieMlir
+    let lieSat = saturateJsir lieJm
+    let lieDm = parseDtsDeclarations "export declare function badHost(): number;"
+    let lieOv : JsirOverrides = {
+        Count = 1
+        FnNames = [ "badHost" ]
+        ForcedTier = [ TIER_0_ELIDED ]
+        ForcedReadOnly = [ 1 ]
+        Rationale = [ "attempted unsafe override of Tier-2 contradiction" ]
+    }
+    let lieRes = crossCheckAndEmitWithOverrides "Host.Lie" "lie" lieDm lieJm lieSat lieOv
+    verify stats "override.neverSilencesTier2" (lieRes.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP && lieRes.DiagCount = 1 && strContains lieRes.ClefSource "Result<int, JsValue>")
+
+// ===========================================================================
+// 10. Host Bridge Real JS Names (Overloads, Keyword Escapes, Ctors, Statics)
+// ===========================================================================
+let testHostBridgeRealJsNames (stats: int array) : unit =
+    let dtsText = catLines [
+        "interface KV {"
+        "  get(key: string): string;"
+        "  get_2(key: string, opts: string): string;"
+        "  list_(): string;"
+        "  list__2(prefix: string): string;"
+        "  readonly type_: string;"
+        "}"
+        "export declare function createHeaders(init: unknown): unknown;"
+        "export declare function Response_static_json(data: unknown): unknown;"
+    ]
+    let dm = parseDtsDeclarations dtsText
+    let bridgeJs = emitHostBridgeJs "cloudflare:workers" dm
+    verify stats "bridge.overloadStripped" (strContains bridgeJs "host[\"KV_get_2\"] = (self, ...args) => self[\"get\"](...args);")
+    verify stats "bridge.keywordEscapeMethod" (strContains bridgeJs "host[\"KV_list_\"] = (self, ...args) => self[\"list\"](...args);")
+    verify stats "bridge.keywordEscapeOverload" (strContains bridgeJs "host[\"KV_list__2\"] = (self, ...args) => self[\"list\"](...args);")
+    verify stats "bridge.keywordEscapeGetter" (strContains bridgeJs "host[\"KV_get_type_\"] = (self) => self[\"type\"];")
+    verify stats "bridge.createCtorFallback" (strContains bridgeJs "host[\"createHeaders\"] = (...args) => (typeof env[\"createHeaders\"] === \"function\" ? env[\"createHeaders\"](...args) : new env[\"Headers\"](...args));")
+    verify stats "bridge.staticMethod" (strContains bridgeJs "host[\"Response_static_json\"] = (...args) => env[\"Response\"][\"json\"](...args);")
+
+    // Witness-aware bridge wraps ABS_PRESENCE_UNION in __inPresence(...) and ABS_NESTED_OPT in __inOptNull(...)
+    let presMlir = catLines [
+        "module {"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"createThing\"}>>}> ({"
+        "  ^bb0(%arg0: !jsir.any):"
+        "    %0 = \"jsir.string_literal\"() <{value = \"binding\"}> : () -> !jsir.any"
+        "    %1 = \"jsir.binary_expression\"(%0, %arg0) <{operator_ = \"in\"}> : (!jsir.any, !jsir.any) -> !jsir.any"
+        "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"getNullThing\"}>>}> ({"
+        "  ^bb0():"
+        "    %0 = \"jsir.null_literal\"() : () -> !jsir.any"
+        "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
+        "  }) : () -> ()"
+        "}"
+    ]
+    let presJm = ingestJsirMlir presMlir
+    let presSat = saturateJsir presJm
+    let presDm = parseDtsDeclarations (catLines [
+        "export declare function createThing(opts: unknown): Thing;"
+        "export declare function getNullThing(): Thing;"
+    ])
+    let presRes = crossCheckAndEmit "Host.Pres" "pres" presDm presJm presSat
+    let presBridge = emitHostBridgeJsWithWitness "pres" presDm presRes
+    verify stats "bridge.witnessPresenceWrap" (strContains presBridge "__inPresence((typeof env[\"createThing\"] === \"function\"")
+    verify stats "bridge.nestedOptDelegatedToJsir" (strContains presBridge "host[\"getNullThing\"] = (...args) => env[\"getNullThing\"](...args);")
+
+    // Schema-directed narrowers (`narrow_<Iface>`) + option-bag builders (`build_<Iface>`)
+    let buildDts = catLines [
+        "interface ResponseInit {"
+        "  readonly status?: number;"
+        "  readonly type_?: string;"
+        "}"
+        "export declare function build_ResponseInit(status?: number, type_?: string): ResponseInit;"
+    ]
+    let bDm = parseDtsDeclarations buildDts
+    let bJm = ingestJsirMlir "module { }"
+    let bSat = saturateJsir bJm
+    let bRes = crossCheckAndEmit "Host.Build" "cloudflare:workers" bDm bJm bSat
+    let bBridge = emitHostBridgeJsWithWitness "cloudflare:workers" bDm bRes
+    verify stats "narrow.clefDecl" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"narrow_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val narrow_ResponseInit (value: JsValue) : Result<JsRef<ResponseInit>, JsValue>")
+    verify stats "narrow.bridgeGuard" (strContains bBridge "host[\"narrow_ResponseInit\"] = (v) =>" && strContains bBridge "narrow_ResponseInit: expected ResponseInit")
+    verify stats "builder.tier0Direct" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"build_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val build_ResponseInit ([<ReadOnly>] status: option<int>) ([<ReadOnly>] type_: option<string>) : JsRef<ResponseInit>")
+    verify stats "builder.bridgeObjLiteral" (strContains bBridge "host[\"build_ResponseInit\"] = (...args) => { const o = {};" && strContains bBridge "o[\"status\"] = v;" && strContains bBridge "o[\"type\"] = v;")
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let stats : int array = Array.zeroCreate 2
+    testTier0ProvenElision stats
+    testTier1GuardedBoundary stats
+    testTier2ContradictionTrap stats
+    testTier3HostOpaque stats
+    testTransitiveSaturation stats
+    testPresenceDetection stats
+    testBareWitnessRoundTrip stats
+    testClassificationMatrix stats
+    testInterfacesCallbacksOverridesAndBridge stats
+    testHostBridgeRealJsNames stats
+    Console.writeln
+        (String.concat2
+            (String.concat2 "Farscape.Jsir.Tests: passed=" (Format.int stats.[0]))
+            (String.concat2 ", failed=" (Format.int stats.[1])))
+    if stats.[1] = 0 then 0 else 1

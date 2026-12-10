@@ -1,0 +1,97 @@
+[library]
+module = "Fidelity.SQLite.Statement"
+name = "sqlite3"
+target = "x86_64-unknown-linux-gnu"
+headers = ["sqlite3.h"]
+open_modules = ["Fidelity.SQLite.Types"]
+emit_handles = false
+functions = [
+  "sqlite3_prepare_v2",
+  "sqlite3_prepare_v3",
+  "sqlite3_stmt_readonly",
+  "sqlite3_bind_blob",
+  "sqlite3_bind_double",
+  "sqlite3_bind_int",
+  "sqlite3_bind_int64",
+  "sqlite3_bind_null",
+  "sqlite3_bind_text",
+  "sqlite3_bind_parameter_count",
+  "sqlite3_bind_parameter_index",
+  "sqlite3_clear_bindings",
+  "sqlite3_column_count",
+  "sqlite3_column_name",
+  "sqlite3_step",
+  "sqlite3_column_blob",
+  "sqlite3_column_double",
+  "sqlite3_column_int",
+  "sqlite3_column_int64",
+  "sqlite3_column_text",
+  "sqlite3_column_bytes",
+  "sqlite3_column_type",
+  "sqlite3_finalize",
+  "sqlite3_reset",
+  "sqlite3_db_handle"
+]
+
+[handles]
+sqlite3 = "sqlite3"
+sqlite3_stmt = "sqlite3_stmt"
+
+[functions.sqlite3_prepare_v2]
+fixed = ["4:OpaqueHandle:0"]
+
+[functions.sqlite3_prepare_v2.params.zSql]
+counted_by = "nByte"
+clef_type = "ReadOnlyView<int>"
+
+[functions.sqlite3_prepare_v2.params.ppStmt]
+by_ref = "WriteOnly"
+clef_type = "option<CHandle<sqlite3_stmt>> array"
+
+[functions.sqlite3_prepare_v3]
+fixed = ["5:OpaqueHandle:0"]
+
+[functions.sqlite3_prepare_v3.params.zSql]
+counted_by = "nByte"
+clef_type = "ReadOnlyView<int>"
+
+[functions.sqlite3_prepare_v3.params.ppStmt]
+by_ref = "WriteOnly"
+clef_type = "option<CHandle<sqlite3_stmt>> array"
+
+[functions.sqlite3_bind_blob]
+fixed = ["4:OpaqueHandle:-1"]
+
+[functions.sqlite3_bind_blob.params.arg2]
+counted_by = "n"
+clef_type = "ReadOnlyView<int>"
+
+[functions.sqlite3_bind_text]
+fixed = ["4:OpaqueHandle:-1"]
+
+[functions.sqlite3_bind_text.params.arg2]
+counted_by = "arg3"
+clef_type = "ReadOnlyView<int>"
+
+[functions.sqlite3_column_name]
+borrowed_from = "arg0"
+ret_null_terminated = true
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+invalidated_by = ["sqlite3_finalize"]
+
+[functions.sqlite3_column_blob]
+borrowed_from = "arg0"
+companion = "sqlite3_column_bytes"
+companion_args = ["arg0", "iCol"]
+invalidated_by = ["sqlite3_step", "sqlite3_reset", "sqlite3_finalize"]
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
+
+[functions.sqlite3_column_text]
+borrowed_from = "arg0"
+companion = "sqlite3_column_bytes"
+companion_args = ["arg0", "iCol"]
+invalidated_by = ["sqlite3_step", "sqlite3_reset", "sqlite3_finalize"]
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<int>>"
