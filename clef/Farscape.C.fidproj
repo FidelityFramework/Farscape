@@ -18,7 +18,7 @@ word_size = 64
 [dependencies]
 BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
 Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
-ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+Clef.Arena = { path = "../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
 Composer.Hosting = { path = "../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
 
 [build]
