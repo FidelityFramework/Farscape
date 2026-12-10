@@ -5,14 +5,14 @@ open BAREWire.Hardware
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
 open ClefCompiler.Core
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
 open Farscape.Overlay
 
 // =========================================================================
 // Pure-NTU Clef C Header & Clang JSON AST Ingest + BAREWire Hardware ABI Probe
 // - Parses `clang -Xclang -ast-dump=json` via `Fidelity.Data.Json` + `SpanScanner`
 // - Vectorized `SpanScanner` C-declaration scanner for offline/in-memory headers
-// - Live `clang` header & struct ABI probing via `Composer.Platform` (zero .NET!)
+// - Live `clang` header & struct ABI probing via `Composer.Hosting` (zero .NET!)
 // - Validates all measured structs/unions with `BAREWire.Hardware.validateLayout`
 // =========================================================================
 
@@ -792,7 +792,7 @@ let scanCDeclarationsString (headerText: string) (wantedFns: string array) : CFu
     scanCDeclarationsBytes bs headerText.Length wantedFns
 
 // ---------------------------------------------------------------------------
-// 3. Cross-Platform Process Execution via `Composer.Platform` (Zero .NET!)
+// 3. Cross-Platform Process Execution via `Composer.Hosting` (Zero .NET!)
 // ---------------------------------------------------------------------------
 
 let hiIsWindows () : bool =
@@ -1121,7 +1121,7 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
             else
                 Ok { Bytes = outBytes; Len = rSt.[(stSlotIdx StateSlot.SrcLen)] }
 
-/// Run live `clang -Xclang -ast-dump=json -fsyntax-only` via `Composer.Platform` and parse with `Fidelity.Data.Json`.
+/// Run live `clang -Xclang -ast-dump=json -fsyntax-only` via `Composer.Hosting` and parse with `Fidelity.Data.Json`.
 let ingestFunctionsLive (overlay: FarscapeOverlay) : Result<CFunctionDecl array, string> =
     let preBuf : int array = Array.zeroCreate 16384
     let prePos : int array = Array.zeroCreate 1

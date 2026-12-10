@@ -7,7 +7,7 @@
 [package]
 name = "Farscape.C"
 version = "0.5.0"
-description = "Pure-NTU Clef C-header FFI binding generator over Fidelity.Data vectorized TOML/JSON/SpanScanner arenas, BAREWire binary interchange, and Composer.Platform."
+description = "Pure-NTU Clef C-header FFI binding generator over Fidelity.Data vectorized TOML/JSON/SpanScanner arenas, BAREWire binary interchange, and Composer.Hosting."
 
 [compilation]
 target = "library"
@@ -19,7 +19,7 @@ word_size = 64
 BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
 Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
-Composer.Platform = { path = "../../Composer/src/Composer.Platform.fidproj" }
+Composer.Hosting = { path = "../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
 
 [build]
 output = "farscape_c"

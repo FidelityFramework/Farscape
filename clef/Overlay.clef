@@ -3,7 +3,7 @@ module Farscape.Overlay
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 open ClefCompiler.Core
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
 
 // =========================================================================
 // Pure-NTU Clef `.farscape.toml` Overlay Parser over Fidelity.Data.Toml
@@ -432,7 +432,7 @@ let parseOverlayString (tomlText: string) (label: string) : Result<FarscapeOverl
     let bs = fdStrToBytes tomlText
     parseOverlayBytes bs tomlText.Length label
 
-/// Read and parse a `.farscape.toml` overlay file from disk via `Composer.Platform.readFileBytes`.
+/// Read and parse a `.farscape.toml` overlay file from disk via `Composer.Hosting.HostPlatform.readFileBytes`.
 let parseOverlayFile (path: string) : Result<FarscapeOverlay, string> =
     let st : int array = Array.zeroCreate 64
     let raw = readFileBytes path st
