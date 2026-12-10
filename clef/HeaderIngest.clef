@@ -4,7 +4,7 @@ open BAREWire.Cursor
 open BAREWire.Hardware
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Farscape.Overlay
 

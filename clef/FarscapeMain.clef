@@ -1,7 +1,7 @@
 module Farscape.Main
 
 open Fidelity.Data.SpanScanner
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Farscape.BoundaryTypes
 open Farscape.Overlay

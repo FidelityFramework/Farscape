@@ -2,7 +2,7 @@ module Farscape.Overlay
 
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 
 // =========================================================================

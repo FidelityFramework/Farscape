@@ -3,7 +3,7 @@ module Farscape.C.Tests
 open BAREWire.Cursor
 open BAREWire.Hardware
 open Fidelity.Data.SpanScanner
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Farscape.BoundaryTypes
 open Farscape.Overlay
 open Farscape.HeaderIngest
