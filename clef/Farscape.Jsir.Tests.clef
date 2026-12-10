@@ -43,7 +43,7 @@ let catLines (lines: string array) : string =
 // 1. Tier 0 Proven Elision (Pure JSIR returning null | number, no undef/throw)
 // ===========================================================================
 let testTier0ProvenElision (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"lookupCount\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -63,11 +63,11 @@ let testTier0ProvenElision (stats: int array) : unit =
         "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function lookupCount(key: string): number | null;"
         "export declare function addOne(x: number): number;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -96,7 +96,7 @@ let testTier0ProvenElision (stats: int array) : unit =
 // 2. Tier 1 Guarded Boundary (Throwing / T | null | undefined / Promise.reject)
 // ===========================================================================
 let testTier1GuardedBoundary (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"parseMaybe\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -125,14 +125,14 @@ let testTier1GuardedBoundary (stats: int array) : unit =
         "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "// @throws"
         "export declare function parseMaybe(s: string): number | null | undefined;"
         "export declare function fetchAsync(url: string): Promise<string>;"
         "export declare function optLabel(id?: number): string | undefined;"
         "export declare function dynamicBag(x: any): unknown;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -163,7 +163,7 @@ let testTier1GuardedBoundary (stats: int array) : unit =
 // 3. Tier 2 Contradiction Trap (.d.ts lies caught by JSIR + AccessLattice)
 // ===========================================================================
 let testTier2ContradictionTrap (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"fastParse\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -203,15 +203,15 @@ let testTier2ContradictionTrap (stats: int array) : unit =
         "    }) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function fastParse(s: string): number;"
         "export declare function getPort(): number;"
         "export declare function findIdx(): number;"
         "export declare function silentReject(): number;"
         "export declare function peekConfig(readonly cfg: Config): number;"
         "export declare function maybePositive(x: number): number;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -251,7 +251,7 @@ let testTier2ContradictionTrap (stats: int array) : unit =
 // 4. Tier 3 HostOpaque (Missing Impl, eval, Proxy, Reflect, Unknown Callee, with)
 // ===========================================================================
 let testTier3HostOpaque (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"evalCode\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -290,8 +290,8 @@ let testTier3HostOpaque (stats: int array) : unit =
         "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function nativeCrypto(data: string): number;"
         "export declare function evalCode(src: string): number;"
         "export declare function wrapProxy(obj: Config): number;"
@@ -299,7 +299,7 @@ let testTier3HostOpaque (stats: int array) : unit =
         "export declare function callUnknownExt(x: number): number;"
         "export declare function useWith(o: Config): number;"
         "export declare function newFnEscape(body: string): number;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -320,7 +320,7 @@ let testTier3HostOpaque (stats: int array) : unit =
 // 5. Transitive Interprocedural Propagation (Multi-Hop, Cycles & Return Flow)
 // ===========================================================================
 let testTransitiveSaturation (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"entryA\"}>>}> ({"
         "  ^bb0():"
@@ -374,13 +374,13 @@ let testTransitiveSaturation (stats: int array) : unit =
         "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function entryA(): number;"
         "export declare function ping(): number;"
         "export declare function retNullWrap(): number;"
         "export declare function ignoreNullCall(): number;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -406,7 +406,7 @@ let testTransitiveSaturation (stats: int array) : unit =
 // 6. `'k' in o` and `Object.hasOwn` Three-Case Presence Distinction
 // ===========================================================================
 let testPresenceDetection (stats: int array) : unit =
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"mergePatchIn\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -422,11 +422,11 @@ let testPresenceDetection (stats: int array) : unit =
         "    \"jsir.return_statement\"(%2) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function mergePatchIn(patch: Config): number | null;"
         "export declare function checkHasOwn(obj: Config): string | null;"
-    |]
+    ]
 
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
@@ -463,7 +463,7 @@ let testBareWitnessRoundTrip (stats: int array) : unit =
     verify stats "bare.w3RoundTrip" (w3.FnName = "fnTier3" && (not w3.HasImpl) && w3.WitnessTier = TIER_3_HOST_OPAQUE && w3.AbsenceShape = ABS_OPAQUE_JSVAL && w3.AccessPerm = AccReadWrite)
 
     // Full crossCheckAndEmit BAREWire table round-trip
-    let mlir = catLines [|
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"okNull\"}>>}> ({"
         "  ^bb0():"
@@ -478,12 +478,12 @@ let testBareWitnessRoundTrip (stats: int array) : unit =
         "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
-    let dtsText = catLines [|
+    ]
+    let dtsText = catLines [
         "export declare function okNull(): number | null;"
         "export declare function lieThrow(): number;"
         "export declare function missingHost(): string;"
-    |]
+    ]
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
     let dm = parseDtsDeclarations dtsText
@@ -564,7 +564,7 @@ let testClassificationMatrix (stats: int array) : unit =
 // 9. Interfaces, Properties, Globals, Callbacks, Overrides & Host Bridge
 // ===========================================================================
 let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
-    let dtsText = catLines [|
+    let dtsText = catLines [
         "interface Document {"
         "  createElement(tag: string): Element;"
         "  createTextNode(data: string): Text;"
@@ -584,15 +584,15 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
         "}"
         "declare var document: Document;"
         "export declare function asNode(el: Element): Node;"
-    |]
-    let mlir = catLines [|
+    ]
+    let mlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"asNode\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
         "    \"jsir.return_statement\"(%arg0) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
+    ]
     let jm = ingestJsirMlir mlir
     let sat = saturateJsir jm
     let dm = parseDtsDeclarations dtsText
@@ -600,17 +600,17 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
     verify stats "iface.count4" (dm.IfaceCount = 4)
     verify stats "iface.fnCount13" (dm.FnCount = 13)
 
-    let ovNames = [| "Document_createElement"; "Document_createTextNode"; "Document_getElementById"; "Element_get_tagName"; "Element_addEventListener"; "document" |]
-    let ovTiers = [| TIER_1_GUARDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED |]
-    let ovRo    = [| 0; 0; 1; 1; 0; 1 |]
-    let ovRat   = [|
+    let ovNames = [ "Document_createElement"; "Document_createTextNode"; "Document_getElementById"; "Element_get_tagName"; "Element_addEventListener"; "document" ]
+    let ovTiers = [ TIER_1_GUARDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED; TIER_0_ELIDED ]
+    let ovRo    = [ 0; 0; 1; 1; 0; 1 ]
+    let ovRat   = [
         "W3C DOM createElement throws InvalidCharacterError on malformed tag"
         "W3C DOM createTextNode is total and non-throwing"
         "W3C DOM getElementById returns Element | null, never undefined"
         "W3C DOM Element.tagName is readonly and non-throwing"
         "W3C DOM addEventListener registers callback without throwing"
         "Browser global document singleton"
-    |]
+    ]
     let ov : JsirOverrides = {
         Count = 6
         FnNames = ovNames
@@ -636,7 +636,7 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
     verify stats "bridge.emitsPropGetSet" (strContains bridgeJs "host[\"Text_get_data\"] = (self) => self[\"data\"];" && strContains bridgeJs "host[\"Text_set_data\"] = (self, value) => { self[\"data\"] = value; };")
 
     // Adversarial: an override MUST NEVER silence a Tier-2 JSIR contradiction!
-    let lieMlir = catLines [|
+    let lieMlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"badHost\"}>>}> ({"
         "  ^bb0():"
@@ -646,16 +646,16 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
         "    \"jsir.return_statement\"(%1) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
+    ]
     let lieJm = ingestJsirMlir lieMlir
     let lieSat = saturateJsir lieJm
     let lieDm = parseDtsDeclarations "export declare function badHost(): number;"
     let lieOv : JsirOverrides = {
         Count = 1
-        FnNames = [| "badHost" |]
-        ForcedTier = [| TIER_0_ELIDED |]
-        ForcedReadOnly = [| 1 |]
-        Rationale = [| "attempted unsafe override of Tier-2 contradiction" |]
+        FnNames = [ "badHost" ]
+        ForcedTier = [ TIER_0_ELIDED ]
+        ForcedReadOnly = [ 1 ]
+        Rationale = [ "attempted unsafe override of Tier-2 contradiction" ]
     }
     let lieRes = crossCheckAndEmitWithOverrides "Host.Lie" "lie" lieDm lieJm lieSat lieOv
     verify stats "override.neverSilencesTier2" (lieRes.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP && lieRes.DiagCount = 1 && strContains lieRes.ClefSource "Result<int, JsValue>")
@@ -664,7 +664,7 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
 // 10. Host Bridge Real JS Names (Overloads, Keyword Escapes, Ctors, Statics)
 // ===========================================================================
 let testHostBridgeRealJsNames (stats: int array) : unit =
-    let dtsText = catLines [|
+    let dtsText = catLines [
         "interface KV {"
         "  get(key: string): string;"
         "  get_2(key: string, opts: string): string;"
@@ -674,7 +674,7 @@ let testHostBridgeRealJsNames (stats: int array) : unit =
         "}"
         "export declare function createHeaders(init: unknown): unknown;"
         "export declare function Response_static_json(data: unknown): unknown;"
-    |]
+    ]
     let dm = parseDtsDeclarations dtsText
     let bridgeJs = emitHostBridgeJs "cloudflare:workers" dm
     verify stats "bridge.overloadStripped" (strContains bridgeJs "host[\"KV_get_2\"] = (self, ...args) => self[\"get\"](...args);")
@@ -685,7 +685,7 @@ let testHostBridgeRealJsNames (stats: int array) : unit =
     verify stats "bridge.staticMethod" (strContains bridgeJs "host[\"Response_static_json\"] = (...args) => env[\"Response\"][\"json\"](...args);")
 
     // Witness-aware bridge wraps ABS_PRESENCE_UNION in __inPresence(...) and ABS_NESTED_OPT in __inOptNull(...)
-    let presMlir = catLines [|
+    let presMlir = catLines [
         "module {"
         "  \"jsir.function_declaration\"() <{id = #jsir<identifier <{name = \"createThing\"}>>}> ({"
         "  ^bb0(%arg0: !jsir.any):"
@@ -699,26 +699,26 @@ let testHostBridgeRealJsNames (stats: int array) : unit =
         "    \"jsir.return_statement\"(%0) : (!jsir.any) -> ()"
         "  }) : () -> ()"
         "}"
-    |]
+    ]
     let presJm = ingestJsirMlir presMlir
     let presSat = saturateJsir presJm
-    let presDm = parseDtsDeclarations (catLines [|
+    let presDm = parseDtsDeclarations (catLines [
         "export declare function createThing(opts: unknown): Thing;"
         "export declare function getNullThing(): Thing;"
-    |])
+    ])
     let presRes = crossCheckAndEmit "Host.Pres" "pres" presDm presJm presSat
     let presBridge = emitHostBridgeJsWithWitness "pres" presDm presRes
     verify stats "bridge.witnessPresenceWrap" (strContains presBridge "__inPresence((typeof env[\"createThing\"] === \"function\"")
     verify stats "bridge.nestedOptDelegatedToJsir" (strContains presBridge "host[\"getNullThing\"] = (...args) => env[\"getNullThing\"](...args);")
 
     // Schema-directed narrowers (`narrow_<Iface>`) + option-bag builders (`build_<Iface>`)
-    let buildDts = catLines [|
+    let buildDts = catLines [
         "interface ResponseInit {"
         "  readonly status?: number;"
         "  readonly type_?: string;"
         "}"
         "export declare function build_ResponseInit(status?: number, type_?: string): ResponseInit;"
-    |]
+    ]
     let bDm = parseDtsDeclarations buildDts
     let bJm = ingestJsirMlir "module { }"
     let bSat = saturateJsir bJm
