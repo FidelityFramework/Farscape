@@ -86,11 +86,11 @@ let testTier0ProvenElision (stats: int array) : unit =
     verify stats "tier0.addOnePlain" (res.WitnessAbsence.[1] = ABS_PLAIN)
     verify stats "tier0.zeroDiags" (res.DiagCount = 0)
     verify stats "tier0.emitsJsExternTier0" (strContains res.ClefSource "[<JsExtern(\"host_mod\", \"lookupCount\", Tier = 0)>]")
-    verify stats "tier0.emitsReadOnlyAttr" (strContains res.ClefSource "[<ReadOnly>]")
-    verify stats "tier0.emitsElidedOptionInt" (strContains res.ClefSource "val lookupCount ([<ReadOnly>] key: string) : option<int>")
+    verify stats "tier0.lookupDeclaration" (strContains res.ClefSource "// Witness: Tier 0 (Proven Elision)\n[<JsExtern(\"host_mod\", \"lookupCount\", Tier = 0)>]\nval lookupCount")
+    verify stats "tier0.emitsElidedOptionInt" (strContains res.ClefSource "val lookupCount (key: string) : option<int>")
     verify stats "tier0.noNestedOptWhenElided" (not (strContains res.ClefSource "option<option<int>>"))
     verify stats "tier0.noResultWhenElided" (not (strContains res.ClefSource "Result<"))
-    verify stats "tier0.emitsPlainAddOne" (strContains res.ClefSource "val addOne ([<ReadOnly>] x: int) : int")
+    verify stats "tier0.emitsPlainAddOne" (strContains res.ClefSource "val addOne (x: int) : int")
 
 // ===========================================================================
 // 2. Tier 1 Guarded Boundary (Throwing / T | null | undefined / Promise.reject)
@@ -148,15 +148,15 @@ let testTier1GuardedBoundary (stats: int array) : unit =
     verify stats "tier1.fetchAsyncNoFalseEscape" ((sat.SatFacts.[1] &&& FACT_DYNAMIC_ESCAPE) = 0)
     verify stats "tier1.fetchAsyncTier1" (res.WitnessTiers.[1] = TIER_1_GUARDED)
     verify stats "tier1.fetchAsyncEmitsAsyncAttr" (strContains res.ClefSource "[<JsExtern(\"host_mod\", \"fetchAsync\", Tier = 1, Async = true)>]")
-    verify stats "tier1.fetchAsyncResultSig" (strContains res.ClefSource "val fetchAsync ([<ReadOnly>] url: string) : Result<string, JsValue>")
+    verify stats "tier1.fetchAsyncResultSig" (strContains res.ClefSource "val fetchAsync (url: string) : Result<string, JsValue>")
 
     verify stats "tier1.optLabelTier1" (res.WitnessTiers.[2] = TIER_1_GUARDED)
-    verify stats "tier1.optLabelOptParam" (strContains res.ClefSource "([<ReadOnly>] id: option<int>)")
+    verify stats "tier1.optLabelOptParam" (strContains res.ClefSource "(id: option<int>)")
     verify stats "tier1.optLabelOptRet" (strContains res.ClefSource " : option<string>")
 
     verify stats "tier1.dynamicBagTier1" (res.WitnessTiers.[3] = TIER_1_GUARDED)
     verify stats "tier1.dynamicBagJsValShape" (res.WitnessAbsence.[3] = ABS_OPAQUE_JSVAL)
-    verify stats "tier1.dynamicBagJsValSig" (strContains res.ClefSource "val dynamicBag ([<ReadOnly>] x: JsValue) : JsValue")
+    verify stats "tier1.dynamicBagJsValSig" (strContains res.ClefSource "val dynamicBag (x: JsValue) : JsValue")
     verify stats "tier1.zeroDiags" (res.DiagCount = 0)
 
 // ===========================================================================
@@ -221,7 +221,7 @@ let testTier2ContradictionTrap (stats: int array) : unit =
     verify stats "tier2.allSixDiagnosed" (res.DiagCount = 6)
     verify stats "tier2.fastParseTier2" (res.WitnessTiers.[0] = TIER_2_CONTRADICTION_TRAP)
     verify stats "tier2.fastParseContrThrows" (res.WitnessContradictions.[0] = FACT_THROWS)
-    verify stats "tier2.fastParseTrapsResult" (strContains res.ClefSource "val fastParse ([<ReadOnly>] s: string) : Result<int, JsValue>")
+    verify stats "tier2.fastParseTrapsResult" (strContains res.ClefSource "val fastParse (s: string) : Result<int, JsValue>")
     verify stats "tier2.fastParseDiagEmitted" (strContains res.ClefSource "[JSIR-TIER2-CONTRADICTION] fastParse: impl-throws-vs-nonthrowing-dts")
 
     verify stats "tier2.getPortTier2" (res.WitnessTiers.[1] = TIER_2_CONTRADICTION_TRAP)
@@ -243,7 +243,7 @@ let testTier2ContradictionTrap (stats: int array) : unit =
     verify stats "tier2.peekConfigOmitsReadOnlyAttr" (strContains res.ClefSource "val peekConfig (cfg: JsRef<Config>) : int")
     verify stats "tier2.maybePositiveFallthroughUndef" ((sat.SatFacts.[5] &&& FACT_RET_UNDEF) <> 0)
     verify stats "tier2.maybePositiveTier2Trap" (res.WitnessTiers.[5] = TIER_2_CONTRADICTION_TRAP && res.WitnessContradictions.[5] = FACT_RET_UNDEF)
-    verify stats "tier2.maybePositiveTrapsOpt" (strContains res.ClefSource "val maybePositive ([<ReadOnly>] x: int) : option<int>")
+    verify stats "tier2.maybePositiveTrapsOpt" (strContains res.ClefSource "val maybePositive (x: int) : option<int>")
     verify stats "tier2.accessLatticeBlocksWiden" (not (checkReceiverAccess AccReadOnly AccReadWrite))
     verify stats "tier2.accessLatticeAllowsNarrow" (checkReceiverAccess AccReadWrite AccReadOnly)
 
@@ -624,13 +624,13 @@ let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
     verify stats "iface.emitsNominalTags" (strContains res.ClefSource "type Document = | Document" && strContains res.ClefSource "type Element = | Element" && strContains res.ClefSource "type Text = | Text" && strContains res.ClefSource "type Event = | Event")
     verify stats "iface.createElementTier1Result" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createElement\", Tier = 1)>]" && strContains res.ClefSource "val Document_createElement (self: JsRef<Document>) (tag: string) : Result<JsRef<Element>, JsValue>")
     verify stats "iface.createTextNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"Document_createTextNode\", Tier = 0)>]" && strContains res.ClefSource "val Document_createTextNode (self: JsRef<Document>) (data: string) : JsRef<Text>")
-    verify stats "iface.getElementByIdElidedOpt" (strContains res.ClefSource "val Document_getElementById ([<ReadOnly>] self: JsRef<Document>) ([<ReadOnly>] id: string) : option<JsRef<Element>>")
-    verify stats "iface.readonlyGetterNoSetter" (strContains res.ClefSource "val Element_get_tagName ([<ReadOnly>] self: JsRef<Element>) : string" && not (strContains res.ClefSource "Element_set_tagName"))
+    verify stats "iface.getElementByIdElidedOpt" (strContains res.ClefSource "val Document_getElementById (self: ReadOnlyJsRef<Document>) (id: string) : option<JsRef<Element>>")
+    verify stats "iface.readonlyGetterNoSetter" (strContains res.ClefSource "val Element_get_tagName (self: ReadOnlyJsRef<Element>) : string" && not (strContains res.ClefSource "Element_set_tagName"))
     verify stats "iface.mutablePropGetterAndSetter" (strContains res.ClefSource "val Element_get_className" && strContains res.ClefSource "val Element_set_className")
     verify stats "iface.callbackParamType" (strContains res.ClefSource "(listener: (JsRef<Event> -> unit))")
     verify stats "iface.bodylessGlobalVal" (strContains res.ClefSource "val document : JsRef<Document>")
     verify stats "iface.overrideDocumented" (strContains res.ClefSource "// Override: W3C DOM createTextNode is total and non-throwing")
-    verify stats "iface.realJsirAsNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"asNode\", Tier = 0)>]" && strContains res.ClefSource "val asNode ([<ReadOnly>] el: JsRef<Element>) : JsRef<Node>")
+    verify stats "iface.realJsirAsNodeTier0" (strContains res.ClefSource "[<JsExtern(\"dom\", \"asNode\", Tier = 0)>]" && strContains res.ClefSource "val asNode (el: ReadOnlyJsRef<Element>) : JsRef<Node>")
     verify stats "bridge.emitsGlobalGetter" (strContains bridgeJs "Object.defineProperty(host, \"document\"")
     verify stats "bridge.emitsMethodForward" (strContains bridgeJs "host[\"Document_createElement\"] = (self, ...args) => self[\"createElement\"](...args);")
     verify stats "bridge.emitsPropGetSet" (strContains bridgeJs "host[\"Text_get_data\"] = (self) => self[\"data\"];" && strContains bridgeJs "host[\"Text_set_data\"] = (self, value) => { self[\"data\"] = value; };")
@@ -726,7 +726,7 @@ let testHostBridgeRealJsNames (stats: int array) : unit =
     let bBridge = emitHostBridgeJsWithWitness "cloudflare:workers" bDm bRes
     verify stats "narrow.clefDecl" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"narrow_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val narrow_ResponseInit (value: JsValue) : Result<JsRef<ResponseInit>, JsValue>")
     verify stats "narrow.bridgeGuard" (strContains bBridge "host[\"narrow_ResponseInit\"] = (v) =>" && strContains bBridge "narrow_ResponseInit: expected ResponseInit")
-    verify stats "builder.tier0Direct" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"build_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val build_ResponseInit ([<ReadOnly>] status: option<int>) ([<ReadOnly>] type_: option<string>) : JsRef<ResponseInit>")
+    verify stats "builder.tier0Direct" (strContains bRes.ClefSource "[<JsExtern(\"cloudflare:workers\", \"build_ResponseInit\", Tier = 0)>]" && strContains bRes.ClefSource "val build_ResponseInit (status: option<int>) (type_: option<string>) : JsRef<ResponseInit>")
     verify stats "builder.bridgeObjLiteral" (strContains bBridge "host[\"build_ResponseInit\"] = (...args) => { const o = {};" && strContains bBridge "o[\"status\"] = v;" && strContains bBridge "o[\"type\"] = v;")
 
 [<EntryPoint>]

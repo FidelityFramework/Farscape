@@ -737,8 +737,6 @@ let buildAndEmit
                                             else
                                                 pRole <- ROLE_BY_REF
                                                 pAcc <- reqWire
-                                                attrParts.[attrCnt] <- $"ByRef({po.ByRefAccess})"
-                                                attrCnt <- attrCnt + 1
                                     if buildErr.Length = 0 && po.AbiOverride.Length > 0 then
                                         match parseAbiName sKeys sIds sClefNames sKeyCount po.AbiOverride with
                                         | Error e -> buildErr <- e
@@ -846,6 +844,12 @@ let buildAndEmit
                                                 ai <- ai + 1
                                             fdEmitStr ab ap ">] "
                                             fdSliceToStr ab 0 ap.[0]
+                                    if pRole = ROLE_BY_REF then
+                                        let refType =
+                                            if pAcc = WIRE_ACC_READONLY then "inref"
+                                            elif pAcc = WIRE_ACC_WRITEONLY then "outref"
+                                            else "byref"
+                                        pClefTy <- $"{refType}<{pClefTy}>"
                                     paramStrs.[clefOrd] <- $"({attrPrefix}{pName}: {pClefTy})"
                                     clefOrd <- clefOrd + 1
                         pi <- pi + 1

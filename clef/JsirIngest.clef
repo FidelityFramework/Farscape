@@ -11,15 +11,15 @@ module Farscape.Jsir.Ingest
 // JSIR Behavioral Fact Bitmask (bits 0..6)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] FACT_NONE           = 0
-let [<Literal>] FACT_THROWS         = 1    // bit 0: synchronous `jsir.throw_statement`
-let [<Literal>] FACT_REJECTS        = 2    // bit 1: `Promise.reject(...)` / async rejection
-let [<Literal>] FACT_RET_UNDEF      = 4    // bit 2: returns `undefined` or implicit fallthrough
-let [<Literal>] FACT_RET_NULL       = 8    // bit 3: returns `jsir.null_literal`
-let [<Literal>] FACT_HAS_IN_CHECK   = 16   // bit 4: `'k' in o` or `Object.hasOwn(o, k)`
-let [<Literal>] FACT_MUTATES_PARAM  = 32   // bit 5: assignment/update mutating member property
-let [<Literal>] FACT_DYNAMIC_ESCAPE = 64   // bit 6: eval / Function / Proxy / Reflect / with / unknown callee
-let [<Literal>] FACT_ALL_MASK       = 127
+let literal FACT_NONE           = 0
+let literal FACT_THROWS         = 1    // bit 0: synchronous `jsir.throw_statement`
+let literal FACT_REJECTS        = 2    // bit 1: `Promise.reject(...)` / async rejection
+let literal FACT_RET_UNDEF      = 4    // bit 2: returns `undefined` or implicit fallthrough
+let literal FACT_RET_NULL       = 8    // bit 3: returns `jsir.null_literal`
+let literal FACT_HAS_IN_CHECK   = 16   // bit 4: `'k' in o` or `Object.hasOwn(o, k)`
+let literal FACT_MUTATES_PARAM  = 32   // bit 5: assignment/update mutating member property
+let literal FACT_DYNAMIC_ESCAPE = 64   // bit 6: eval / Function / Proxy / Reflect / with / unknown callee
+let literal FACT_ALL_MASK       = 127
 
 // Compile-time Proof Guard 1 [DIRECT]:
 // All 7 JSIR fact bits are distinct powers of two whose sum/union equals FACT_ALL_MASK (127).
@@ -185,16 +185,16 @@ let jsirFunctionName (m: JsirModule) (idx: int) : string =
 // Per-Function SSA Value Tracking Tags (Flat SoA)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] SSA_UNKNOWN       = 0
-let [<Literal>] SSA_DEFINED_VAL   = 1
-let [<Literal>] SSA_NULL          = 2
-let [<Literal>] SSA_UNDEF         = 3
-let [<Literal>] SSA_IDENT         = 4
-let [<Literal>] SSA_MEMBER_REF    = 5
-let [<Literal>] SSA_PROMISE_REJ   = 6
-let [<Literal>] SSA_OBJECT_HASOWN = 7
-let [<Literal>] SSA_DYNAMIC_REF   = 8
-let [<Literal>] SSA_CALL_RESULT   = 9
+let literal SSA_UNKNOWN       = 0
+let literal SSA_DEFINED_VAL   = 1
+let literal SSA_NULL          = 2
+let literal SSA_UNDEF         = 3
+let literal SSA_IDENT         = 4
+let literal SSA_MEMBER_REF    = 5
+let literal SSA_PROMISE_REJ   = 6
+let literal SSA_OBJECT_HASOWN = 7
+let literal SSA_DYNAMIC_REF   = 8
+let literal SSA_CALL_RESULT   = 9
 
 /// Parse the leading LHS SSA value name `%name = ...` on a line, returning `(off, len)` or `(-1, 0)`.
 let parseLhsSsa (src: int array) (ls: int) (le: int) : int * int =

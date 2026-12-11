@@ -11,7 +11,7 @@ open Farscape.Jsir.Saturation
 // Emits:
 //   1. Standard Pure-NTU `.clef` boundary `val` bindings (`[<JsExtern(...)>]`,
 //      `option<option<'T>>` / Tier-0 `option<'T>` / three-case `JsPresence<'T>`,
-//      `Result<..., JsValue>`, `[<ReadOnly>]` AccessLattice annotations).
+//      `Result<..., JsValue>`, `ReadOnlyJsRef<T>` parameters).
 //   2. Checked BAREWire binary witness descriptor (`"FJSW"` table).
 //
 // Authoritative specs:
@@ -22,22 +22,22 @@ open Farscape.Jsir.Saturation
 // Parameter Flags (for parsed .d.ts parameters)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] PFLAG_NONE     = 0
-let [<Literal>] PFLAG_OPTIONAL = 1   // prop?: T
-let [<Literal>] PFLAG_NULLABLE = 2   // T | null
-let [<Literal>] PFLAG_UNDEF    = 4   // T | undefined
-let [<Literal>] PFLAG_READONLY = 8   // readonly x: T
-let [<Literal>] PFLAG_DYNAMIC  = 16  // any | unknown
+let literal PFLAG_NONE     = 0
+let literal PFLAG_OPTIONAL = 1   // prop?: T
+let literal PFLAG_NULLABLE = 2   // T | null
+let literal PFLAG_UNDEF    = 4   // T | undefined
+let literal PFLAG_READONLY = 8   // readonly x: T
+let literal PFLAG_DYNAMIC  = 16  // any | unknown
 
 // ---------------------------------------------------------------------------
 // Boundary Declaration Kinds (General JS/TS/WebIDL Shapes)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] FNK_FREE   = 0   // export declare function f(...)
-let [<Literal>] FNK_METHOD = 1   // interface I { m(...): R; }
-let [<Literal>] FNK_GETTER = 2   // interface I { [readonly] p: T; } getter
-let [<Literal>] FNK_SETTER = 3   // interface I { p: T; } setter
-let [<Literal>] FNK_GLOBAL = 4   // declare var g: T;
+let literal FNK_FREE   = 0   // export declare function f(...)
+let literal FNK_METHOD = 1   // interface I { m(...): R; }
+let literal FNK_GETTER = 2   // interface I { [readonly] p: T; } getter
+let literal FNK_SETTER = 3   // interface I { p: T; } setter
+let literal FNK_GLOBAL = 4   // declare var g: T;
 
 // ---------------------------------------------------------------------------
 // Flat SoA Parsed `.d.ts` Module Representation
@@ -761,26 +761,22 @@ let emitParamType (buf: int array) (pos: int array) (dts: DtsModule) (pIdx: int)
     let pf = dts.ParamFlags.[pIdx]
     let pTypeOff = dts.ParamTypeOff.[pIdx]
     let pTypeLen = dts.ParamTypeLen.[pIdx]
-    // Never trust an unverified or contradicted `.d.ts` `readonly` claim: emit `[<ReadOnly>]`
-    // ONLY when JSIR saturation actually proved `fnAccessPerm = AccReadOnly` (and not Tier 3).
     let isRo = hasImpl && tier <> TIER_3_HOST_OPAQUE && fnAccessPerm = AccReadOnly
+    let isRoRef = isRo && startsWithSlice dts.NamePool pTypeOff (pTypeOff + pTypeLen) "JsRef<"
     emitStr buf pos "("
-    if isRo then
-        emitStr buf pos "[<ReadOnly>] "
     emitBytes buf pos dts.NamePool dts.ParamNameOff.[pIdx] dts.ParamNameLen.[pIdx]
     emitStr buf pos ": "
     if (pf &&& PFLAG_DYNAMIC) <> 0 then
         emitStr buf pos "JsValue"
-    elif (pf &&& PFLAG_NULLABLE) <> 0 then
-        emitStr buf pos "option<option<"
-        emitBytes buf pos dts.NamePool pTypeOff pTypeLen
-        emitStr buf pos ">>"
-    elif (pf &&& (PFLAG_OPTIONAL ||| PFLAG_UNDEF)) <> 0 then
-        emitStr buf pos "option<"
-        emitBytes buf pos dts.NamePool pTypeOff pTypeLen
-        emitStr buf pos ">"
     else
+        let nullable = (pf &&& PFLAG_NULLABLE) <> 0
+        let optional = (pf &&& (PFLAG_OPTIONAL ||| PFLAG_UNDEF)) <> 0
+        if nullable then emitStr buf pos "option<option<"
+        elif optional then emitStr buf pos "option<"
+        if isRoRef then emitStr buf pos "ReadOnly"
         emitBytes buf pos dts.NamePool pTypeOff pTypeLen
+        if nullable then emitStr buf pos ">>"
+        elif optional then emitStr buf pos ">"
     emitStr buf pos ")"
 
 let emitReturnType (buf: int array) (pos: int array) (dts: DtsModule) (fnIdx: int) (shape: int) (needsResult: bool) : unit =
@@ -956,9 +952,6 @@ let crossCheckAndEmitWithOverrides
         emitStr outBuf outPos "// Witness: "
         emitStr outBuf outPos (tierLabel tier)
         emitStr outBuf outPos "\n"
-
-        if effectiveHasProof && tier <> TIER_3_HOST_OPAQUE && perm = AccReadOnly then
-            emitStr outBuf outPos "[<ReadOnly>]\n"
 
         emitStr outBuf outPos "[<JsExtern(\""
         emitStr outBuf outPos jsHostModule

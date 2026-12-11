@@ -337,6 +337,7 @@ let main (argv: string array) : int =
         checkTest st (gen.FunctionCount = 7 && gen.Store.CallbackCount = 1) "Full synthesis built 7 externs & 1 callback signature"
         checkTest st (strContains gen.ClefSource "match_: int" && strContains gen.ClefSource "end_: int" && strContains gen.ClefSource "mutable_: int") "Clef keyword parameter names sanitized with trailing underscore"
         checkTest st (strContains gen.ClefSource "[<Fixed(4, OpaqueHandle, 0)>]" && strContains gen.ClefSource "Companion = \"sqlite3_column_bytes\"") "Emitted Fixed sentinel & BorrowedFrom Companion attributes"
+        checkTest st (strContains gen.ClefSource "ppDb: outref<option<CHandle<SqliteDb>> array>") "Writable SQLite handle slot emits outref"
         // Verify BAREWire corruption detection: truncated stream and trailing byte both fail
         let trunc : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length - 1)
         Array.blit gen.BareInterchangeBytes 0 trunc 0 trunc.Length
@@ -408,7 +409,7 @@ let main (argv: string array) : int =
     let fnRoOk : FunctionOverlay array = Array.zeroCreate 1
     fnRoOk.[0] <- makeEmptyFnOv "adv_consume_ro_int" pRoOk
     match buildAndEmit (makeSimpleOverlay "Adv" "adv" fRoInt (Array.zeroCreate 0) (Array.zeroCreate 0) fnRoOk) scannedDecls (Array.zeroCreate 0) with
-    | Ok gen -> checkTest st (strContains gen.ClefSource "ByRef(ReadOnly)" && strContains gen.ClefSource "require (n >= 0)") "Adversarial: const int* with ByRef(ReadOnly) & CountedBy accepted"
+    | Ok gen -> checkTest st (strContains gen.ClefSource "buf: inref<int array>" && strContains gen.ClefSource "require (n >= 0)") "Adversarial: const int* with ByRef(ReadOnly) & CountedBy accepted"
     | Error _ -> checkTest st false "Adversarial: const int* with ByRef(ReadOnly) should succeed"
 
     let fMutConstPtr : string array = Array.zeroCreate 1
@@ -418,7 +419,7 @@ let main (argv: string array) : int =
     let fnConstPtrOk : FunctionOverlay array = Array.zeroCreate 1
     fnConstPtrOk.[0] <- makeEmptyFnOv "adv_mutate_const_ptr" pConstPtrOk
     match buildAndEmit (makeSimpleOverlay "Adv" "adv" fMutConstPtr (Array.zeroCreate 0) (Array.zeroCreate 0) fnConstPtrOk) scannedDecls (Array.zeroCreate 0) with
-    | Ok _ -> checkTest st true "Adversarial: int * const (mutable pointee) with ByRef(ReadWrite) accepted"
+    | Ok gen -> checkTest st (strContains gen.ClefSource "buf: byref<int array>") "Adversarial: int * const (mutable pointee) with ByRef(ReadWrite) accepted"
     | Error _ -> checkTest st false "Adversarial: int * const should allow ByRef(ReadWrite)"
 
     let fMutBuf : string array = Array.zeroCreate 1

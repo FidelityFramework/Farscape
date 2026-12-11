@@ -15,14 +15,14 @@ open BAREWire.Codec
 // =========================================================================
 
 // BAREWire binary interchange magic ("FPHG" LE = 0x47485046) & format version
-let [<Literal>] BOUNDARY_MAGIC_U32 = 0x47485046
-let [<Literal>] BOUNDARY_FORMAT_VERSION = 2
+let literal BOUNDARY_MAGIC_U32 = 0x47485046
+let literal BOUNDARY_FORMAT_VERSION = 2
 
 // 1. Canonical ABI Width Tags (FarscapeBoundary.v `abi_width_tag`)
-let [<Literal>] WIDTH_W8  = 0
-let [<Literal>] WIDTH_W16 = 1
-let [<Literal>] WIDTH_W32 = 2
-let [<Literal>] WIDTH_W64 = 3
+let literal WIDTH_W8  = 0
+let literal WIDTH_W16 = 1
+let literal WIDTH_W32 = 2
+let literal WIDTH_W64 = 3
 
 let abiWidthBits (tag: int) : int =
     if tag = WIDTH_W8 then 8
@@ -45,14 +45,14 @@ let isValidFloatWidthTag (tag: int) : bool =
     tag = WIDTH_W32 || tag = WIDTH_W64
 
 // 2. Canonical ABI Carrier Tags (FarscapeBoundary.v `carrier_tag`)
-let [<Literal>] CARRIER_SINT          = 0
-let [<Literal>] CARRIER_UINT          = 1
-let [<Literal>] CARRIER_FLOAT         = 2
-let [<Literal>] CARRIER_OPAQUE_HANDLE = 3
-let [<Literal>] CARRIER_FN_ENTRY      = 4
-let [<Literal>] CARRIER_BOOL          = 5
-let [<Literal>] CARRIER_VOID          = 6
-let [<Literal>] CARRIER_STRUCT        = 7
+let literal CARRIER_SINT          = 0
+let literal CARRIER_UINT          = 1
+let literal CARRIER_FLOAT         = 2
+let literal CARRIER_OPAQUE_HANDLE = 3
+let literal CARRIER_FN_ENTRY      = 4
+let literal CARRIER_BOOL          = 5
+let literal CARRIER_VOID          = 6
+let literal CARRIER_STRUCT        = 7
 
 let isIntegerCarrier (c: int) : bool =
     c = CARRIER_SINT || c = CARRIER_UINT
@@ -67,9 +67,9 @@ let isHandleCarrier (c: int) : bool =
 // Wire tags: 0 = ReadOnly, 1 = WriteOnly, 2 = ReadWrite
 // Mapped to Option 3 2-bit AccessLattice masks (BAREWire.Cursor):
 //   AccNeither = 0, AccReadOnly = 1, AccWriteOnly = 2, AccReadWrite = 3
-let [<Literal>] WIRE_ACC_READONLY  = 0
-let [<Literal>] WIRE_ACC_WRITEONLY = 1
-let [<Literal>] WIRE_ACC_READWRITE = 2
+let literal WIRE_ACC_READONLY  = 0
+let literal WIRE_ACC_WRITEONLY = 1
+let literal WIRE_ACC_READWRITE = 2
 
 let isValidWireAccess (tag: int) : bool =
     tag >= WIRE_ACC_READONLY && tag <= WIRE_ACC_READWRITE
@@ -93,27 +93,27 @@ let canNarrowWireAccess (fromWire: int) (toWire: int) : bool =
     else canConvert (wireAccessToMask fromWire) (wireAccessToMask toWire)
 
 // 4. Canonical ParamRole Tags (FarscapeBoundary.v `role_tag`)
-let [<Literal>] ROLE_BY_VALUE    = 0
-let [<Literal>] ROLE_BY_REF      = 1
-let [<Literal>] ROLE_FIXED_CONST = 2
+let literal ROLE_BY_VALUE    = 0
+let literal ROLE_BY_REF      = 1
+let literal ROLE_FIXED_CONST = 2
 
 // 5. Canonical ExtentRelation Tags (FarscapeBoundary.v `extent_tag`)
-let [<Literal>] EXTENT_SCALAR           = 0
-let [<Literal>] EXTENT_NUL_TERMINATED   = 1
-let [<Literal>] EXTENT_COUNTED_BY_PARAM = 2
-let [<Literal>] EXTENT_COMPANION_FN     = 3
+let literal EXTENT_SCALAR           = 0
+let literal EXTENT_NUL_TERMINATED   = 1
+let literal EXTENT_COUNTED_BY_PARAM = 2
+let literal EXTENT_COMPANION_FN     = 3
 
 // 6. Canonical LifetimeScope Tags (FarscapeBoundary.v `lifetime_tag`)
-let [<Literal>] LIFE_UNDECLARED     = 0
-let [<Literal>] LIFE_DURING_CALL    = 1
-let [<Literal>] LIFE_OWNED_RETURN   = 2
-let [<Literal>] LIFE_BORROWED_FROM  = 3
-let [<Literal>] LIFE_RETAINED_UNTIL = 4
-let [<Literal>] LIFE_PROCESS_EXIT   = 5
+let literal LIFE_UNDECLARED     = 0
+let literal LIFE_DURING_CALL    = 1
+let literal LIFE_OWNED_RETURN   = 2
+let literal LIFE_BORROWED_FROM  = 3
+let literal LIFE_RETAINED_UNTIL = 4
+let literal LIFE_PROCESS_EXIT   = 5
 
 // 7. Canonical Nullability Tags (FarscapeBoundary.v `nullability_tag`)
-let [<Literal>] NULL_NON_NULL = 0
-let [<Literal>] NULL_NULLABLE = 1
+let literal NULL_NON_NULL = 0
+let literal NULL_NULLABLE = 1
 
 // 8. Proved 4-State Borrowed-View & Owned-Handle Typestate Automata (FarscapeBoundary.v §6)
 // Borrowed-view states: 0=Unbound, 1=Live, 2=Invalidated, 3=Error

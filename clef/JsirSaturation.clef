@@ -17,43 +17,43 @@ open Farscape.Jsir.Ingest
 // Declaration Flags (.d.ts / Xantham.TypeScript.Wire surface claims)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] DECL_NONE           = 0
-let [<Literal>] DECL_MAY_THROW      = 1    // bit 0: .d.ts / annotation declares throwing
-let [<Literal>] DECL_IS_PROMISE     = 2    // bit 1: .d.ts returns Promise<T>
-let [<Literal>] DECL_ALLOWS_UNDEF   = 4    // bit 2: .d.ts admits undefined (T | undefined / optional)
-let [<Literal>] DECL_ALLOWS_NULL    = 8    // bit 3: .d.ts admits null (T | null)
-let [<Literal>] DECL_HAS_PRESENCE   = 16   // bit 4: .d.ts has explicit merge-patch / presence flag
-let [<Literal>] DECL_READONLY_PARAM = 32   // bit 5: .d.ts explicitly marks receiver parameter readonly
-let [<Literal>] DECL_IS_DYNAMIC     = 64   // bit 6: .d.ts uses any / unknown
-let [<Literal>] DECL_ALL_MASK       = 127
+let literal DECL_NONE           = 0
+let literal DECL_MAY_THROW      = 1    // bit 0: .d.ts / annotation declares throwing
+let literal DECL_IS_PROMISE     = 2    // bit 1: .d.ts returns Promise<T>
+let literal DECL_ALLOWS_UNDEF   = 4    // bit 2: .d.ts admits undefined (T | undefined / optional)
+let literal DECL_ALLOWS_NULL    = 8    // bit 3: .d.ts admits null (T | null)
+let literal DECL_HAS_PRESENCE   = 16   // bit 4: .d.ts has explicit merge-patch / presence flag
+let literal DECL_READONLY_PARAM = 32   // bit 5: .d.ts explicitly marks receiver parameter readonly
+let literal DECL_IS_DYNAMIC     = 64   // bit 6: .d.ts uses any / unknown
+let literal DECL_ALL_MASK       = 127
 
 // ---------------------------------------------------------------------------
 // Witness Tiers (spec/javascript-boundary.md §7.2)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] TIER_0_ELIDED             = 0
-let [<Literal>] TIER_1_GUARDED            = 1
-let [<Literal>] TIER_2_CONTRADICTION_TRAP = 2
-let [<Literal>] TIER_3_HOST_OPAQUE        = 3
+let literal TIER_0_ELIDED             = 0
+let literal TIER_1_GUARDED            = 1
+let literal TIER_2_CONTRADICTION_TRAP = 2
+let literal TIER_3_HOST_OPAQUE        = 3
 
 // ---------------------------------------------------------------------------
 // Inbound Absence Encoding Shapes (spec/javascript-boundary.md §5.2)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] ABS_PLAIN          = 0   // T
-let [<Literal>] ABS_OPT            = 1   // option<T> (T | undefined OR Tier-0 elided T | null)
-let [<Literal>] ABS_NESTED_OPT     = 2   // option<option<T>> (canonical T | null with possible undefined)
-let [<Literal>] ABS_PRESENCE_UNION = 3   // JsPresence<T> (Absent | Null | Present for 'k' in o / Object.hasOwn)
-let [<Literal>] ABS_OPAQUE_JSVAL   = 4   // JsValue (any / unknown / Tier 3 HostOpaque)
+let literal ABS_PLAIN          = 0   // T
+let literal ABS_OPT            = 1   // option<T> (T | undefined OR Tier-0 elided T | null)
+let literal ABS_NESTED_OPT     = 2   // option<option<T>> (canonical T | null with possible undefined)
+let literal ABS_PRESENCE_UNION = 3   // JsPresence<T> (Absent | Null | Present for 'k' in o / Object.hasOwn)
+let literal ABS_OPAQUE_JSVAL   = 4   // JsValue (any / unknown / Tier 3 HostOpaque)
 
 // ---------------------------------------------------------------------------
 // Propagation Masks for Call-Graph Fixpoint Saturation
 // ---------------------------------------------------------------------------
 
 // Effects that propagate unconditionally along every call edge (caller calls callee):
-let [<Literal>] PROP_CALL_MASK = 115  // FACT_THROWS (1) | FACT_REJECTS (2) | FACT_HAS_IN_CHECK (16) | FACT_MUTATES_PARAM (32) | FACT_DYNAMIC_ESCAPE (64)
+let literal PROP_CALL_MASK = 115  // FACT_THROWS (1) | FACT_REJECTS (2) | FACT_HAS_IN_CHECK (16) | FACT_MUTATES_PARAM (32) | FACT_DYNAMIC_ESCAPE (64)
 // Effects that additionally propagate when the call result flows into a return statement:
-let [<Literal>] PROP_RET_MASK  = 127  // PROP_CALL_MASK | FACT_RET_UNDEF (4) | FACT_RET_NULL (8)
+let literal PROP_RET_MASK  = 127  // PROP_CALL_MASK | FACT_RET_UNDEF (4) | FACT_RET_NULL (8)
 
 // ---------------------------------------------------------------------------
 // Compile-Time Proof Guards: Fact Bitmask Lattice Laws
@@ -279,8 +279,8 @@ prove (for m in 0 .. 1 -> (for d in 0 .. 1 -> (((8 ||| (m * 4)) &&& 8) = 8) && (
 // BAREWire Binary Witness Descriptor Codec (Magic: "FJSW" = 0x57534A46)
 // ---------------------------------------------------------------------------
 
-let [<Literal>] JSIR_WITNESS_MAGIC   = 0x57534A46   // LE bytes: 'F' 'J' 'S' 'W'
-let [<Literal>] JSIR_WITNESS_VERSION = 1
+let literal JSIR_WITNESS_MAGIC   = 0x57534A46   // LE bytes: 'F' 'J' 'S' 'W'
+let literal JSIR_WITNESS_VERSION = 1
 
 /// Single decoded/encoded JSIR boundary witness record.
 type JsirWitness = {
