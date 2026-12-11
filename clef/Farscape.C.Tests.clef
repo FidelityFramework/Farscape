@@ -301,7 +301,7 @@ let main (argv: string array) : int =
     match buildAndEmit ovMixed (Array.zeroCreate 0) unionArr with
     | Error e -> checkTest st false $"Synthetic AbiUnion failed: {e}"
     | Ok gen ->
-        checkTest st (strContains gen.ClefSource "[<AbiUnion(Size = 8, Align = 8)>]") "Synthetic AbiUnion emits AbiUnion and round-trips BAREWire"
+        checkTest st (strContains gen.ClefSource "AbiUnion(Size = 8, Align = 8)" && strContains gen.ClefSource "struct(layout = Sequential)") "Synthetic AbiUnion emits RFC 0008 sequential layout & AbiUnion metadata and round-trips BAREWire"
 
     // Full offline synthesis: handles, Fixed slot, Callback, BorrowedFrom + Companion + InvalidatedBy, CountedBy + require, keyword sanitization, BAREWire corruption detection
     let synthFns : string array = Array.zeroCreate 7
@@ -336,7 +336,7 @@ let main (argv: string array) : int =
     | Ok gen ->
         checkTest st (gen.FunctionCount = 7 && gen.Store.CallbackCount = 1) "Full synthesis built 7 externs & 1 callback signature"
         checkTest st (strContains gen.ClefSource "match_: int" && strContains gen.ClefSource "end_: int" && strContains gen.ClefSource "mutable_: int") "Clef keyword parameter names sanitized with trailing underscore"
-        checkTest st (strContains gen.ClefSource "[<Fixed(4, OpaqueHandle, 0)>]" && strContains gen.ClefSource "Companion = \"sqlite3_column_bytes\"") "Emitted Fixed sentinel & BorrowedFrom Companion attributes"
+        checkTest st (strContains gen.ClefSource "Fixed(4, OpaqueHandle, 0)" && strContains gen.ClefSource "Companion = \"sqlite3_column_bytes\"" && not (strContains gen.ClefSource "type CHandle<'T>")) "Emitted RFC 0008 Fixed/BorrowedFrom metadata and uses built-in CHandle<'T>"
         checkTest st (strContains gen.ClefSource "ppDb: outref<option<CHandle<SqliteDb>> array>") "Writable SQLite handle slot emits outref"
         // Verify BAREWire corruption detection: truncated stream and trailing byte both fail
         let trunc : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length - 1)

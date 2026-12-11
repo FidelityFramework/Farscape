@@ -584,13 +584,13 @@ let buildAndEmit
     let bodyBuf : int array = Array.zeroCreate (16384 + fnOrder.Length * 1024 + measuredStructs.Length * 512)
     let bodyPos : int array = Array.zeroCreate 1
 
-    // Emit ABI structs/unions
+    // Emit ABI structs/unions using RFC 0008 layout modifiers (`struct(layout = Sequential)`)
     let mutable smi = 0
     while smi < measuredStructs.Length && buildErr.Length = 0 do
         let ms = measuredStructs.[smi]
-        let sAttr = if ms.IsUnion then "AbiUnion" else "AbiStruct"
-        fdEmitStr bodyBuf bodyPos $"[<{sAttr}(Size = {ms.Size}, Align = {ms.Align})>]\n"
-        fdEmitStr bodyBuf bodyPos $"type {ms.ClefName} = {{\n"
+        let sKind = if ms.IsUnion then "AbiUnion" else "AbiStruct"
+        fdEmitStr bodyBuf bodyPos $"/// @farscape-abi {sKind}(Size = {ms.Size}, Align = {ms.Align})\n"
+        fdEmitStr bodyBuf bodyPos $"type {ms.ClefName} : struct(layout = Sequential) = {{\n"
         let mutable fi = 0
         while fi < ms.Fields.Length do
             let mf = ms.Fields.[fi]
@@ -929,14 +929,14 @@ let buildAndEmit
                             let mutable fsi = 0
                             while fsi < ov.FixedSlots.Length do
                                 let fs = ov.FixedSlots.[fsi]
-                                fdEmitStr bodyBuf bodyPos $"[<Fixed({fs.CSlot}, {fs.Carrier}, {fs.Value})>]\n"
+                                fdEmitStr bodyBuf bodyPos $"/// @farscape-meta Fixed({fs.CSlot}, {fs.Carrier}, {fs.Value})\n"
                                 fsi <- fsi + 1
                             if ov.RetNullTerminated && ov.BorrowedFromOwner.Length = 0 then
                                 fdEmitStr bodyBuf bodyPos "[<NullTerminated>]\n"
                             if ov.OwnedReturnRelease.Length > 0 then
-                                fdEmitStr bodyBuf bodyPos $"[<OwnedReturn(\"{ov.OwnedReturnRelease}\")>]\n"
+                                fdEmitStr bodyBuf bodyPos $"/// @farscape-meta OwnedReturn(\"{ov.OwnedReturnRelease}\")\n"
                             if ov.BorrowedFromOwner.Length > 0 then
-                                fdEmitStr bodyBuf bodyPos $"[<BorrowedFrom(\"{ov.BorrowedFromOwner}\""
+                                fdEmitStr bodyBuf bodyPos $"/// @farscape-meta BorrowedFrom(\"{ov.BorrowedFromOwner}\""
                                 if ov.CompanionFn.Length > 0 then
                                     fdEmitStr bodyBuf bodyPos $", Companion = \"{ov.CompanionFn}\""
                                     if ov.CompanionArgs.Length > 0 then
@@ -957,9 +957,9 @@ let buildAndEmit
                                         fdEmitStr bodyBuf bodyPos ov.InvalidatedBy.[ivi]
                                         ivi <- ivi + 1
                                     fdEmitByte bodyBuf bodyPos 34
-                                fdEmitStr bodyBuf bodyPos ")>]\n"
+                                fdEmitStr bodyBuf bodyPos ")\n"
                             if ov.DuringCall then
-                                fdEmitStr bodyBuf bodyPos "[<DuringCall>]\n"
+                                fdEmitStr bodyBuf bodyPos "/// @farscape-meta DuringCall\n"
 
                         fdEmitStr bodyBuf bodyPos $"val {clefName} "
                         if clefOrd = 0 then
@@ -1117,17 +1117,8 @@ let buildAndEmit
                     if overlay.OpenModules.Length > 0 then fdEmitByte hdrBuf hdrPos 10
 
                     if overlay.EmitHandles then
-                        let mutable emittedCarrier = false
-                        if strContains bodyStr "CHandle<" then
-                            fdEmitStr hdrBuf hdrPos "type CHandle<'T> = | CHandle\n"
-                            emittedCarrier <- true
-                        if strContains bodyStr "FnPtr<" then
-                            fdEmitStr hdrBuf hdrPos "type FnPtr<'F> = | FnPtr\n"
-                            emittedCarrier <- true
-                        if strContains bodyStr "ReadOnlyView<" then
-                            fdEmitStr hdrBuf hdrPos "type ReadOnlyView<'T> = | ReadOnlyView\n"
-                            emittedCarrier <- true
-                        if emittedCarrier then fdEmitByte hdrBuf hdrPos 10
+                        // `CHandle<'T>`, `FnPtr<'F>`, and `ReadOnlyView<'T>` are built-in first-class Clef types (BUG-087);
+                        // emit only user-defined opaque handle tag types here.
                         let mutable hi2 = 0
                         while hi2 < overlay.OpaqueHandles.Length do
                             let h = overlay.OpaqueHandles.[hi2].ClefHandleName
