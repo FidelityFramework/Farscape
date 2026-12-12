@@ -1,0 +1,1011 @@
+module Farscape.OpenApi.Tests
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+open Farscape.OpenApi.Ingest
+open Farscape.OpenApi.Overlay
+open Farscape.OpenApi.Normalize
+open Farscape.OpenApi.Emit
+
+// =========================================================================
+// Pure-NTU Clef Verification Suite for Farscape.OpenApi (Farscape #238)
+// Zero filesystem I/O (runs strictly on pure in-memory byte buffers).
+// =========================================================================
+
+let assertTrue (counts: int array) (label: string) (cond: bool) (detail: string) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+        Console.writeln $"  PASS: {label}"
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.ewriteln $"  FAIL: {label} -- {detail}"
+
+let strToBuf (s: string) : RawBuffer =
+    { Bytes = fdStrToBytes s; Len = s.Length }
+
+let makePinned (path: string) (content: string) : PinnedFileRef =
+    { Path = path; Sha256 = sha256HexStr content }
+
+let copyBytes (src: int array) : int array =
+    let dst : int array = Array.zeroCreate src.Length
+    let mutable i = 0
+    while i < src.Length do dst.[i] <- src.[i]; i <- i + 1
+    dst
+
+// -------------------------------------------------------------------------
+// Fixture Builder: Self-Contained Valid OpenAPI 3.0.3 Spec Exercising Every Feature
+// - Self-referential & mutually recursive schemas (`Node` <-> `Edge` & `Node.parent`)
+// - Wire-disjoint tag union (`EventUnion`: kind="click" vs kind="view")
+// - Wire-disjoint kind union (`ScalarUnion`: string vs integer vs boolean)
+// - Ambiguous composed union (`AmbigUnion`: listed in preserve-json-schemas.json)
+// - Conflicting `allOf` on 4XX response fixed by test-guarded RFC 6902 overlay
+// - 4 auth realms (ApiToken, PagesUploadJwt, WorkersAssetsJwt, R2SigV4)
+// - Status classes (200, 204, 4XX, 5XX, default), pagination (None, Page, Cursor)
+// - Metadata (`x-forge-hidden`, `x-forge-require-confirmation`, `x-sensitive`,
+//   `x-cfPermissionsRequired`, `x-api-token-group`)
+// - Lifecycle accounting (4 eligible + 1 retired + 1 internal = 6 total)
+// -------------------------------------------------------------------------
+
+let baseSpecJson : string =
+    let b = oaBufCreate 4096
+    oaBufPushStr b "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"SyntheticCF\",\"version\":\"1.0.0\"},\"components\":{"
+    oaBufPushStr b "\"securitySchemes\":{\"api_token\":{\"type\":\"http\",\"scheme\":\"bearer\"},\"r2_sigv4\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"Authorization\"}},"
+    oaBufPushStr b "\"schemas\":{"
+    oaBufPushStr b "\"Node\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"parent\":{\"$ref\":\"#/components/schemas/Node\"},\"edge\":{\"$ref\":\"#/components/schemas/MutualEdge\"}}},"
+    oaBufPushStr b "\"MutualEdge\":{\"type\":\"object\",\"properties\":{\"target\":{\"$ref\":\"#/components/schemas/Node\"}}},"
+    oaBufPushStr b "\"ClickEvent\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"click\"]},\"x\":{\"type\":\"integer\"}}},"
+    oaBufPushStr b "\"ViewEvent\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"view\"]},\"url\":{\"type\":\"string\"}}},"
+    oaBufPushStr b "\"EventUnion\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/ClickEvent\"},{\"$ref\":\"#/components/schemas/ViewEvent\"}]},"
+    oaBufPushStr b "\"ScalarUnion\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"},{\"type\":\"boolean\"}]},"
+    oaBufPushStr b "\"AmbigA\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"}}},"
+    oaBufPushStr b "\"AmbigB\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"extra\":{\"type\":\"integer\"}}},"
+    oaBufPushStr b "\"AmbigUnion\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/AmbigA\"},{\"$ref\":\"#/components/schemas/AmbigB\"}]},"
+    oaBufPushStr b "\"SuccessEnv\":{\"type\":\"object\",\"properties\":{\"success\":{\"type\":\"boolean\",\"enum\":[true]},\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},"
+    oaBufPushStr b "\"FailureEnv\":{\"type\":\"object\",\"properties\":{\"success\":{\"type\":\"boolean\",\"enum\":[false]},\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},"
+    oaBufPushStr b "\"DbItem\":{\"type\":\"object\",\"properties\":{\"uuid\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}}},"
+    oaBufPushStr b "\"ListDbResp\":{\"allOf\":[{\"$ref\":\"#/components/schemas/SuccessEnv\"},{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/DbItem\"}}}}]}"
+    oaBufPushStr b "}},\"paths\":{"
+    oaBufPushStr b "\"/accounts/{account_id}/d1/database\":{\"get\":{"
+    oaBufPushStr b "\"operationId\":\"d1-list-databases\",\"summary\":\"List D1 databases\",\"tags\":[\"D1\",\"StorageTag\"],"
+    oaBufPushStr b "\"x-fern-sdk-group-name\":\"d1\",\"x-fern-sdk-method-name\":\"list\","
+    oaBufPushStr b "\"x-cfPermissionsRequired\":{\"enum\":[\"#d1:read\"]},\"x-api-token-group\":[\"D1 Read\"],"
+    oaBufPushStr b "\"security\":[{\"api_token\":[]}],"
+    oaBufPushStr b "\"parameters\":["
+    oaBufPushStr b "{\"name\":\"account_id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}},"
+    oaBufPushStr b "{\"name\":\"page\",\"in\":\"query\",\"schema\":{\"type\":\"integer\"}},"
+    oaBufPushStr b "{\"name\":\"per_page\",\"in\":\"query\",\"schema\":{\"type\":\"integer\"}},"
+    oaBufPushStr b "{\"name\":\"secret_hdr\",\"in\":\"header\",\"x-sensitive\":true,\"schema\":{\"type\":\"string\"}}],"
+    oaBufPushStr b "\"responses\":{"
+    oaBufPushStr b "\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/ListDbResp\"}}}},"
+    oaBufPushStr b "\"4XX\":{\"description\":\"err\",\"content\":{\"application/json\":{\"schema\":{\"allOf\":[{\"$ref\":\"#/components/schemas/ListDbResp\"},{\"$ref\":\"#/components/schemas/FailureEnv\"}]}}}},"
+    oaBufPushStr b "\"default\":{\"description\":\"def\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/FailureEnv\"}}}}"
+    oaBufPushStr b "}}},"
+    oaBufPushStr b "\"/pages/assets/upload\":{\"post\":{"
+    oaBufPushStr b "\"operationId\":\"pages-assets-upload\",\"summary\":\"Upload Pages assets\","
+    oaBufPushStr b "\"x-fern-sdk-group-name\":\"pages\",\"x-fern-sdk-method-name\":\"upload\","
+    oaBufPushStr b "\"x-forge-hidden\":true,\"x-forge-require-confirmation\":\"Upload assets now?\","
+    oaBufPushStr b "\"security\":[{\"pages_upload_token\":[]}],"
+    oaBufPushStr b "\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/AmbigUnion\"}}}},"
+    oaBufPushStr b "\"responses\":{"
+    oaBufPushStr b "\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/SuccessEnv\"}}}},"
+    oaBufPushStr b "\"5XX\":{\"description\":\"err\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/FailureEnv\"}}}}"
+    oaBufPushStr b "}}},"
+    oaBufPushStr b "\"/accounts/{account_id}/workers/assets/upload\":{\"post\":{"
+    oaBufPushStr b "\"operationId\":\"worker-assets-upload\",\"summary\":\"Upload Worker assets\","
+    oaBufPushStr b "\"x-fern-sdk-group-name\":\"workers\",\"x-fern-sdk-method-name\":\"upload\","
+    oaBufPushStr b "\"security\":[{\"assets_jwt\":[]}],"
+    oaBufPushStr b "\"parameters\":[{\"name\":\"cursor\",\"in\":\"query\",\"schema\":{\"type\":\"string\"}}],"
+    oaBufPushStr b "\"responses\":{\"204\":{\"description\":\"no content\"}}}},"
+    oaBufPushStr b "\"/r2/object\":{\"put\":{\"operationId\":\"r2-put-object\",\"summary\":\"Put R2 object\",\"security\":[{\"r2_sigv4\":[]}],\"responses\":{\"200\":{\"description\":\"ok\"}}}},"
+    oaBufPushStr b "\"/retired/op\":{\"get\":{\"operationId\":\"old-retired-op\",\"responses\":{\"200\":{\"description\":\"ok\"}}}},"
+    oaBufPushStr b "\"/internal/submit\":{\"post\":{\"operationId\":\"postInternalSubmit\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}"
+    oaBufPushStr b "}}"
+    fdSliceToStr b.Data 0 b.Len
+
+let baseOverlay1 : string =
+    "[" +
+    "{\"op\":\"add\",\"path\":\"/components/securitySchemes/pages_upload_token\",\"value\":{\"type\":\"http\",\"scheme\":\"bearer\"}}," +
+    "{\"op\":\"add\",\"path\":\"/components/securitySchemes/assets_jwt\",\"value\":{\"type\":\"http\",\"scheme\":\"bearer\"}}" +
+    "]"
+
+let baseOverlay2 : string =
+    "[" +
+    "{\"op\":\"test\",\"path\":\"/paths/~1accounts~1{account_id}~1d1~1database/get/responses/4XX/content/application~1json/schema\",\"value\":{\"allOf\":[{\"$ref\":\"#/components/schemas/ListDbResp\"},{\"$ref\":\"#/components/schemas/FailureEnv\"}]}}," +
+    "{\"op\":\"replace\",\"path\":\"/paths/~1accounts~1{account_id}~1d1~1database/get/responses/4XX/content/application~1json/schema\",\"value\":{\"$ref\":\"#/components/schemas/FailureEnv\"}}" +
+    "]"
+
+let baseLifecycle : string =
+    "{\"schemaVersion\":1,\"operations\":[" +
+    "{\"method\":\"get\",\"path\":\"/retired/op\",\"disposition\":\"exclude-retired\"}," +
+    "{\"method\":\"post\",\"path\":\"/internal/submit\",\"disposition\":\"exclude-internal\"}" +
+    "]}"
+
+let baseTaxonomy : string =
+    "{\"schemaVersion\":1,\"rules\":[" +
+    "{\"match\":\"prefix\",\"path\":\"/accounts/{account_id}/d1\",\"family\":\"d1\"}," +
+    "{\"match\":\"prefix\",\"path\":\"/pages\",\"family\":\"pages\"}," +
+    "{\"match\":\"prefix\",\"path\":\"/accounts/{account_id}/workers\",\"family\":\"workers\"}," +
+    "{\"match\":\"exact\",\"path\":\"/r2/object\",\"family\":\"r2\"}" +
+    "]}"
+
+let basePreserve : string =
+    "{\"schemaVersion\":1,\"schemaIds\":[\"AmbigUnion\"]}"
+
+let buildBundle (spec: string) (lc: string) (tax: string) (pres: string) (ovs: string array) (projs: ProjectionSpec array) (expOps: int) : OpenApiInputBundle =
+    let ovRefs : PinnedFileRef array = Array.create ovs.Length { Path = ""; Sha256 = "" }
+    let ovBufs : RawBuffer array = Array.create ovs.Length { Bytes = Array.zeroCreate 0; Len = 0 }
+    let mutable i = 0
+    while i < ovs.Length do
+        ovRefs.[i] <- makePinned $"ov{i}.json" ovs.[i]
+        ovBufs.[i] <- strToBuf ovs.[i]
+        i <- i + 1
+    let manifest : OpenApiManifest = {
+        SpecName = "synthetic"
+        SpecSource = "spec.json"
+        SpecSha256 = sha256HexStr spec
+        ExpectedOperations = expOps
+        Lifecycle = makePinned "lifecycle.json" lc
+        TaxonomyOverride = makePinned "taxonomy.json" tax
+        PreserveJsonSchemas = makePinned "preserve.json" pres
+        Overlays = ovRefs
+        Projections = projs
+    }
+    {
+        Manifest = manifest
+        SpecBuf = strToBuf spec
+        LifecycleBuf = strToBuf lc
+        TaxonomyBuf = strToBuf tax
+        PreserveBuf = strToBuf pres
+        OverlayBufs = ovBufs
+        GeneratorBuildSha256 = sha256HexStr "test-generator-build-digest-v3"
+    }
+
+let testSha256AndSanitizer (counts: int array) : unit =
+    Console.writeln "[1] FIPS 180-4 SHA-256 KATs & Lossless Sanitizer"
+    assertTrue counts "sha256('')" (sha256HexStr "" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") (sha256HexStr "")
+    assertTrue counts "sha256('abc')" (sha256HexStr "abc" = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") (sha256HexStr "abc")
+    let m448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assertTrue counts "sha256(448-bit)" (sha256HexStr m448 = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") (sha256HexStr m448)
+    let s1 = oaSanitizeLossless "foo-bar$1"
+    let s2 = oaSanitizeLossless "foo_bar$1"
+    assertTrue counts "lossless sanitizer separates '-' and '_'" (s1 <> s2 && oaContainsSubstr s1 "_u002d_" && oaContainsSubstr s1 "_u0024_") $"s1={s1} s2={s2}"
+    let sDig = oaSanitizeLossless "404-err"
+    assertTrue counts "lossless sanitizer prefixes leading digit" (oaStartsWith sDig "_d404") sDig
+    assertTrue counts "clef ident sanitizer normalizes '-' and '_' to collide" (oaSanitizeClefIdent "foo-bar" = oaSanitizeClefIdent "foo_bar") "expected collision"
+
+let testManifestTomlParser (counts: int array) : unit =
+    Console.writeln "[2] Manifest .openapi.farscape.toml Parser"
+    let sh = sha256HexStr "x"
+    let toml =
+        "[spec]\nname = \"demo\"\nsource = \"spec.json\"\nsha256 = \"" + sh + "\"\nexpected_operations = 6\n\n" +
+        "[policy]\nlifecycle = { path = \"lc.json\", sha256 = \"" + sh + "\" }\n" +
+        "taxonomy_override = { path = \"tax.json\", sha256 = \"" + sh + "\" }\n" +
+        "preserve_json_schemas = { path = \"pres.json\", sha256 = \"" + sh + "\" }\n\n" +
+        "[[overlay]]\npath = \"ov1.json\"\nsha256 = \"" + sh + "\"\n\n" +
+        "[[projection]]\nname = \"DbSummary\"\noperation = \"d1-list-databases\"\nfields = [\"result[].uuid:string\", \"result[].name:string\"]\n"
+    let buf = fdStrToBytes toml
+    match parseOpenApiManifestBytes buf toml.Length with
+    | Error e -> assertTrue counts "valid manifest parses" false e
+    | Ok mf ->
+        assertTrue counts "manifest spec/overlays/projections parsed"
+            (mf.SpecName = "demo" && mf.ExpectedOperations = 6 && mf.Overlays.Length = 1 && mf.Projections.Length = 1 && mf.Projections.[0].Fields.Length = 2)
+            $"name={mf.SpecName} ovs={mf.Overlays.Length}"
+    // Reject bad digest length in manifest
+    let badToml = "[spec]\nname = \"demo\"\nsource = \"spec.json\"\nsha256 = \"deadbeef\"\n"
+    let bBuf = fdStrToBytes badToml
+    match parseOpenApiManifestBytes bBuf badToml.Length with
+    | Ok _ -> assertTrue counts "bad sha256 hex rejected in manifest" false "unexpected Ok"
+    | Error e -> assertTrue counts "bad sha256 hex rejected in manifest" (oaContainsSubstr e "64 hex") e
+
+let testSyntheticPositiveAndDeterminism (counts: int array) : int array =
+    Console.writeln "[3] Synthetic Positive Control (Recursive Schemas, Unions, Realms, Projections, Determinism)"
+    let projs : ProjectionSpec array = [
+        { Name = "D1DatabaseSummary"; OperationId = "d1-list-databases"; Fields = [ "result[].uuid:string"; "result[].name:string"; "result[].size:int" ] }
+    ]
+    let ovs : string array = [ baseOverlay1; baseOverlay2 ]
+    let b1 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs projs 6
+    let b2 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs projs 6
+    match oaCompileBundle b1, oaCompileBundle b2 with
+    | Ok c1, Ok c2 ->
+        let e1 = oaEmitAll c1
+        let e1Repeat = oaEmitAll c1 // Same OaCatalog emitted twice MUST NOT mutate Pool!
+        let e2 = oaEmitAll c2
+        assertTrue counts "lifecycle accounting 4+1+1=6" (c1.TotalOps = 6 && c1.EligibleOps = 4 && c1.RetiredOps = 1 && c1.InternalOps = 1) $"ops={c1.EligibleOps}/{c1.TotalOps}"
+        assertTrue counts "union classification (1 tag + 1 kind + 1 preserved)" (c1.WireDisjointTagCount = 1 && c1.WireDisjointKindCount = 1 && c1.PreservedUnionCount = 1 && c1.UncoveredUnionCount = 0) $"tag={c1.WireDisjointTagCount} kind={c1.WireDisjointKindCount} pres={c1.PreservedUnionCount}"
+        assertTrue counts "same-catalog re-encode byte-identical (zero pool mutation)" (e1.OpcatSha256 = e1Repeat.OpcatSha256 && e1.OpcatBytes.Length = e1Repeat.OpcatBytes.Length) $"{e1.OpcatSha256} vs {e1Repeat.OpcatSha256}"
+        assertTrue counts "byte-identical .opcat across two runs" (e1.OpcatSha256 = e2.OpcatSha256 && e1.OpcatBytes.Length = e2.OpcatBytes.Length) $"{e1.OpcatSha256} vs {e2.OpcatSha256}"
+        assertTrue counts "byte-identical Ops.clef across two runs" (e1.OpsClefSha256 = e2.OpsClefSha256 && oaContainsSubstr e1.OpsClefSource "projectD1DatabaseSummary") "Ops.clef mismatch"
+        assertTrue counts "byte-identical report.json across two runs" (e1.ReportSha256 = e2.ReportSha256 && oaContainsSubstr e1.ReportJson "\"status\": \"PASS\"") "report mismatch"
+        // Verify ZERO -1 edge targets on property & union-branch edges (while EDGE_ENUM_VALUE uses -1)
+        let mutable negEdges = 0
+        let mutable ei = 0
+        while ei < c1.Edges.Length do
+            let ek = c1.Edges.[ei].Kind
+            if (ek = EDGE_PROP || ek = EDGE_UNION_BRANCH) && c1.Edges.[ei].TargetSchemaId < 0 then
+                negEdges <- negEdges + 1
+            ei <- ei + 1
+        assertTrue counts "zero lost schema edges (0 prop/union edges with target -1)" (negEdges = 0) $"negEdges={negEdges}"
+        // Verify realms, pagination, envelope, flags, confirmation
+        let d1Idx =
+            let mutable f = -1
+            let mutable i = 0
+            while f < 0 && i < c1.Ops.Length do
+                if oaPoolGetStr c1.Pool c1.Ops.[i].OpIdOff c1.Ops.[i].OpIdLen = "d1-list-databases" then f <- i
+                i <- i + 1
+            f
+        let pagesIdx =
+            let mutable f = -1
+            let mutable i = 0
+            while f < 0 && i < c1.Ops.Length do
+                if oaPoolGetStr c1.Pool c1.Ops.[i].OpIdOff c1.Ops.[i].OpIdLen = "pages-assets-upload" then f <- i
+                i <- i + 1
+            f
+        let wrkIdx =
+            let mutable f = -1
+            let mutable i = 0
+            while f < 0 && i < c1.Ops.Length do
+                if oaPoolGetStr c1.Pool c1.Ops.[i].OpIdOff c1.Ops.[i].OpIdLen = "worker-assets-upload" then f <- i
+                i <- i + 1
+            f
+        let r2Idx =
+            let mutable f = -1
+            let mutable i = 0
+            while f < 0 && i < c1.Ops.Length do
+                if oaPoolGetStr c1.Pool c1.Ops.[i].OpIdOff c1.Ops.[i].OpIdLen = "r2-put-object" then f <- i
+                i <- i + 1
+            f
+        assertTrue counts "auth realms (ApiToken, PagesUploadJwt, WorkersAssetsJwt, R2SigV4)"
+            (d1Idx >= 0 && c1.Ops.[d1Idx].AuthRealm = REALM_API_TOKEN &&
+             pagesIdx >= 0 && c1.Ops.[pagesIdx].AuthRealm = REALM_PAGES_UPLOAD_JWT &&
+             wrkIdx >= 0 && c1.Ops.[wrkIdx].AuthRealm = REALM_WORKERS_ASSETS_JWT &&
+             r2Idx >= 0 && c1.Ops.[r2Idx].AuthRealm = REALM_R2_SIGV4)
+            "realm classification mismatch"
+        assertTrue counts "envelope & pagination (CloudflareEnvelope+Page, NoContent+Cursor)"
+            (c1.Ops.[d1Idx].EnvelopeClass = ENV_CLOUDFLARE && c1.Ops.[d1Idx].PaginationClass = PAG_PAGE &&
+             c1.Ops.[wrkIdx].EnvelopeClass = ENV_NO_CONTENT && c1.Ops.[wrkIdx].PaginationClass = PAG_CURSOR)
+            "envelope/pagination mismatch"
+        assertTrue counts "x-forge-hidden, x-forge-require-confirmation, body-only preserved union"
+            ((c1.Ops.[pagesIdx].Flags &&& OP_FLAG_HIDDEN) <> 0 &&
+             (c1.Ops.[pagesIdx].Flags &&& OP_FLAG_CONFIRM) <> 0 &&
+             c1.Ops.[pagesIdx].ReqBodyOnly)
+            "metadata flags mismatch"
+        // Validate .opcat reader + lookup + BM25 search + diff
+        match oaValidateOpcat e1.OpcatBytes e1.OpcatBytes.Length with
+        | Error (ec, em) ->
+            assertTrue counts ".opcat reader validates clean catalog" false $"err={ec}: {em}"
+            e1.OpcatBytes
+        | Ok view ->
+            let foundOp = oaLookupOpById view "d1-list-databases"
+            let bmHits = oaSearchBm25Token view "databases"
+            let tagHits = oaSearchBm25Token view "storagetag"
+            let diffStr = oaDiffOpcats view view
+            // Verify permissions & token-group persisted in SEC_OPS binary record
+            let d1RecOff = view.OpsOff + d1Idx * STRIDE_OP
+            let permStr = oaViewPoolStr view (oaReadU32At view.Bytes (d1RecOff + 96)) (oaReadU32At view.Bytes (d1RecOff + 100))
+            let tokStr  = oaViewPoolStr view (oaReadU32At view.Bytes (d1RecOff + 104)) (oaReadU32At view.Bytes (d1RecOff + 108))
+            assertTrue counts ".opcat reader lookup, BM25 (incl. tags), encoded permissions/tokenGroup & diff"
+                (foundOp = d1Idx && bmHits.Length >= 1 && tagHits.Length >= 1 && permStr = "#d1:read" && tokStr = "D1 Read" && oaContainsSubstr diffStr "added=0 removed=0 changed=0")
+                $"foundOp={foundOp} bmHits={bmHits.Length} tagHits={tagHits.Length} perm={permStr} tok={tokStr}"
+            e1.OpcatBytes
+    | Error e, _ ->
+        assertTrue counts "synthetic positive control compiled" false e
+        Array.zeroCreate 0
+    | _, Error e ->
+        assertTrue counts "synthetic positive control run 2 compiled" false e
+        Array.zeroCreate 0
+
+let testNegativeControls (counts: int array) : unit =
+    Console.writeln "[4] Exact-Reason Negative Controls (a)-(g) + Pin Mismatch + Lowercase 4xx"
+    let emptyProjs : ProjectionSpec array = Array.create 0 { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
+    let ovs : string array = [ baseOverlay1; baseOverlay2 ]
+
+        // (a) Dangling $ref -> fails naming the JSON Pointer
+    let specDangling =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{\"A\":{\"$ref\":\"#/components/schemas/DoesNotExist\"}}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"x\",\"x-fern-sdk-method-name\":\"get\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    let bA = buildBundle specDangling "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 1
+    match oaCompileBundle bA with
+    | Ok _ -> assertTrue counts "Neg (a) dangling $ref rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (a) dangling $ref rejected with pointer" (oaContainsSubstr e "Dangling $ref" && oaContainsSubstr e "/components/schemas/A/$ref") e
+
+    // (b) Conflicting allOf with overlay omitted -> fails naming operation/property
+    let ovsNoFix : string array = [ baseOverlay1 ]
+    let bB = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovsNoFix emptyProjs 6
+    match oaCompileBundle bB with
+    | Ok _ -> assertTrue counts "Neg (b) conflicting allOf rejected when overlay omitted" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (b) conflicting allOf rejected naming op & property" (oaContainsSubstr e "Conflicting allOf" && oaContainsSubstr e "success" && oaContainsSubstr e "4XX") e
+
+    // (c) Unlisted ambiguous oneOf/anyOf -> fails naming schema
+    let bC = buildBundle baseSpecJson baseLifecycle baseTaxonomy "{\"schemaIds\":[]}" ovs emptyProjs 6
+    match oaCompileBundle bC with
+    | Ok _ -> assertTrue counts "Neg (c) unlisted ambiguous union rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (c) unlisted ambiguous union rejected naming schema" (oaContainsSubstr e "AmbigUnion") e
+
+    // (d1) Overlay replace whose test precondition fails -> aborts before emission
+    let badTestOv =
+        "[{\"op\":\"test\",\"path\":\"/paths/~1accounts~1{account_id}~1d1~1database/get/responses/4XX/content/application~1json/schema\",\"value\":{\"type\":\"string\"}}," +
+        "{\"op\":\"replace\",\"path\":\"/paths/~1accounts~1{account_id}~1d1~1database/get/responses/4XX/content/application~1json/schema\",\"value\":{\"$ref\":\"#/components/schemas/FailureEnv\"}}]"
+    let bD1 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve [ baseOverlay1; badTestOv ] emptyProjs 6
+    match oaCompileBundle bD1 with
+    | Ok _ -> assertTrue counts "Neg (d1) failed overlay test guard rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (d1) failed overlay test guard rejected" (oaContainsSubstr e "test precondition mismatch") e
+
+    // (d2) Unguarded overlay replace without preceding test -> aborts
+    let unguardedOv =
+        "[{\"op\":\"replace\",\"path\":\"/paths/~1accounts~1{account_id}~1d1~1database/get/responses/4XX/content/application~1json/schema\",\"value\":{\"$ref\":\"#/components/schemas/FailureEnv\"}}]"
+    let bD2 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve [ baseOverlay1; unguardedOv ] emptyProjs 6
+    match oaCompileBundle bD2 with
+    | Ok _ -> assertTrue counts "Neg (d2) unguarded overlay replace rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (d2) unguarded overlay replace rejected" (oaContainsSubstr e "lacks immediately preceding matching 'test'") e
+
+    // (e1) Projection referencing nonexistent field -> fails naming field
+    let badProj1 : ProjectionSpec array = [ { Name = "BadProj"; OperationId = "d1-list-databases"; Fields = [ "result[].nonexistent_col:string" ] } ]
+    let bE1 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs badProj1 6
+    match oaCompileBundle bE1 with
+    | Ok _ -> assertTrue counts "Neg (e1) nonexistent projection field rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (e1) nonexistent projection field rejected naming field" (oaContainsSubstr e "nonexistent_col") e
+
+    // (e2) Projection referencing mistyped field (size is integer, declared bool) -> fails naming field
+    let badProj2 : ProjectionSpec array = [ { Name = "BadTypeProj"; OperationId = "d1-list-databases"; Fields = [ "result[].size:bool" ] } ]
+    let bE2 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs badProj2 6
+    match oaCompileBundle bE2 with
+    | Ok _ -> assertTrue counts "Neg (e2) mistyped projection field rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (e2) mistyped projection field rejected naming field" (oaContainsSubstr e "result[].size:bool" && oaContainsSubstr e "type mismatch") e
+
+    // (f1) Missing both x-fern-* and taxonomy_override -> fails naming op
+    let bF1 = buildBundle baseSpecJson baseLifecycle "{\"rules\":[]}" basePreserve ovs emptyProjs 6
+    match oaCompileBundle bF1 with
+    | Ok _ -> assertTrue counts "Neg (f1) missing taxonomy rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (f1) missing taxonomy rejected naming op" (oaContainsSubstr e "Missing taxonomy" && oaContainsSubstr e "r2-put-object") e
+
+    // (f2) Undeclared disagreement between x-fern-sdk-group-name and taxonomy_override -> fails naming op
+    let conflictTax =
+        "{\"rules\":[" +
+        "{\"match\":\"prefix\",\"path\":\"/accounts/{account_id}/d1\",\"family\":\"d1\",\"expectedSdkGroup\":\"wrong-group\"}," +
+        "{\"match\":\"prefix\",\"path\":\"/pages\",\"family\":\"pages\"}," +
+        "{\"match\":\"prefix\",\"path\":\"/accounts/{account_id}/workers\",\"family\":\"workers\"}," +
+        "{\"match\":\"exact\",\"path\":\"/r2/object\",\"family\":\"r2\"}" +
+        "]}"
+    let bF2 = buildBundle baseSpecJson baseLifecycle conflictTax basePreserve ovs emptyProjs 6
+    match oaCompileBundle bF2 with
+    | Ok _ -> assertTrue counts "Neg (f2) undeclared taxonomy disagreement rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (f2) undeclared taxonomy disagreement rejected naming op" (oaContainsSubstr e "disagreement" && oaContainsSubstr e "d1-list-databases") e
+
+    // (g) Post-sanitization identifier collision (`foo-bar` vs `foo_bar`) -> fails naming both
+    let specCollision =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{}},\"paths\":{" +
+        "\"/a\":{\"get\":{\"operationId\":\"foo-bar\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"a\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}," +
+        "\"/b\":{\"get\":{\"operationId\":\"foo_bar\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"b\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}" +
+        "}}"
+    let bG = buildBundle specCollision "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 2
+    match oaCompileBundle bG with
+    | Ok _ -> assertTrue counts "Neg (g) post-sanitization identifier collision rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (g) post-sanitization identifier collision rejected" (oaContainsSubstr e "collision" && oaContainsSubstr e "foo_bar") e
+
+    // (h) SHA-256 pin mismatch rejected fail-closed
+    let bH0 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs emptyProjs 6
+    let bH = { bH0 with Manifest = { bH0.Manifest with SpecSha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }
+    match oaCompileBundle bH with
+    | Ok _ -> assertTrue counts "Neg (h) SHA-256 pin mismatch rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (h) SHA-256 pin mismatch rejected" (oaContainsSubstr e "SHA-256 pin mismatch") e
+
+    // (i) Lowercase `4xx` status class rejected fail-closed
+    let specLower4xx =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{}},\"paths\":{" +
+        "\"/s\":{\"get\":{\"operationId\":\"spec-op\",\"x-fern-sdk-group-name\":\"s\",\"x-fern-sdk-method-name\":\"get\",\"responses\":{\"200\":{\"description\":\"ok\"},\"4xx\":{\"description\":\"bad\"}}}}" +
+        "}}"
+    let bI = buildBundle specLower4xx "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 1
+    match oaCompileBundle bI with
+    | Ok _ -> assertTrue counts "Neg (i) lowercase 4xx status class rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (i) lowercase 4xx status class rejected" (oaContainsSubstr e "lowercase") e
+
+    // (j) Optional (non-required) string-enum tag union MUST NOT pass as wire-disjoint
+    let specOptTag =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"OptA\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"a\"]}}}," +
+        "\"OptB\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"b\"]}}}," +
+        "\"OptUnion\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/OptA\"},{\"$ref\":\"#/components/schemas/OptB\"}]}" +
+        "}},\"paths\":{\"/o\":{\"get\":{\"operationId\":\"op-opt\",\"x-fern-sdk-group-name\":\"o\",\"x-fern-sdk-method-name\":\"get\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    let bJ = buildBundle specOptTag "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 1
+    match oaCompileBundle bJ with
+    | Ok _ -> assertTrue counts "Neg (j) optional-tag union rejected unless preserved" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (j) optional-tag union rejected naming OptUnion" (oaContainsSubstr e "OptUnion") e
+
+    // (k) Root unguarded replace (`path = ""`) rejected fail-closed!
+    let rootReplaceOv = "[{\"op\":\"replace\",\"path\":\"\",\"value\":{\"openapi\":\"3.0.3\",\"paths\":{}}}]"
+    let bK = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve [ rootReplaceOv ] emptyProjs 6
+    match oaCompileBundle bK with
+    | Ok _ -> assertTrue counts "Neg (k) unguarded root replace rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (k) unguarded root replace rejected" (oaContainsSubstr e "lacks immediately preceding matching 'test'") e
+
+    // (l) Unguarded `add` overwriting existing key rejected fail-closed!
+    let overwriteAddOv = "[{\"op\":\"add\",\"path\":\"/components/securitySchemes/api_token\",\"value\":{\"type\":\"http\",\"scheme\":\"basic\"}}]"
+    let bL = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve [ overwriteAddOv ] emptyProjs 6
+    match oaCompileBundle bL with
+    | Ok _ -> assertTrue counts "Neg (l) unguarded add overwrite rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (l) unguarded add overwrite rejected" (oaContainsSubstr e "silently overwrite") e
+
+    // (m) RFC 6902 §4.6 numeric equality (`1` == `1.0`) passes `test` guard
+    assertTrue counts "RFC 6902 §4.6 numeric equality (1 == 1.0 == 1e0, -0 == 0)"
+        (oaNumCanonEqual "1" "1.0" && oaNumCanonEqual "100" "1e2" && oaNumCanonEqual "-0.0" "0" && not (oaNumCanonEqual "1" "2"))
+        "numeric canon mismatch"
+
+    // (n) Branch-level allOf type conflict (`string` vs `integer`) & dangling $ref in path params & components.responses
+    let specAllOfTop =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{\"BadTop\":{\"allOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}}},\"paths\":{\"/t\":{\"get\":{\"operationId\":\"op-t\",\"x-fern-sdk-group-name\":\"t\",\"x-fern-sdk-method-name\":\"get\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    let bN1 = buildBundle specAllOfTop "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 1
+    match oaCompileBundle bN1 with
+    | Ok _ -> assertTrue counts "Neg (n1) branch-level allOf type conflict rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (n1) branch-level allOf type conflict rejected" (oaContainsSubstr e "Conflicting allOf branch types") e
+
+    let specPathParamRef =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{}},\"paths\":{\"/p\":{\"parameters\":[{\"$ref\":\"#/components/parameters/MissingParam\"}],\"get\":{\"operationId\":\"op-p\",\"x-fern-sdk-group-name\":\"p\",\"x-fern-sdk-method-name\":\"get\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    let bN2 = buildBundle specPathParamRef "{\"operations\":[]}" "{\"rules\":[]}" "{\"schemaIds\":[]}" (Array.create 0 "") emptyProjs 1
+    match oaCompileBundle bN2 with
+    | Ok _ -> assertTrue counts "Neg (n2) dangling path-level parameter $ref rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (n2) dangling path-level parameter $ref rejected" (oaContainsSubstr e "Dangling $ref") e
+
+    // (o) Projection duplicate field name collision + mixed array/scalar prefix rejected
+    let dupFieldProj : ProjectionSpec array = [ { Name = "DupFld"; OperationId = "d1-list-databases"; Fields = [ "result[].uuid:string"; "result[].uuid:string" ] } ]
+    let bO1 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs dupFieldProj 6
+    match oaCompileBundle bO1 with
+    | Ok _ -> assertTrue counts "Neg (o1) duplicate projection field name rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (o1) duplicate projection field name rejected" (oaContainsSubstr e "colliding field name") e
+
+    let mixedPrefProj : ProjectionSpec array = [ { Name = "MixedPref"; OperationId = "d1-list-databases"; Fields = [ "result[].uuid:string"; "success:bool" ] } ]
+    let bO2 = buildBundle baseSpecJson baseLifecycle baseTaxonomy basePreserve ovs mixedPrefProj 6
+    match oaCompileBundle bO2 with
+    | Ok _ -> assertTrue counts "Neg (o2) mixed array/scalar projection prefix rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Neg (o2) mixed array/scalar projection prefix rejected" (oaContainsSubstr e "array prefix") e
+
+let testOpcatReaderFaultInjection (counts: int array) (validOpcat: int array) : unit =
+    Console.writeln "[5] Fault-Injection Negative Controls on .opcat Binary Reader"
+    if validOpcat.Length < OPCAT_HEADER_TOTAL_BYTES then
+        assertTrue counts "valid .opcat available for fault injection" false "empty validOpcat"
+    else
+        // FI-1: Truncated file -> OA_ERR_OPCAT_TRUNCATED
+        match oaValidateOpcat validOpcat (validOpcat.Length - 17) with
+        | Ok _ -> assertTrue counts "FI-1 truncated .opcat rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-1 truncated .opcat -> OA_ERR_OPCAT_TRUNCATED" (ec = OA_ERR_OPCAT_TRUNCATED) $"ec={ec} {em}"
+
+        // FI-2: Overlapping section directory (make SEC_OPS offset overlap SEC_STRING_POOL by -4 bytes) -> OA_ERR_OPCAT_OVERLAP
+        let mOverlap = copyBytes validOpcat
+        let opsDirOff = OPCAT_HEADER_FIXED_BYTES + 1 * OPCAT_DIR_ENTRY_BYTES
+        let origOpsOff = oaReadU64At mOverlap (opsDirOff + 4)
+        let _ = oaWriteU64At mOverlap (opsDirOff + 4) (origOpsOff - 4)
+        match oaValidateOpcat mOverlap mOverlap.Length with
+        | Ok _ -> assertTrue counts "FI-2 overlapping section directory rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-2 overlapping section directory -> OA_ERR_OPCAT_OVERLAP" (ec = OA_ERR_OPCAT_OVERLAP) $"ec={ec} {em}"
+
+        // FI-3: Out-of-range schema-edge target ID -> OA_ERR_OPCAT_BAD_EDGE_TARGET
+        let mBadTarget = copyBytes validOpcat
+        let edgesDirOff = OPCAT_HEADER_FIXED_BYTES + 5 * OPCAT_DIR_ENTRY_BYTES
+        let edgesOff = oaReadU64At mBadTarget (edgesDirOff + 4)
+        let _ = oaWriteI32At mBadTarget (edgesOff + 16) 999999
+        match oaValidateOpcat mBadTarget mBadTarget.Length with
+        | Ok _ -> assertTrue counts "FI-3 out-of-range edge target rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-3 out-of-range edge target -> OA_ERR_OPCAT_BAD_EDGE_TARGET" (ec = OA_ERR_OPCAT_BAD_EDGE_TARGET) $"ec={ec} {em}"
+
+        // FI-4: Corrupt edge range on schema[0] -> OA_ERR_OPCAT_BAD_EDGE_RANGE
+        let mBadRange = copyBytes validOpcat
+        let schDirOff = OPCAT_HEADER_FIXED_BYTES + 4 * OPCAT_DIR_ENTRY_BYTES
+        let schOff = oaReadU64At mBadRange (schDirOff + 4)
+        let _ = oaWriteU32At mBadRange (schOff + 36) 999999
+        match oaValidateOpcat mBadRange mBadRange.Length with
+        | Ok _ -> assertTrue counts "FI-4 corrupt edge range rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-4 corrupt edge range -> OA_ERR_OPCAT_BAD_EDGE_RANGE" (ec = OA_ERR_OPCAT_BAD_EDGE_RANGE) $"ec={ec} {em}"
+
+        // FI-5: True 32-bit wraparound overflowing string-pool offset (0xFFFFFFFC + len=16) -> OA_ERR_OPCAT_BAD_STRING_OFFSET
+        let mBadStr = copyBytes validOpcat
+        let opsOff = oaReadU64At mBadStr (opsDirOff + 4)
+        let _ = oaWriteU32At mBadStr (opsOff + 8) 0xFFFFFFFC
+        let _ = oaWriteU32At mBadStr (opsOff + 12) 16
+        match oaValidateOpcat mBadStr mBadStr.Length with
+        | Ok _ -> assertTrue counts "FI-5 wraparound string-pool offset rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-5 wraparound string-pool offset (0xFFFFFFFC+16) -> OA_ERR_OPCAT_BAD_STRING_OFFSET" (ec = OA_ERR_OPCAT_BAD_STRING_OFFSET) $"ec={ec} {em}"
+
+        // FI-6: Bad magic -> OA_ERR_OPCAT_BAD_MAGIC
+        let mBadMagic = copyBytes validOpcat
+        mBadMagic.[0] <- 0xFF
+        match oaValidateOpcat mBadMagic mBadMagic.Length with
+        | Ok _ -> assertTrue counts "FI-6 bad magic rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-6 bad magic -> OA_ERR_OPCAT_BAD_MAGIC" (ec = OA_ERR_OPCAT_BAD_MAGIC) $"ec={ec} {em}"
+
+        // FI-7: Bad section directory stride -> OA_ERR_OPCAT_OOB_SECTION
+        let mBadStride = copyBytes validOpcat
+        let _ = oaWriteU32At mBadStride (opsDirOff + 24) 12
+        match oaValidateOpcat mBadStride mBadStride.Length with
+        | Ok _ -> assertTrue counts "FI-7 bad directory stride rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-7 bad directory stride -> OA_ERR_OPCAT_OOB_SECTION" (ec = OA_ERR_OPCAT_OOB_SECTION) $"ec={ec} {em}"
+
+        // FI-8: BM25 directory count disagrees with BM25 section header -> OA_ERR_OPCAT_BAD_BM25
+        let mBadBm25 = copyBytes validOpcat
+        let bmDirOff = OPCAT_HEADER_FIXED_BYTES + 6 * OPCAT_DIR_ENTRY_BYTES
+        let origBmCnt = oaReadU32At mBadBm25 (bmDirOff + 20)
+        let _ = oaWriteU32At mBadBm25 (bmDirOff + 20) (origBmCnt + 1)
+        match oaValidateOpcat mBadBm25 mBadBm25.Length with
+        | Ok _ -> assertTrue counts "FI-8 BM25 dir/header mismatch rejected" false "unexpected Ok"
+        | Error (ec, em) -> assertTrue counts "FI-8 BM25 dir/header mismatch -> OA_ERR_OPCAT_BAD_BM25" (ec = OA_ERR_OPCAT_BAD_BM25) $"ec={ec} {em}"
+
+        // FI-9: EDGE_PROP with targetSchemaId = -1 rejected -> OA_ERR_OPCAT_BAD_EDGE_TARGET
+        let mNegProp = copyBytes validOpcat
+        let edgesCnt = oaReadU32At mNegProp (edgesDirOff + 20)
+        let mutable propIdx = -1
+        let mutable ei = 0
+        while propIdx < 0 && ei < edgesCnt do
+            if oaReadU32At mNegProp (edgesOff + ei * STRIDE_EDGE) = EDGE_PROP then propIdx <- ei
+            ei <- ei + 1
+        assertTrue counts "FI-9 found EDGE_PROP in valid opcat" (propIdx >= 0) $"edgesCnt={edgesCnt}"
+        if propIdx >= 0 then
+            let _ = oaWriteI32At mNegProp (edgesOff + propIdx * STRIDE_EDGE + 16) (-1)
+            match oaValidateOpcat mNegProp mNegProp.Length with
+            | Ok _ -> assertTrue counts "FI-9 EDGE_PROP target=-1 rejected" false "unexpected Ok"
+            | Error (ec, em) -> assertTrue counts "FI-9 EDGE_PROP target=-1 -> OA_ERR_OPCAT_BAD_EDGE_TARGET" (ec = OA_ERR_OPCAT_BAD_EDGE_TARGET) $"ec={ec} {em}"
+
+let testCycle3HardeningControls (counts: int array) : unit =
+    Console.writeln "[6] Cycle 3 Soundness & Graph Completeness Controls"
+    let emptyLc = "{\"schemaVersion\":1,\"operations\":[]}"
+    let emptyTax = "{\"schemaVersion\":1,\"rules\":[]}"
+    let emptyPres = "{\"schemaVersion\":1,\"schemaIds\":[]}"
+    let noOvs : string array = Array.create 0 ""
+    let noProjs : ProjectionSpec array = Array.create 0 { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
+
+    // 1. Huge exponent numeric equality & exact-int predicate
+    assertTrue counts "Huge exponents 1e200000000 <> 1e300000000" (not (oaNumCanonEqual "1e200000000" "1e300000000")) "wrongly equated"
+    assertTrue counts "Huge exponents 1e200000000 == 10e199999999" (oaNumCanonEqual "1e200000000" "10e199999999") "should equate"
+    assertTrue counts "Exact int rejects 1.5 and accepts 2.0/1e5" (not (oaJsonNumIsExactInt "1.5") && oaJsonNumIsExactInt "2.0" && oaJsonNumIsExactInt "1e5") "int check failed"
+
+    // 2. Nullable-branch collision in tag-disjoint union MUST be rejected (not UNION_WIRE_DISJOINT_TAG!)
+    let nullTagSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"A\":{\"type\":\"object\",\"nullable\":true,\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"plain\"]}}}," +
+        "\"B\":{\"type\":\"object\",\"nullable\":true,\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"secret\"]}}}," +
+        "\"U\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/A\"},{\"$ref\":\"#/components/schemas/B\"}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle nullTagSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Nullable-branch tag union rejected when unpreserved" false "unexpected Ok"
+    | Error e -> assertTrue counts "Nullable-branch tag union rejected when unpreserved" (oaContainsSubstr e "Ambiguous/composed union") e
+
+    // 3. Top-level allOf disjoint enum conflict rejected
+    let topAllOfEnumSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"Bad\":{\"allOf\":[{\"type\":\"string\",\"enum\":[\"a\"]},{\"type\":\"string\",\"enum\":[\"b\"]}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle topAllOfEnumSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Top-level allOf disjoint enum rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Top-level allOf disjoint enum rejected" (oaContainsSubstr e "Conflicting allOf branch enum/const") e
+
+    // 4. Non-integer enum [1.5] rejected for :int projection
+    let badIntEnumSpec =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"n\":{\"enum\":[1.5]}}}}}}}}}}}"
+    let badIntProj : ProjectionSpec array = [ { Name = "BadInt"; OperationId = "op-x"; Fields = [ "n:int" ] } ]
+    match oaCompileBundle (buildBundle badIntEnumSpec emptyLc emptyTax emptyPres noOvs badIntProj 1) with
+    | Ok _ -> assertTrue counts "Projection :int rejects enum:[1.5]" false "unexpected Ok"
+    | Error e -> assertTrue counts "Projection :int rejects enum:[1.5]" (oaContainsSubstr e "schema type mismatch") e
+
+    // 5. Forge-only group/method without Fern AND without taxonomy_override rejected
+    let forgeOnlySpec =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-forge-group-name\":\"g\",\"x-forge-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle forgeOnlySpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Forge-only without Fern or taxonomy_override rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Forge-only without Fern or taxonomy_override rejected" (oaContainsSubstr e "Missing taxonomy") e
+
+    // 6. Doc-level security inheritance + op-over-path param override + sub-property $ref + merged allOf edges + EDGE_ENUM_VALUE + EDGE_FLAG_BINARY + inline param/req/resp schema IDs + real build digest
+    let richSpec =
+        "{\"openapi\":\"3.0.3\",\"security\":[{\"pages_upload_token\":[]}]," +
+        "\"components\":{\"securitySchemes\":{\"pages_upload_token\":{\"type\":\"http\",\"scheme\":\"bearer\"}}," +
+        "\"schemas\":{" +
+        "\"User\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}," +
+        "\"BaseEnv\":{\"type\":\"object\",\"required\":[\"success\"],\"properties\":{\"success\":{\"type\":\"boolean\"}}}," +
+        "\"SubEnv\":{\"allOf\":[{\"$ref\":\"#/components/schemas/BaseEnv\"},{\"type\":\"object\",\"properties\":{\"uid\":{\"$ref\":\"#/components/schemas/User/properties/id\"},\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"safe\"]},\"blob\":{\"type\":\"string\",\"format\":\"binary\"}}}]}" +
+        "}}," +
+        "\"paths\":{\"/u/{id}\":{" +
+        "\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}]," +
+        "\"post\":{\"operationId\":\"op-rich\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"x-sensitive\":true,\"schema\":{\"type\":\"string\"}}]," +
+        "\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}}," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}}}}}}"
+    let customDigest = sha256HexStr "custom-exe-binary-bytes"
+    let richBundle = { (buildBundle richSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with GeneratorBuildSha256 = customDigest }
+    match oaCompileBundle richBundle with
+    | Error e -> assertTrue counts "Rich inheritance & graph completeness compiles" false e
+    | Ok cat ->
+        let op0 = cat.Ops.[0]
+        assertTrue counts "Doc-level security inherited -> REALM_PAGES_UPLOAD_JWT" (op0.AuthRealm = REALM_PAGES_UPLOAD_JWT) $"realm={op0.AuthRealm}"
+        assertTrue counts "Op-level param overrides path-level param (x-sensitive=true, schema>=0)"
+            (op0.ParamCount = 2 && cat.Params.[0].Location = PARAM_PATH && cat.Params.[0].Sensitive && cat.Params.[0].SchemaId >= 0 && cat.Params.[1].Location = PARAM_BODY_MEDIA)
+            $"cnt={op0.ParamCount} sens={cat.Params.[0].Sensitive} sid={cat.Params.[0].SchemaId}"
+        assertTrue counts "Inline request & response schemas receive valid dense IDs (>= 0)"
+            (op0.ReqSchemaId >= 0 && op0.RespCount = 1 && cat.Responses.[0].SchemaId >= 0)
+            $"req={op0.ReqSchemaId} resp={cat.Responses.[0].SchemaId}"
+        // Find SubEnv schema and inspect merged allOf properties, binary flag, sub-property $ref target, and enum edges
+        let mutable subEnvIdx = -1
+        let mutable si = 0
+        while si < cat.Schemas.Length do
+            let sn = oaPoolGetStr cat.Pool cat.Schemas.[si].NameOff cat.Schemas.[si].NameLen
+            if sn = "SubEnv" then subEnvIdx <- si
+            si <- si + 1
+        assertTrue counts "SubEnv schema found" (subEnvIdx >= 0) "missing SubEnv"
+        if subEnvIdx >= 0 then
+            let se = cat.Schemas.[subEnvIdx]
+            let mutable hasSuccess = false
+            let mutable hasUidRef = false
+            let mutable hasBinaryBlob = false
+            let mutable modeTarget = -1
+            let mutable ei = se.EdgeStart
+            while ei < se.EdgeStart + se.EdgeCount do
+                let ed = cat.Edges.[ei]
+                if ed.Kind = EDGE_PROP then
+                    let pn = oaPoolGetStr cat.Pool ed.NameOff ed.NameLen
+                    if pn = "success" && (ed.Flags &&& EDGE_FLAG_REQUIRED) <> 0 && ed.TargetSchemaId >= 0 then hasSuccess <- true
+                    if pn = "uid" && ed.TargetSchemaId >= 0 then hasUidRef <- true
+                    if pn = "blob" && (ed.Flags &&& EDGE_FLAG_BINARY) <> 0 && ed.TargetSchemaId >= 0 then hasBinaryBlob <- true
+                    if pn = "mode" then modeTarget <- ed.TargetSchemaId
+                ei <- ei + 1
+            assertTrue counts "SubEnv materializes merged allOf prop 'success' (required)" hasSuccess "missing inherited success"
+            assertTrue counts "SubEnv resolves sub-property $ref 'uid' -> valid schemaId >= 0" hasUidRef "missing uid target"
+            assertTrue counts "SubEnv marks binary 'blob' with EDGE_FLAG_BINARY" hasBinaryBlob "missing binary flag"
+            let mutable enumCount = 0
+            if modeTarget >= 0 then
+                let ms = cat.Schemas.[modeTarget]
+                let mutable mei = ms.EdgeStart
+                while mei < ms.EdgeStart + ms.EdgeCount do
+                    if cat.Edges.[mei].Kind = EDGE_ENUM_VALUE then enumCount <- enumCount + 1
+                    mei <- mei + 1
+            assertTrue counts "SubEnv 'mode' schema emits 2 EDGE_ENUM_VALUE edges ('fast','safe')" (enumCount = 2) $"enumCount={enumCount}"
+        let em = oaEmitAll cat
+        assertTrue counts "Custom GeneratorBuildSha256 preserved in ReportJson & passes oaValidateOpcat"
+            (oaContainsSubstr em.ReportJson customDigest && (match oaValidateOpcat em.OpcatBytes em.OpcatBytes.Length with | Ok _ -> true | Error _ -> false))
+            "build digest or validate failed"
+
+let testCycle4DeepSoundnessControls (counts: int array) : unit =
+    Console.writeln "[7] Cycle 4 Recursive allOf, Strict Wire-Kind, Media Contracts & Overlay Hardening"
+    let emptyLc = "{\"schemaVersion\":1,\"operations\":[]}"
+    let emptyTax = "{\"schemaVersion\":1,\"rules\":[]}"
+    let emptyPres = "{\"schemaVersion\":1,\"schemaIds\":[]}"
+    let noOvs : string array = Array.create 0 ""
+    let noProjs : ProjectionSpec array = Array.create 0 { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
+
+    // 1. Recursive allOf property merge (CNAMERecord pattern: keeps BOTH inherited ipv4_only AND refined flatten_cname)
+    //    + InlineSchema_1 component name collision cannot redirect inline integer property
+    //    + Multipart encoding metadata=application/json + dual HTTP 200 media types (application/json + text/event-stream)
+    //    + SCHEMA_FLAG_NULLABLE preserved on union object branch
+    let deepPosSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"InlineSchema_1\":{\"type\":\"object\",\"properties\":{\"num\":{\"type\":\"integer\"}}}," +
+        "\"BaseSettings\":{\"type\":\"object\",\"properties\":{\"ipv4_only\":{\"type\":\"boolean\"},\"ipv6_only\":{\"type\":\"boolean\"}}}," +
+        "\"BaseRec\":{\"type\":\"object\",\"properties\":{\"settings\":{\"$ref\":\"#/components/schemas/BaseSettings\"}}}," +
+        "\"CnameRec\":{\"allOf\":[{\"$ref\":\"#/components/schemas/BaseRec\"},{\"type\":\"object\",\"properties\":{\"settings\":{\"type\":\"object\",\"properties\":{\"flatten_cname\":{\"type\":\"boolean\"}}}}}]}," +
+        "\"JsonVal\":{\"anyOf\":[{\"type\":\"object\",\"nullable\":true},{\"type\":\"string\"}]}" +
+        "}},\"paths\":{\"/wm\":{\"post\":{\"operationId\":\"op-wm\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"requestBody\":{\"content\":{\"multipart/form-data\":{\"encoding\":{\"metadata\":{\"contentType\":\"application/json\"}},\"schema\":{\"type\":\"object\",\"properties\":{\"metadata\":{\"type\":\"object\"},\"file\":{\"type\":\"string\",\"format\":\"binary\"}}}}}}," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{" +
+        "\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/CnameRec\"}}," +
+        "\"text/event-stream\":{\"schema\":{\"type\":\"string\"}}" +
+        "}}}}}}}"
+    match oaCompileBundle (buildBundle deepPosSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Error e -> assertTrue counts "Cycle 4 deep positive spec compiles" false e
+    | Ok cat ->
+        // Check CnameRec.settings has ALL THREE: ipv4_only, ipv6_only, flatten_cname
+        let mutable cnameIdx = -1
+        let mutable inl1Idx = -1
+        let mutable jsonValIdx = -1
+        let mutable si = 0
+        while si < cat.Schemas.Length do
+            let sn = oaPoolGetStr cat.Pool cat.Schemas.[si].NameOff cat.Schemas.[si].NameLen
+            if sn = "CnameRec" then cnameIdx <- si
+            elif sn = "InlineSchema_1" then inl1Idx <- si
+            elif sn = "JsonVal" then jsonValIdx <- si
+            si <- si + 1
+        let mutable settingsSid = -1
+        if cnameIdx >= 0 then
+            let cs = cat.Schemas.[cnameIdx]
+            let mutable ei = cs.EdgeStart
+            while ei < cs.EdgeStart + cs.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_PROP && oaPoolGetStr cat.Pool cat.Edges.[ei].NameOff cat.Edges.[ei].NameLen = "settings" then
+                    settingsSid <- cat.Edges.[ei].TargetSchemaId
+                ei <- ei + 1
+        let mutable hasIpv4 = false
+        let mutable hasIpv6 = false
+        let mutable hasFlat = false
+        if settingsSid >= 0 then
+            let ss = cat.Schemas.[settingsSid]
+            let mutable ei = ss.EdgeStart
+            while ei < ss.EdgeStart + ss.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_PROP then
+                    let pn = oaPoolGetStr cat.Pool cat.Edges.[ei].NameOff cat.Edges.[ei].NameLen
+                    if pn = "ipv4_only" then hasIpv4 <- true
+                    elif pn = "ipv6_only" then hasIpv6 <- true
+                    elif pn = "flatten_cname" then hasFlat <- true
+                ei <- ei + 1
+        assertTrue counts "Recursive allOf merge preserves inherited ipv4_only, ipv6_only + flatten_cname" (hasIpv4 && hasIpv6 && hasFlat) $"ipv4={hasIpv4} ipv6={hasIpv6} flat={hasFlat}"
+
+        // Check InlineSchema_1.num points to a SCHEMA_INTEGER (not redirected back to InlineSchema_1!)
+        let mutable numKind = -1
+        let mutable numSid = -1
+        if inl1Idx >= 0 then
+            let is1 = cat.Schemas.[inl1Idx]
+            let mutable ei = is1.EdgeStart
+            while ei < is1.EdgeStart + is1.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_PROP && oaPoolGetStr cat.Pool cat.Edges.[ei].NameOff cat.Edges.[ei].NameLen = "num" then
+                    numSid <- cat.Edges.[ei].TargetSchemaId
+                    if numSid >= 0 then numKind <- cat.Schemas.[numSid].Kind
+                ei <- ei + 1
+        assertTrue counts "Component named InlineSchema_1 does not redirect inline integer edge" (numSid <> inl1Idx && numKind = SCHEMA_INTEGER) $"inl1={inl1Idx} numSid={numSid} kind={numKind}"
+
+        // Check JsonVal nullable object branch carries SCHEMA_FLAG_NULLABLE
+        let mutable hasNullBranchFlag = false
+        if jsonValIdx >= 0 then
+            let jv = cat.Schemas.[jsonValIdx]
+            let mutable ei = jv.EdgeStart
+            while ei < jv.EdgeStart + jv.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_UNION_BRANCH then
+                    let t = cat.Edges.[ei].TargetSchemaId
+                    if t >= 0 && (cat.Schemas.[t].Flags &&& SCHEMA_FLAG_NULLABLE) <> 0 then hasNullBranchFlag <- true
+                ei <- ei + 1
+        assertTrue counts "Union nullable branch preserves SCHEMA_FLAG_NULLABLE" hasNullBranchFlag "missing SCHEMA_FLAG_NULLABLE"
+
+        // Check multipart encoding edge `metadata=application/json` on op-wm request schema
+        let reqSid = cat.Ops.[0].ReqSchemaId
+        let mutable hasMpEdge = false
+        if reqSid >= 0 then
+            let rs = cat.Schemas.[reqSid]
+            let mutable ei = rs.EdgeStart
+            while ei < rs.EdgeStart + rs.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_MULTIPART && oaPoolGetStr cat.Pool cat.Edges.[ei].NameOff cat.Edges.[ei].NameLen = "metadata=application/json" then
+                    hasMpEdge <- true
+                ei <- ei + 1
+        assertTrue counts "Multipart request preserves EDGE_MULTIPART 'metadata=application/json'" hasMpEdge $"reqSid={reqSid}"
+
+        // Check BOTH HTTP 200 media types (`application/json` and `text/event-stream`) preserved
+        let mutable hasJson200 = false
+        let mutable hasSse200 = false
+        let mutable ri = cat.Ops.[0].RespStart
+        while ri < cat.Ops.[0].RespStart + cat.Ops.[0].RespCount do
+            let m = oaPoolGetStr cat.Pool cat.Responses.[ri].MediaOff cat.Responses.[ri].MediaLen
+            if m = "application/json" then hasJson200 <- true
+            elif m = "text/event-stream" then hasSse200 <- true
+            ri <- ri + 1
+        assertTrue counts "HTTP 200 preserves both application/json and text/event-stream responses" (hasJson200 && hasSse200) $"json={hasJson200} sse={hasSse200}"
+
+    // 2. Nested allOf conflict (A.x: string vs B.x: integer inside shared property `result`) rejected!
+    let nestedAllOfConflict =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"A\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}," +
+        "\"B\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}," +
+        "\"Bad\":{\"allOf\":[{\"type\":\"object\",\"properties\":{\"result\":{\"$ref\":\"#/components/schemas/A\"}}},{\"type\":\"object\",\"properties\":{\"result\":{\"$ref\":\"#/components/schemas/B\"}}}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle nestedAllOfConflict emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Nested allOf conflict under shared property rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Nested allOf conflict under shared property rejected" (oaContainsSubstr e "Conflicting allOf" && oaContainsSubstr e "result") e
+
+    // 3. allOf combining type:string with enum:[1] rejected!
+    let typeVsEnumSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"Bad\":{\"allOf\":[{\"type\":\"string\"},{\"enum\":[1]}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle typeVsEnumSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "allOf type:string + enum:[1] rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "allOf type:string + enum:[1] rejected" (oaContainsSubstr e "Conflicting allOf type and enum") e
+
+    // 4. components.callbacks conflicting allOf rejected!
+    let cbConflictSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"callbacks\":{\"Hook\":{\"$request.body#/url\":{\"post\":{\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"allOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}}}}}}}}}}," +
+        "\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle cbConflictSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "components.callbacks conflicting allOf rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "components.callbacks conflicting allOf rejected" (oaContainsSubstr e "Conflicting allOf") e
+
+    // 5. Untyped `properties` union branch + `string` branch MUST NOT be classified UNION_WIRE_DISJOINT_KIND
+    let untypedPropUnion =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"U\":{\"oneOf\":[{\"properties\":{\"a\":{\"type\":\"string\"}}},{\"type\":\"string\"}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle untypedPropUnion emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Untyped properties union branch rejected as ambiguous (strict wire kind)" false "unexpected Ok"
+    | Error e -> assertTrue counts "Untyped properties union branch rejected as ambiguous (strict wire kind)" (oaContainsSubstr e "Ambiguous/composed union") e
+
+    // 6. Array-index 64-bit overflow rejected (never wraps to 0!) & RFC 6902 `copy` to fresh destination succeeds
+    let ovIdx = oaParseArrayIdx "18446744073709551616"
+    assertTrue counts "oaParseArrayIdx rejects 64-bit overflow 18446744073709551616" (ovIdx = -1) $"got={ovIdx}"
+    let copyOv : string array = [ "[{\"op\":\"copy\",\"from\":\"/components/schemas/A\",\"path\":\"/components/schemas/ACopy\"}]" ]
+    let copySpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{\"A\":{\"type\":\"string\"}}}," +
+        "\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle copySpec emptyLc emptyTax emptyPres copyOv noProjs 1) with
+    | Error e -> assertTrue counts "RFC 6902 copy to fresh destination succeeds" false e
+    | Ok cat ->
+        assertTrue counts "RFC 6902 copy to fresh destination creates ACopy schema" (cat.ComponentSchemaCount = 2) $"comp={cat.ComponentSchemaCount}"
+
+    // 7. Cycle 5: inherited allOf enums, multi-media requestBody (PARAM_BODY_MEDIA), page_token/x-fern-pagination cursor,
+    //    untyped tag-union rejected, integer+enum:[1.5] allOf rejected, dangling examples.$ref rejected
+    let c5PosSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"DaysBase\":{\"type\":\"integer\",\"enum\":[7,30,90]}," +
+        "\"DaysWrap\":{\"allOf\":[{\"$ref\":\"#/components/schemas/DaysBase\"}]}," +
+        "\"ActBase\":{\"type\":\"object\",\"properties\":{\"act\":{\"type\":\"string\"}}}," +
+        "\"Dmca\":{\"type\":\"object\",\"allOf\":[{\"$ref\":\"#/components/schemas/ActBase\"},{\"type\":\"object\",\"properties\":{\"act\":{\"type\":\"string\",\"enum\":[\"abuse_dmca\"]}}}]}" +
+        "}},\"paths\":{\"/q\":{\"post\":{\"operationId\":\"op-q\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"q\"," +
+        "\"x-fern-pagination\":{\"cursor\":\"$request.page_token\"}," +
+        "\"parameters\":[{\"name\":\"page_token\",\"in\":\"query\",\"schema\":{\"type\":\"string\"}}]," +
+        "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}},\"text/plain\":{\"schema\":{\"type\":\"string\"}}}}," +
+        "\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle c5PosSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Error e -> assertTrue counts "Cycle 5 positive spec compiles" false e
+    | Ok cat ->
+        assertTrue counts "page_token / x-fern-pagination.cursor -> PAG_CURSOR" (cat.Ops.[0].PaginationClass = PAG_CURSOR) $"pag={cat.Ops.[0].PaginationClass}"
+        let mutable hasJsonReq = false
+        let mutable hasPlainReq = false
+        let mutable pi = cat.Ops.[0].ParamStart
+        while pi < cat.Ops.[0].ParamStart + cat.Ops.[0].ParamCount do
+            let p = cat.Params.[pi]
+            if p.Location = PARAM_BODY_MEDIA then
+                let mt = oaPoolGetStr cat.Pool p.NameOff p.NameLen
+                if mt = "application/json" && p.SchemaId >= 0 then hasJsonReq <- true
+                elif mt = "text/plain" && p.SchemaId >= 0 then hasPlainReq <- true
+            pi <- pi + 1
+        assertTrue counts "Multi-media requestBody preserves both application/json and text/plain" (hasJsonReq && hasPlainReq) $"json={hasJsonReq} plain={hasPlainReq}"
+        let mutable daysEnumCnt = 0
+        let mutable dmcaHasEnum = false
+        let mutable si = 0
+        while si < cat.Schemas.Length do
+            let sn = oaPoolGetStr cat.Pool cat.Schemas.[si].NameOff cat.Schemas.[si].NameLen
+            if sn = "DaysWrap" then
+                let s = cat.Schemas.[si]
+                let mutable ei = s.EdgeStart
+                while ei < s.EdgeStart + s.EdgeCount do
+                    if cat.Edges.[ei].Kind = EDGE_ENUM_VALUE then daysEnumCnt <- daysEnumCnt + 1
+                    ei <- ei + 1
+            elif sn = "Dmca" then
+                let s = cat.Schemas.[si]
+                let mutable ei = s.EdgeStart
+                while ei < s.EdgeStart + s.EdgeCount do
+                    if cat.Edges.[ei].Kind = EDGE_PROP && oaPoolGetStr cat.Pool cat.Edges.[ei].NameOff cat.Edges.[ei].NameLen = "act" then
+                        let actS = cat.Schemas.[cat.Edges.[ei].TargetSchemaId]
+                        let mutable aei = actS.EdgeStart
+                        while aei < actS.EdgeStart + actS.EdgeCount do
+                            if cat.Edges.[aei].Kind = EDGE_ENUM_VALUE && oaPoolGetStr cat.Pool cat.Edges.[aei].NameOff cat.Edges.[aei].NameLen = "abuse_dmca" then
+                                dmcaHasEnum <- true
+                            aei <- aei + 1
+                    ei <- ei + 1
+            si <- si + 1
+        assertTrue counts "Inherited allOf enum on DaysWrap emits all 3 values" (daysEnumCnt = 3) $"daysEnumCnt={daysEnumCnt}"
+        assertTrue counts "Merged allOf property Dmca.act emits EDGE_ENUM_VALUE 'abuse_dmca'" dmcaHasEnum "missing abuse_dmca"
+
+    let untypedTagUnion =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"A\":{\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"a\"]}}}," +
+        "\"B\":{\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"b\"]}}}," +
+        "\"U\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/A\"},{\"$ref\":\"#/components/schemas/B\"}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle untypedTagUnion emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Tag union with untyped non-object branches rejected as ambiguous" false "unexpected Ok"
+    | Error e -> assertTrue counts "Tag union with untyped non-object branches rejected as ambiguous" (oaContainsSubstr e "Ambiguous/composed union") e
+
+    let intFracAllOf =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"Bad\":{\"allOf\":[{\"type\":\"integer\"},{\"enum\":[1.5]}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle intFracAllOf emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "allOf integer + enum:[1.5] rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "allOf integer + enum:[1.5] rejected" (oaContainsSubstr e "Conflicting allOf type and enum") e
+
+    let badExRef =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"examples\":{\"off\":{\"$ref\":\"#/components/examples/Missing\"}}}}}}}}}}"
+    match oaCompileBundle (buildBundle badExRef emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Dangling examples.off.$ref rejected with JSON pointer" false "unexpected Ok"
+    | Error e -> assertTrue counts "Dangling examples.off.$ref rejected with JSON pointer" (oaContainsSubstr e "Dangling $ref" && oaContainsSubstr e "/examples/off/$ref") e
+
+    // 8. Cycle 6: allOf-nested union + body-only propagation, explode:false -> QENC_CSV,
+    //    nested pointer $ref in allOf conflict, components.examples dangling $ref, impossible projection on string-typed schema
+    let c6PosSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"V1\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"a\"]}}}," +
+        "\"V2\":{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"b\"]}}}," +
+        "\"Wrapped\":{\"allOf\":[{\"oneOf\":[{\"$ref\":\"#/components/schemas/V1\"},{\"$ref\":\"#/components/schemas/V2\"}]},{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}]}" +
+        "}},\"paths\":{\"/w\":{\"post\":{\"operationId\":\"op-w\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"w\"," +
+        "\"parameters\":[{\"name\":\"fields\",\"in\":\"query\",\"explode\":false,\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},{\"name\":\"tags\",\"in\":\"query\",\"explode\":true,\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}]," +
+        "\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Wrapped\"}}}}," +
+        "\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle c6PosSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Error e -> assertTrue counts "Cycle 6 allOf-nested union & explode:false spec compiles" false e
+    | Ok cat ->
+        let mutable fieldsEnc = -1
+        let mutable tagsEnc = -1
+        let mutable pi = cat.Ops.[0].ParamStart
+        while pi < cat.Ops.[0].ParamStart + cat.Ops.[0].ParamCount do
+            let p = cat.Params.[pi]
+            if p.Location = PARAM_QUERY then
+                let pn = oaPoolGetStr cat.Pool p.NameOff p.NameLen
+                if pn = "fields" then fieldsEnc <- p.QueryEncoding
+                elif pn = "tags" then tagsEnc <- p.QueryEncoding
+            pi <- pi + 1
+        assertTrue counts "Query explode:false -> QENC_CSV, explode:true -> QENC_STANDARD" (fieldsEnc = QENC_CSV && tagsEnc = QENC_STANDARD) $"fields={fieldsEnc} tags={tagsEnc}"
+        let reqSid = cat.Ops.[0].ReqSchemaId
+        let mutable hasNestedUnionEdge = false
+        if reqSid >= 0 then
+            let rs = cat.Schemas.[reqSid]
+            let mutable ei = rs.EdgeStart
+            while ei < rs.EdgeStart + rs.EdgeCount do
+                if cat.Edges.[ei].Kind = EDGE_UNION_BRANCH && cat.Edges.[ei].TargetSchemaId >= 0 then
+                    let uS = cat.Schemas.[cat.Edges.[ei].TargetSchemaId]
+                    if uS.UnionClass = UNION_WIRE_DISJOINT_TAG then hasNestedUnionEdge <- true
+                ei <- ei + 1
+        assertTrue counts "Wrapped allOf-nested union emits EDGE_UNION_BRANCH to promoted union" hasNestedUnionEdge "missing nested union edge"
+
+    let nestedPtrAllOf =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"Env\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}," +
+        "\"Bad\":{\"allOf\":[{\"type\":\"integer\"},{\"$ref\":\"#/components/schemas/Env/properties/id\"}]}" +
+        "}},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    match oaCompileBundle (buildBundle nestedPtrAllOf emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "allOf conflict via multi-segment pointer $ref rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "allOf conflict via multi-segment pointer $ref rejected" (oaContainsSubstr e "Conflicting allOf") e
+
+    let badCompExRef =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"examples\":{\"E\":{\"$ref\":\"#/components/examples/Missing\"}}}," +
+        "\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"examples\":{\"e\":{\"$ref\":\"#/components/examples/E\"}}}}}}}}}}"
+    match oaCompileBundle (buildBundle badCompExRef emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Dangling components.examples.E.$ref rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Dangling components.examples.E.$ref rejected" (oaContainsSubstr e "Dangling $ref" && oaContainsSubstr e "/components/examples/E/$ref") e
+
+    let impossibleProjSpec =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"string\",\"properties\":{\"id\":{\"type\":\"integer\"}}}}}}}}}}}"
+    let impProj : ProjectionSpec array = [ { Name = "Imp"; OperationId = "op-x"; Fields = [ "id:int" ] } ]
+    match oaCompileBundle (buildBundle impossibleProjSpec emptyLc emptyTax emptyPres noOvs impProj 1) with
+    | Ok _ -> assertTrue counts "Impossible projection on string-typed schema with properties rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Impossible projection on string-typed schema with properties rejected" (oaContainsSubstr e "does not exist") e
+
+    // 9. Cycle 7: inline allOf-wrapped preserved union sets OP_FLAG_BODY_ONLY after post-Pass-6 drain,
+    //    same union rejected when unpreserved, and impossible allOf/array projections under string parent rejected
+    let inlinePresWrapSpec =
+        "{\"openapi\":\"3.0.3\",\"components\":{\"schemas\":{" +
+        "\"AmbA\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}," +
+        "\"AmbB\":{\"type\":\"object\",\"properties\":{\"y\":{\"type\":\"string\"}}}," +
+        "\"PresU\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/AmbA\"},{\"$ref\":\"#/components/schemas/AmbB\"}]}" +
+        "}},\"paths\":{\"/rule\":{\"post\":{\"operationId\":\"op-rule\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"r\"," +
+        "\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"allOf\":[{\"$ref\":\"#/components/schemas/PresU\"},{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}]}}}}," +
+        "\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    let presUOnly = "{\"schemaVersion\":1,\"schemaIds\":[\"PresU\"]}"
+    match oaCompileBundle (buildBundle inlinePresWrapSpec emptyLc emptyTax presUOnly noOvs noProjs 1) with
+    | Error e -> assertTrue counts "Inline allOf-wrapped preserved union compiles" false e
+    | Ok cat ->
+        assertTrue counts "Inline allOf-wrapped preserved union sets OP_FLAG_BODY_ONLY and ReqBodyOnly"
+            (cat.Ops.[0].ReqBodyOnly && (cat.Ops.[0].Flags &&& OP_FLAG_BODY_ONLY) <> 0)
+            $"bodyOnly={cat.Ops.[0].ReqBodyOnly} flags={cat.Ops.[0].Flags}"
+    match oaCompileBundle (buildBundle inlinePresWrapSpec emptyLc emptyTax emptyPres noOvs noProjs 1) with
+    | Ok _ -> assertTrue counts "Inline allOf-wrapped unpreserved union fails closed" false "unexpected Ok"
+    | Error e -> assertTrue counts "Inline allOf-wrapped unpreserved union fails closed" (oaContainsSubstr e "Ambiguous/composed union") e
+
+    let impossibleAllOfProjSpec =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"string\",\"allOf\":[{\"properties\":{\"id\":{\"type\":\"integer\"}}}]}}}}}}}}}"
+    match oaCompileBundle (buildBundle impossibleAllOfProjSpec emptyLc emptyTax emptyPres noOvs impProj 1) with
+    | Ok _ -> assertTrue counts "Impossible projection via allOf under type:string rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Impossible projection via allOf under type:string rejected" (oaContainsSubstr e "does not exist") e
+
+    let impossibleArrProjSpec =
+        "{\"openapi\":\"3.0.3\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"op-x\",\"x-fern-sdk-group-name\":\"g\",\"x-fern-sdk-method-name\":\"m\"," +
+        "\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"string\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}}}}}}}}}}}}"
+    let impArrProj : ProjectionSpec array = [ { Name = "ImpArr"; OperationId = "op-x"; Fields = [ "result[].id:int" ] } ]
+    match oaCompileBundle (buildBundle impossibleArrProjSpec emptyLc emptyTax emptyPres noOvs impArrProj 1) with
+    | Ok _ -> assertTrue counts "Impossible array projection on type:string with items rejected" false "unexpected Ok"
+    | Error e -> assertTrue counts "Impossible array projection on type:string with items rejected" (oaContainsSubstr e "expected array schema") e
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "=== Farscape.OpenApi Pure-Clef Verification Suite (#238) ==="
+    let counts : int array = Array.zeroCreate 2
+    testSha256AndSanitizer counts
+    testManifestTomlParser counts
+    let validOpcat = testSyntheticPositiveAndDeterminism counts
+    testNegativeControls counts
+    testOpcatReaderFaultInjection counts validOpcat
+    testCycle3HardeningControls counts
+    testCycle4DeepSoundnessControls counts
+    Console.writeln $"=== Summary: {counts.[0]} passed, {counts.[1]} failed ==="
+    if counts.[1] = 0 then 0 else 1

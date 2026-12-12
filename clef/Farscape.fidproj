@@ -20,6 +20,7 @@ Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 Clef.Arena = { path = "../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
 Composer.Hosting = { path = "../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
 Farscape.C = { path = "./Farscape.C.fidproj" }
+Farscape.OpenApi = { path = "./Farscape.OpenApi.fidproj" }
 
 [build]
 output = "Farscape"

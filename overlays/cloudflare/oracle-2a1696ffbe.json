@@ -1,0 +1,38 @@
+{
+  "status": "PASS",
+  "specName": "cloudflare",
+  "digests": {
+    "sourceSpecSha256": "90e7e602eea2e08726d305b58453c5127eae12886d6908c0fa697f9243af186e",
+    "effectiveSpecSha256": "7fcc33f7f2f17cc04e7f718c01ec8139268b9e9b56bbd6c57715434fd010402d",
+    "overlaysAggSha256": "3163d44e2996ee778c3cabfae0ca868ebcb704c4ad82664997504fd0c8dd6e63",
+    "lifecycleSha256": "d1d4857f93715627c643bc7a68352e9ad56441f4344696716bf6059369e3cacd",
+    "taxonomySha256": "d8537681a934f76335541de2f2ba02611a6b84a52f2c199f40fb8ca65b6a1dc8",
+    "preserveJsonSchemasSha256": "62da51c7fce02e62ea334081af0202a8f1ab9827b1d748cfcd9f0174673a9ed7",
+    "generatorBuildSha256": "7f75895ee54973a036f79c141d5eae7809c313d687088e6ebd814775518faa03",
+    "opcatSha256": "533b1dc5c47fa6c221f39f617702fe192ecfb4e77a14644eef6edce2445d3d9b",
+    "opsClefSha256": "ba977f1c73296951f36bd2e30d926220042cbd7d517a30ba5de5f0ed43cfd5cd",
+    "overlaySha256s": ["29696585d66a32b835caa9a7aef57391961efece5bdb5af793bf040d2e00e65a", "0718210a8f25a4dec86e9e5c7faf3a07c140dd71381bfda3f1656a0cb559882b"]
+  },
+  "operations": {
+    "source": 4013,
+    "eligible": 4003,
+    "retired": 8,
+    "internal": 2
+  },
+  "schemas": {
+    "component": 7319,
+    "inlineUnions": 806,
+    "total": 77381,
+    "edges": 106155
+  },
+  "unions": {
+    "wireDisjointTag": 132,
+    "wireDisjointKind": 269,
+    "wireDisjointTotal": 401,
+    "preservedJson": 541,
+    "uncovered": 0
+  },
+  "overlaysAppliedOps": 294,
+  "projectionsVerified": 10,
+  "opcatBytes": 11509448
+}

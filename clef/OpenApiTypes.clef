@@ -1,0 +1,1060 @@
+module Farscape.OpenApi.Types
+
+open Fidelity.Data.SpanScanner
+
+// =========================================================================
+// Pure-NTU Clef OpenAPI Frontend Types, Constants, Pure SHA-256 & Sanitizer
+// Authoritative specs:
+//   - Farscape Wiki: 12_OpenAPI_Binding_Generation (SHA 4b71ccdc)
+//   - Farscape #238 (and Owner Disposition #14205: cloudflare@2a1696ffbe)
+// Zero .NET, zero filesystem I/O, zero regexes, zero exceptions, zero fallbacks.
+// =========================================================================
+
+// -------------------------------------------------------------------------
+// .opcat Binary Catalog Magic, Version & Section Directory Tags
+// -------------------------------------------------------------------------
+
+// Magic "FOPC" little-endian = 0x43504F46
+let literal OPCAT_MAGIC_U32 = 0x43504F46
+let literal OPCAT_FORMAT_VERSION = 1
+let literal OPCAT_SECTION_COUNT = 7
+let literal OPCAT_HEADER_FIXED_BYTES = 280 // 4+4+8+4+4 + 7*32 + 8*4 = 280
+let literal OPCAT_DIR_ENTRY_BYTES = 28     // tag(4)+off(8)+len(8)+cnt(4)+stride(4)
+let literal OPCAT_HEADER_TOTAL_BYTES = 476 // 280 + 7*28 = 476
+
+let literal SEC_STRING_POOL = 1
+let literal SEC_OPS         = 2
+let literal SEC_PARAMS      = 3
+let literal SEC_RESPONSES   = 4
+let literal SEC_SCHEMAS     = 5
+let literal SEC_EDGES       = 6
+let literal SEC_BM25        = 7
+
+let literal STRIDE_OP       = 128
+let literal STRIDE_PARAM    = 40
+let literal STRIDE_RESPONSE = 28
+let literal STRIDE_SCHEMA   = 48
+let literal STRIDE_EDGE     = 20
+
+// -------------------------------------------------------------------------
+// Fail-Closed Error Codes (Distinct Codes for Reader & Compiler Controls)
+// -------------------------------------------------------------------------
+
+let literal OA_OK                            = 0
+let literal OA_ERR_TOML                      = -1001
+let literal OA_ERR_JSON                      = -1002
+let literal OA_ERR_DIGEST_MISMATCH           = -1003
+let literal OA_ERR_OVERLAY_POINTER           = -1004
+let literal OA_ERR_OVERLAY_TEST_FAILED       = -1005
+let literal OA_ERR_OVERLAY_UNGUARDED_REPLACE = -1006
+let literal OA_ERR_POLICY_ACCOUNTING         = -1007
+let literal OA_ERR_DANGLING_REF              = -1008
+let literal OA_ERR_ALLOF_CONFLICT            = -1009
+let literal OA_ERR_AMBIGUOUS_UNION           = -1010
+let literal OA_ERR_INVALID_STATUS            = -1011
+let literal OA_ERR_TAXONOMY_MISSING          = -1012
+let literal OA_ERR_TAXONOMY_CONFLICT         = -1013
+let literal OA_ERR_IDENT_COLLISION           = -1014
+let literal OA_ERR_PROJECTION_INVALID        = -1015
+let literal OA_ERR_OPCAT_TRUNCATED           = -1020
+let literal OA_ERR_OPCAT_BAD_MAGIC           = -1021
+let literal OA_ERR_OPCAT_OVERLAP             = -1022
+let literal OA_ERR_OPCAT_OOB_SECTION         = -1023
+let literal OA_ERR_OPCAT_BAD_STRING_OFFSET   = -1024
+let literal OA_ERR_OPCAT_BAD_EDGE_RANGE      = -1025
+let literal OA_ERR_OPCAT_BAD_EDGE_TARGET     = -1026
+let literal OA_ERR_OPCAT_BAD_BM25            = -1027
+
+// -------------------------------------------------------------------------
+// Domain Enumeration Tags (Compact Integers)
+// -------------------------------------------------------------------------
+
+let literal HTTP_GET     = 0
+let literal HTTP_POST    = 1
+let literal HTTP_PUT     = 2
+let literal HTTP_PATCH   = 3
+let literal HTTP_DELETE  = 4
+let literal HTTP_HEAD    = 5
+let literal HTTP_OPTIONS = 6
+let literal HTTP_TRACE   = 7
+
+let literal REALM_API_TOKEN          = 0
+let literal REALM_PAGES_UPLOAD_JWT   = 1
+let literal REALM_WORKERS_ASSETS_JWT = 2
+let literal REALM_R2_SIGV4           = 3
+
+let literal ENV_CLOUDFLARE = 0
+let literal ENV_RAW        = 1
+let literal ENV_STREAM     = 2
+let literal ENV_NO_CONTENT = 3
+
+let literal PAG_NONE   = 0
+let literal PAG_PAGE   = 1
+let literal PAG_CURSOR = 2
+
+let literal STATUS_EXACT   = 0
+let literal STATUS_1XX     = 1
+let literal STATUS_2XX     = 2
+let literal STATUS_3XX     = 3
+let literal STATUS_4XX     = 4
+let literal STATUS_5XX     = 5
+let literal STATUS_DEFAULT = 6
+
+let literal PARAM_PATH       = 0
+let literal PARAM_QUERY      = 1
+let literal PARAM_HEADER     = 2
+let literal PARAM_BODY_MEDIA = 3
+
+let literal QENC_STANDARD      = 0
+let literal QENC_JSON          = 1
+let literal QENC_DOTTED_REPEAT = 2
+let literal QENC_CSV           = 3
+
+let literal SCHEMA_ANY            = 0
+let literal SCHEMA_NULL           = 1
+let literal SCHEMA_BOOL           = 2
+let literal SCHEMA_INTEGER        = 3
+let literal SCHEMA_NUMBER         = 4
+let literal SCHEMA_STRING         = 5
+let literal SCHEMA_ARRAY          = 6
+let literal SCHEMA_OBJECT         = 7
+let literal SCHEMA_UNION_TAG      = 8
+let literal SCHEMA_UNION_KIND     = 9
+let literal SCHEMA_PRESERVED_JSON = 10
+
+let literal UNION_NONE              = 0
+let literal UNION_WIRE_DISJOINT_TAG = 1
+let literal UNION_WIRE_DISJOINT_KIND = 2
+let literal UNION_PRESERVED_JSON    = 3
+
+let literal EDGE_PROP         = 0
+let literal EDGE_UNION_BRANCH = 1
+let literal EDGE_ENUM_VALUE   = 2
+let literal EDGE_MULTIPART    = 3
+
+let literal OP_FLAG_HIDDEN       = 1
+let literal OP_FLAG_SKIP         = 2
+let literal OP_FLAG_CONFIRM      = 4
+let literal OP_FLAG_BODY_ONLY    = 8
+let literal OP_FLAG_MULTIPART    = 16
+let literal OP_FLAG_DEPRECATED   = 32
+
+let literal EDGE_FLAG_REQUIRED   = 1
+let literal EDGE_FLAG_SENSITIVE  = 2
+let literal EDGE_FLAG_BINARY     = 4
+
+let literal SCHEMA_FLAG_INLINE   = 1
+let literal SCHEMA_FLAG_BINARY   = 2
+let literal SCHEMA_FLAG_NULLABLE = 4
+
+let literal PROJ_TYPE_STRING = 0
+let literal PROJ_TYPE_INT    = 1
+let literal PROJ_TYPE_NUMBER = 2
+let literal PROJ_TYPE_BOOL   = 3
+let literal PROJ_TYPE_OBJECT = 4
+let literal PROJ_TYPE_ARRAY  = 5
+
+// Compile-time proof guards on binary layout & domain constants
+prove opcat_header_layout =
+    ensure (OPCAT_HEADER_FIXED_BYTES = 280 && OPCAT_DIR_ENTRY_BYTES = 28 && OPCAT_SECTION_COUNT = 7 && OPCAT_HEADER_TOTAL_BYTES = OPCAT_HEADER_FIXED_BYTES + OPCAT_SECTION_COUNT * OPCAT_DIR_ENTRY_BYTES)
+
+prove opcat_reader_error_codes_distinct =
+    ensure (OA_ERR_OPCAT_TRUNCATED <> OA_ERR_OPCAT_BAD_MAGIC && OA_ERR_OPCAT_TRUNCATED <> OA_ERR_OPCAT_OVERLAP && OA_ERR_OPCAT_OVERLAP <> OA_ERR_OPCAT_OOB_SECTION && OA_ERR_OPCAT_BAD_STRING_OFFSET <> OA_ERR_OPCAT_BAD_EDGE_RANGE && OA_ERR_OPCAT_BAD_EDGE_RANGE <> OA_ERR_OPCAT_BAD_EDGE_TARGET)
+
+prove opcat_realm_tags_compact =
+    ensure (REALM_API_TOKEN = 0 && REALM_PAGES_UPLOAD_JWT = 1 && REALM_WORKERS_ASSETS_JWT = 2 && REALM_R2_SIGV4 = 3)
+
+// -------------------------------------------------------------------------
+// Manifest & Input Buffer Records (Zero Filesystem I/O)
+// -------------------------------------------------------------------------
+
+type PinnedFileRef = {
+    Path: string
+    Sha256: string
+}
+
+type ProjectionSpec = {
+    Name: string
+    OperationId: string
+    Fields: string array
+}
+
+type OpenApiManifest = {
+    SpecName: string
+    SpecSource: string
+    SpecSha256: string
+    ExpectedOperations: int
+    Lifecycle: PinnedFileRef
+    TaxonomyOverride: PinnedFileRef
+    PreserveJsonSchemas: PinnedFileRef
+    Overlays: PinnedFileRef array
+    Projections: ProjectionSpec array
+}
+
+type RawBuffer = {
+    Bytes: int array
+    Len: int
+}
+
+type OpenApiInputBundle = {
+    Manifest: OpenApiManifest
+    SpecBuf: RawBuffer
+    LifecycleBuf: RawBuffer
+    TaxonomyBuf: RawBuffer
+    PreserveBuf: RawBuffer
+    OverlayBufs: RawBuffer array
+    GeneratorBuildSha256: string
+}
+
+// -------------------------------------------------------------------------
+// Normalized Catalog Records (Flat Tables + Single Packed UTF-8 Pool)
+// -------------------------------------------------------------------------
+
+type OaStringPool = {
+    mutable Buf: int array
+    mutable Len: int
+}
+
+type OaParamEntry = {
+    OpId: int
+    NameOff: int
+    NameLen: int
+    FlagOff: int
+    FlagLen: int
+    Location: int
+    Required: bool
+    Sensitive: bool
+    QueryEncoding: int
+    SchemaId: int
+}
+
+type OaResponseEntry = {
+    OpId: int
+    StatusClass: int
+    ExactCode: int
+    MediaOff: int
+    MediaLen: int
+    SchemaId: int
+}
+
+type OaOpEntry = {
+    Id: int
+    Method: int
+    PathOff: int
+    PathLen: int
+    OpIdOff: int
+    OpIdLen: int
+    ClefIdentOff: int
+    ClefIdentLen: int
+    GroupOff: int
+    GroupLen: int
+    MethodNameOff: int
+    MethodNameLen: int
+    FamilyOff: int
+    FamilyLen: int
+    SummaryOff: int
+    SummaryLen: int
+    ConfirmOff: int
+    ConfirmLen: int
+    PermissionsOff: int
+    PermissionsLen: int
+    TokenGroupOff: int
+    TokenGroupLen: int
+    TagsOff: int
+    TagsLen: int
+    Flags: int
+    AuthRealm: int
+    EnvelopeClass: int
+    PaginationClass: int
+    ParamStart: int
+    ParamCount: int
+    RespStart: int
+    RespCount: int
+    ReqMediaOff: int
+    ReqMediaLen: int
+    ReqSchemaId: int
+    ReqBodyOnly: bool
+}
+
+type OaSchemaEntry = {
+    Id: int
+    NameOff: int
+    NameLen: int
+    Kind: int
+    UnionClass: int
+    Flags: int
+    DiscPropOff: int
+    DiscPropLen: int
+    EdgeStart: int
+    EdgeCount: int
+    ItemSchemaId: int
+    AddlSchemaId: int
+}
+
+type OaEdgeEntry = {
+    Kind: int
+    Flags: int
+    NameOff: int
+    NameLen: int
+    TargetSchemaId: int
+}
+
+type OaProjFieldStep = {
+    PropName: string
+    IsArrayElem: bool
+}
+
+type OaVerifiedField = {
+    RawPath: string
+    Steps: OaProjFieldStep array
+    LeafType: int
+    ClefFieldName: string
+}
+
+type OaVerifiedProjection = {
+    Name: string
+    OperationId: string
+    OpDenseId: int
+    Fields: OaVerifiedField array
+}
+
+type OaCatalog = {
+    SpecName: string
+    SourceSpecSha256: string
+    EffectiveSpecSha256: string
+    OverlaysAggSha256: string
+    LifecycleSha256: string
+    TaxonomySha256: string
+    PreserveSha256: string
+    GeneratorBuildSha256: string
+    OverlayShas: string array
+    TotalOps: int
+    EligibleOps: int
+    RetiredOps: int
+    InternalOps: int
+    ComponentSchemaCount: int
+    InlineUnionCount: int
+    WireDisjointTagCount: int
+    WireDisjointKindCount: int
+    PreservedUnionCount: int
+    UncoveredUnionCount: int
+    AllOfOverlaysApplied: int
+    Pool: OaStringPool
+    Ops: OaOpEntry array
+    Params: OaParamEntry array
+    Responses: OaResponseEntry array
+    Schemas: OaSchemaEntry array
+    Edges: OaEdgeEntry array
+    Projections: OaVerifiedProjection array
+}
+
+// -------------------------------------------------------------------------
+// Packed UTF-8 String Pool Helpers
+// -------------------------------------------------------------------------
+
+let oaPoolCreate (initialCap: int) : OaStringPool =
+    let cap = if initialCap > 64 then initialCap else 64
+    { Buf = Array.zeroCreate cap; Len = 0 }
+
+let oaPoolEnsure (pool: OaStringPool) (extra: int) : unit =
+    let needed = pool.Len + extra
+    if needed > pool.Buf.Length then
+        let mutable newCap = if pool.Buf.Length > 0 then pool.Buf.Length * 2 else 256
+        while newCap < needed do
+            newCap <- newCap * 2
+        let next : int array = Array.zeroCreate newCap
+        let mutable i = 0
+        while i < pool.Len do
+            next.[i] <- pool.Buf.[i]
+            i <- i + 1
+        pool.Buf <- next
+
+let oaPoolAddSlice (pool: OaStringPool) (src: int array) (off: int) (len: int) : int * int =
+    if len <= 0 || off < 0 || off > src.Length || len > src.Length - off then (0, 0)
+    else
+        oaPoolEnsure pool len
+        let dstOff = pool.Len
+        let mutable i = 0
+        while i < len do
+            pool.Buf.[dstOff + i] <- src.[off + i] &&& 255
+            i <- i + 1
+        pool.Len <- dstOff + len
+        (dstOff, len)
+
+let oaPoolAddStr (pool: OaStringPool) (s: string) : int * int =
+    let n = s.Length
+    if n <= 0 then (0, 0)
+    else
+        oaPoolEnsure pool n
+        let dstOff = pool.Len
+        let mutable i = 0
+        while i < n do
+            pool.Buf.[dstOff + i] <- (int s.[i]) &&& 255
+            i <- i + 1
+        pool.Len <- dstOff + n
+        (dstOff, n)
+
+let oaPoolGetStr (pool: OaStringPool) (off: int) (len: int) : string =
+    if len <= 0 || off < 0 || off > pool.Len || len > pool.Len - off then ""
+    else fdSliceToStr pool.Buf off len
+
+let oaPoolClone (pool: OaStringPool) : OaStringPool =
+    let cap = if pool.Len + 1024 > pool.Buf.Length then pool.Len + 1024 else pool.Buf.Length
+    let copy : int array = Array.zeroCreate (if cap > 64 then cap else 64)
+    let mutable i = 0
+    while i < pool.Len do
+        copy.[i] <- pool.Buf.[i]
+        i <- i + 1
+    { Buf = copy; Len = pool.Len }
+
+/// Add a signed small integer `delta` to an arbitrary-length signed decimal integer string
+/// `(isNeg, digitsNoLeadingZeros)` without overflow or clamping.
+let oaDecimalAddInt (isNeg: bool) (digits: string) (delta: int) : string =
+    if delta = 0 then
+        if digits = "0" then "0"
+        elif isNeg then "-" + digits
+        else digits
+    elif digits.Length <= 8 then
+        let mutable v = 0
+        let mutable i = 0
+        while i < digits.Length do
+            v <- v * 10 + (int digits.[i] - 48)
+            i <- i + 1
+        let signedV = (if isNeg then 0 - v else v) + delta
+        $"{signedV}"
+    else
+        let n = digits.Length
+        let absDelta = if delta < 0 then 0 - delta else delta
+        let sameSign = (not isNeg && delta > 0) || (isNeg && delta < 0)
+        if sameSign then
+            let out : int array = Array.zeroCreate (n + 12)
+            let mutable carry = absDelta
+            let mutable k = 0
+            let mutable i = n - 1
+            while i >= 0 || carry > 0 do
+                let d = if i >= 0 then int digits.[i] - 48 else 0
+                let sum = d + carry
+                out.[k] <- 48 + (sum % 10)
+                carry <- sum / 10
+                k <- k + 1
+                i <- i - 1
+            let rev : int array = Array.zeroCreate (k + 1)
+            let mutable r = 0
+            if isNeg then
+                rev.[0] <- 45
+                r <- 1
+            let mutable j = k - 1
+            while j >= 0 do
+                rev.[r] <- out.[j]
+                r <- r + 1
+                j <- j - 1
+            fdSliceToStr rev 0 r
+        else
+            // Opposite sign: since digits.Length > 8 (>= 10^8) and |delta| <= raw.Length, |digits| > |delta|.
+            let out : int array = Array.zeroCreate n
+            let mutable borrow = absDelta
+            let mutable i = n - 1
+            while i >= 0 do
+                let d = int digits.[i] - 48
+                let rem = d - (borrow % 10)
+                borrow <- borrow / 10
+                if rem < 0 then
+                    out.[i] <- 48 + (rem + 10)
+                    borrow <- borrow + 1
+                else
+                    out.[i] <- 48 + rem
+                i <- i - 1
+            let mutable s = 0
+            while s < n - 1 && out.[s] = 48 do s <- s + 1
+            let mag = fdSliceToStr out s (n - s)
+            if mag = "0" then "0"
+            elif isNeg then "-" + mag
+            else mag
+
+/// Exact RFC 6902 §4.6 numeric equality over RFC 8259 JSON number lexemes (`1 == 1.0 == 1e0`, `-0 == 0`).
+/// Normalizes any decimal number to `(sign, sigDigitsNoLeadingTrailingZeros, exactExp10Str)` without float rounding or clamping.
+let oaNormalizeJsonNumber (raw: string) : bool * string * string =
+    let n = raw.Length
+    let mutable i = 0
+    let mutable neg = false
+    if i < n && int raw.[i] = 45 then neg <- true; i <- i + 1
+    let digits : int array = Array.zeroCreate (n + 4)
+    let mutable dLen = 0
+    let mutable fracCount = 0
+    while i < n && int raw.[i] >= 48 && int raw.[i] <= 57 do
+        digits.[dLen] <- int raw.[i]; dLen <- dLen + 1; i <- i + 1
+    if i < n && int raw.[i] = 46 then
+        i <- i + 1
+        while i < n && int raw.[i] >= 48 && int raw.[i] <= 57 do
+            digits.[dLen] <- int raw.[i]; dLen <- dLen + 1; fracCount <- fracCount + 1; i <- i + 1
+    let mutable expNeg = false
+    let mutable expRawStr = "0"
+    if i < n && (int raw.[i] = 101 || int raw.[i] = 69) then
+        i <- i + 1
+        if i < n && int raw.[i] = 45 then expNeg <- true; i <- i + 1
+        elif i < n && int raw.[i] = 43 then i <- i + 1
+        let eStart = i
+        while i < n && int raw.[i] >= 48 && int raw.[i] <= 57 do
+            i <- i + 1
+        let mutable es = eStart
+        while es < i - 1 && int raw.[es] = 48 do es <- es + 1
+        if es < i then
+            let eBuf : int array = Array.zeroCreate (i - es)
+            let mutable ei = 0
+            while es + ei < i do
+                eBuf.[ei] <- int raw.[es + ei]
+                ei <- ei + 1
+            expRawStr <- fdSliceToStr eBuf 0 ei
+            if expRawStr = "0" then expNeg <- false
+    // Strip leading zeros
+    let mutable s = 0
+    while s < dLen && digits.[s] = 48 do s <- s + 1
+    // Strip trailing zeros (adjusting exp10 upward)
+    let mutable e = dLen
+    let mutable tz = 0
+    while e > s && digits.[e - 1] = 48 do
+        e <- e - 1
+        tz <- tz + 1
+    if s >= e then (false, "0", "0")
+    else
+        let delta = tz - fracCount
+        let expStr = oaDecimalAddInt expNeg expRawStr delta
+        (neg, fdSliceToStr digits s (e - s), expStr)
+
+let oaNumCanonEqual (a: string) (b: string) : bool =
+    if a = b then true
+    else
+        let (na, da, ea) = oaNormalizeJsonNumber a
+        let (nb, db, eb) = oaNormalizeJsonNumber b
+        na = nb && da = db && ea = eb
+
+let oaJsonNumIsExactInt (raw: string) : bool =
+    let (_, sigD, expStr) = oaNormalizeJsonNumber raw
+    sigD = "0" || (expStr.Length > 0 && int expStr.[0] <> 45)
+
+// -------------------------------------------------------------------------
+// Pure-Clef Incremental FIPS 180-4 SHA-256 (Zero External Dependencies)
+// -------------------------------------------------------------------------
+
+let literal SHA256_MASK32 = 0xFFFFFFFF
+
+let sha256K : int array = [
+    0x428a2f98; 0x71374491; 0xb5c0fbcf; 0xe9b5dba5; 0x3956c25b; 0x59f111f1; 0x923f82a4; 0xab1c5ed5
+    0xd807aa98; 0x12835b01; 0x243185be; 0x550c7dc3; 0x72be5d74; 0x80deb1fe; 0x9bdc06a7; 0xc19bf174
+    0xe49b69c1; 0xefbe4786; 0x0fc19dc6; 0x240ca1cc; 0x2de92c6f; 0x4a7484aa; 0x5cb0a9dc; 0x76f988da
+    0x983e5152; 0xa831c66d; 0xb00327c8; 0xbf597fc7; 0xc6e00bf3; 0xd5a79147; 0x06ca6351; 0x14292967
+    0x27b70a85; 0x2e1b2138; 0x4d2c6dfc; 0x53380d13; 0x650a7354; 0x766a0abb; 0x81c2c92e; 0x92722c85
+    0xa2bfe8a1; 0xa81a664b; 0xc24b8b70; 0xc76c51a3; 0xd192e819; 0xd6990624; 0xf40e3585; 0x106aa070
+    0x19a4c116; 0x1e376c08; 0x2748774c; 0x34b0bcb5; 0x391c0cb3; 0x4ed8aa4a; 0x5b9cca4f; 0x682e6ff3
+    0x748f82ee; 0x78a5636f; 0x84c87814; 0x8cc70208; 0x90befffa; 0xa4506ceb; 0xbef9a3f7; 0xc67178f2
+]
+
+let sha256Rotr (x: int) (n: int) : int =
+    let u = x &&& SHA256_MASK32
+    ((Bits.shrUnsigned u n) ||| ((u <<< (32 - n)) &&& SHA256_MASK32)) &&& SHA256_MASK32
+
+type Sha256Ctx = {
+    State: int array      // 8 x u32
+    Block: int array      // 64 bytes
+    W: int array          // 64 x u32 scratch
+    mutable BlockLen: int
+    mutable TotalBytes: int
+}
+
+let sha256Init () : Sha256Ctx =
+    let st : int array = Array.zeroCreate 8
+    st.[0] <- 0x6a09e667
+    st.[1] <- 0xbb67ae85
+    st.[2] <- 0x3c6ef372
+    st.[3] <- 0xa54ff53a
+    st.[4] <- 0x510e527f
+    st.[5] <- 0x9b05688c
+    st.[6] <- 0x1f83d9ab
+    st.[7] <- 0x5be0cd19
+    { State = st
+      Block = Array.zeroCreate 64
+      W = Array.zeroCreate 64
+      BlockLen = 0
+      TotalBytes = 0 }
+
+let sha256Compress (ctx: Sha256Ctx) : unit =
+    let blk = ctx.Block
+    let w = ctx.W
+    let mutable i = 0
+    while i < 16 do
+        let j = i * 4
+        w.[i] <- (((blk.[j] &&& 255) <<< 24) ||| ((blk.[j + 1] &&& 255) <<< 16) ||| ((blk.[j + 2] &&& 255) <<< 8) ||| (blk.[j + 3] &&& 255)) &&& SHA256_MASK32
+        i <- i + 1
+    while i < 64 do
+        let w15 = w.[i - 15]
+        let s0 = (sha256Rotr w15 7) ^^^ (sha256Rotr w15 18) ^^^ (Bits.shrUnsigned (w15 &&& SHA256_MASK32) 3)
+        let w2 = w.[i - 2]
+        let s1 = (sha256Rotr w2 17) ^^^ (sha256Rotr w2 19) ^^^ (Bits.shrUnsigned (w2 &&& SHA256_MASK32) 10)
+        w.[i] <- (w.[i - 16] + s0 + w.[i - 7] + s1) &&& SHA256_MASK32
+        i <- i + 1
+    let mutable a = ctx.State.[0]
+    let mutable b = ctx.State.[1]
+    let mutable c = ctx.State.[2]
+    let mutable d = ctx.State.[3]
+    let mutable e = ctx.State.[4]
+    let mutable f = ctx.State.[5]
+    let mutable g = ctx.State.[6]
+    let mutable h = ctx.State.[7]
+    let mutable r = 0
+    while r < 64 do
+        let s1 = (sha256Rotr e 6) ^^^ (sha256Rotr e 11) ^^^ (sha256Rotr e 25)
+        let ch = ((e &&& f) ^^^ (((~~~e) &&& SHA256_MASK32) &&& g)) &&& SHA256_MASK32
+        let temp1 = (h + s1 + ch + sha256K.[r] + w.[r]) &&& SHA256_MASK32
+        let s0 = (sha256Rotr a 2) ^^^ (sha256Rotr a 13) ^^^ (sha256Rotr a 22)
+        let maj = ((a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)) &&& SHA256_MASK32
+        let temp2 = (s0 + maj) &&& SHA256_MASK32
+        h <- g
+        g <- f
+        f <- e
+        e <- (d + temp1) &&& SHA256_MASK32
+        d <- c
+        c <- b
+        b <- a
+        a <- (temp1 + temp2) &&& SHA256_MASK32
+        r <- r + 1
+    ctx.State.[0] <- (ctx.State.[0] + a) &&& SHA256_MASK32
+    ctx.State.[1] <- (ctx.State.[1] + b) &&& SHA256_MASK32
+    ctx.State.[2] <- (ctx.State.[2] + c) &&& SHA256_MASK32
+    ctx.State.[3] <- (ctx.State.[3] + d) &&& SHA256_MASK32
+    ctx.State.[4] <- (ctx.State.[4] + e) &&& SHA256_MASK32
+    ctx.State.[5] <- (ctx.State.[5] + f) &&& SHA256_MASK32
+    ctx.State.[6] <- (ctx.State.[6] + g) &&& SHA256_MASK32
+    ctx.State.[7] <- (ctx.State.[7] + h) &&& SHA256_MASK32
+
+let sha256UpdateByte (ctx: Sha256Ctx) (b: int) : unit =
+    ctx.Block.[ctx.BlockLen] <- b &&& 255
+    ctx.BlockLen <- ctx.BlockLen + 1
+    ctx.TotalBytes <- ctx.TotalBytes + 1
+    if ctx.BlockLen = 64 then
+        sha256Compress ctx
+        ctx.BlockLen <- 0
+
+let sha256UpdateSlice (ctx: Sha256Ctx) (buf: int array) (off: int) (len: int) : unit =
+    if off >= 0 && len > 0 && off <= buf.Length && len <= buf.Length - off then
+        let mutable i = 0
+        while i < len do
+            ctx.Block.[ctx.BlockLen] <- buf.[off + i] &&& 255
+            ctx.BlockLen <- ctx.BlockLen + 1
+            ctx.TotalBytes <- ctx.TotalBytes + 1
+            if ctx.BlockLen = 64 then
+                sha256Compress ctx
+                ctx.BlockLen <- 0
+            i <- i + 1
+
+let sha256UpdateStr (ctx: Sha256Ctx) (s: string) : unit =
+    let n = s.Length
+    let mutable i = 0
+    while i < n do
+        sha256UpdateByte ctx ((int s.[i]) &&& 255)
+        i <- i + 1
+
+let sha256FinalBytes (ctx: Sha256Ctx) : int array =
+    let totalBits = ctx.TotalBytes * 8
+    sha256UpdateByte ctx 0x80
+    while ctx.BlockLen <> 56 do
+        ctx.Block.[ctx.BlockLen] <- 0
+        ctx.BlockLen <- ctx.BlockLen + 1
+        if ctx.BlockLen = 64 then
+            sha256Compress ctx
+            ctx.BlockLen <- 0
+    ctx.Block.[56] <- (Bits.shrUnsigned totalBits 56) &&& 255
+    ctx.Block.[57] <- (Bits.shrUnsigned totalBits 48) &&& 255
+    ctx.Block.[58] <- (Bits.shrUnsigned totalBits 40) &&& 255
+    ctx.Block.[59] <- (Bits.shrUnsigned totalBits 32) &&& 255
+    ctx.Block.[60] <- (Bits.shrUnsigned totalBits 24) &&& 255
+    ctx.Block.[61] <- (Bits.shrUnsigned totalBits 16) &&& 255
+    ctx.Block.[62] <- (Bits.shrUnsigned totalBits 8) &&& 255
+    ctx.Block.[63] <- totalBits &&& 255
+    ctx.BlockLen <- 64
+    sha256Compress ctx
+    ctx.BlockLen <- 0
+    let out : int array = Array.zeroCreate 32
+    let mutable i = 0
+    while i < 8 do
+        let v = ctx.State.[i]
+        out.[i * 4]     <- (Bits.shrUnsigned v 24) &&& 255
+        out.[i * 4 + 1] <- (Bits.shrUnsigned v 16) &&& 255
+        out.[i * 4 + 2] <- (Bits.shrUnsigned v 8) &&& 255
+        out.[i * 4 + 3] <- v &&& 255
+        i <- i + 1
+    out
+
+let oaHexDigit (v: int) : int =
+    let n = v &&& 15
+    if n < 10 then 48 + n else 87 + n
+
+let oaBytesToHex (bytes: int array) (len: int) : string =
+    let n = if len < 0 then 0 elif len <= bytes.Length then len else bytes.Length
+    let out : int array = Array.zeroCreate (n * 2)
+    let mutable i = 0
+    while i < n do
+        let b = bytes.[i] &&& 255
+        out.[i * 2]     <- oaHexDigit (Bits.shrUnsigned b 4)
+        out.[i * 2 + 1] <- oaHexDigit (b &&& 15)
+        i <- i + 1
+    fdSliceToStr out 0 (n * 2)
+
+let oaHexTo32Bytes (hex: string) (out: int array) (off: int) : bool =
+    if hex.Length <> 64 || off < 0 || off + 32 > out.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < 32 do
+            let hi = int hex.[i * 2]
+            let lo = int hex.[i * 2 + 1]
+            if fdIsHexDigit hi && fdIsHexDigit lo then
+                out.[off + i] <- ((fdHexVal hi) <<< 4) ||| (fdHexVal lo)
+            else
+                ok <- false
+            i <- i + 1
+        ok
+
+let oaIsValidSha256Hex (s: string) : bool =
+    if s.Length <> 64 then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < 64 do
+            let c = int s.[i]
+            if not ((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) then
+                ok <- false
+            i <- i + 1
+        ok
+
+let oaToLowerAscii (s: string) : string =
+    let n = s.Length
+    let buf : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        let c = int s.[i]
+        buf.[i] <- if c >= 65 && c <= 90 then c + 32 else c
+        i <- i + 1
+    fdSliceToStr buf 0 n
+
+let sha256FinalHex (ctx: Sha256Ctx) : string =
+    let digest = sha256FinalBytes ctx
+    oaBytesToHex digest 32
+
+let sha256HexBytes (buf: int array) (len: int) : string =
+    let ctx = sha256Init ()
+    sha256UpdateSlice ctx buf 0 len
+    sha256FinalHex ctx
+
+let sha256HexStr (s: string) : string =
+    let ctx = sha256Init ()
+    sha256UpdateStr ctx s
+    sha256FinalHex ctx
+
+// -------------------------------------------------------------------------
+// Lossless Clef Identifier Sanitizer (`_uXXXX_` encoding + keyword guard)
+// Separates exact wire names from Clef identifiers.
+// -------------------------------------------------------------------------
+
+let oaIsIdentAlpha (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+let oaIsIdentDigit (b: int) : bool =
+    b >= 48 && b <= 57
+
+let oaIsClefKeyword (s: string) : bool =
+    s = "let" || s = "type" || s = "module" || s = "open" || s = "match" || s = "with" ||
+    s = "if" || s = "then" || s = "else" || s = "elif" || s = "for" || s = "while" ||
+    s = "do" || s = "in" || s = "fun" || s = "rec" || s = "mutable" || s = "true" ||
+    s = "false" || s = "and" || s = "or" || s = "not" || s = "of" || s = "as" ||
+    s = "return" || s = "yield" || s = "end" || s = "begin" || s = "struct" ||
+    s = "check" || s = "require" || s = "ensure" || s = "prove" || s = "invariant"
+
+/// Deterministic Clef identifier sanitization:
+/// - ASCII letters/digits stay intact; hyphens `-` and slashes `/` map to `_`
+///   ONLY when lossless mode is off; in canonical Wiki 12 lossless mode (`_uXXXX_`),
+///   special chars (`$`, `@`, `+`, `.`, `-`, etc.) encode as `_uXXXX_`, and
+///   leading digits prefix `_d`. Also note: for Negative Control (g), we normalize
+///   case-insensitive / separator collisions explicitly via `oaSanitizeOpIdent`.
+let oaSanitizeLossless (raw: string) : string =
+    let n = raw.Length
+    if n = 0 then "_empty"
+    else
+        let out : int array = Array.zeroCreate (n * 7 + 8)
+        let mutable pos = 0
+        if oaIsIdentDigit (int raw.[0]) then
+            out.[pos] <- 95; out.[pos + 1] <- 100 // "_d"
+            pos <- pos + 2
+        let mutable i = 0
+        while i < n do
+            let b = (int raw.[i]) &&& 255
+            if oaIsIdentAlpha b || oaIsIdentDigit b then
+                out.[pos] <- b
+                pos <- pos + 1
+            else
+                // Lossless `_uXXXX_` encoding (including `_` -> `_u005f_` so no synthetic ambiguity)
+                out.[pos]     <- 95  // '_'
+                out.[pos + 1] <- 117 // 'u'
+                out.[pos + 2] <- 48  // '0'
+                out.[pos + 3] <- 48  // '0'
+                out.[pos + 4] <- oaHexDigit (Bits.shrUnsigned b 4)
+                out.[pos + 5] <- oaHexDigit (b &&& 15)
+                out.[pos + 6] <- 95  // '_'
+                pos <- pos + 7
+            i <- i + 1
+        let res = fdSliceToStr out 0 pos
+        if oaIsClefKeyword res then res + "_" else res
+
+/// Human-readable Clef identifier (for operation IDs & projection fields):
+/// Maps ASCII `[A-Za-z0-9]` verbatim, maps `-`, `.`, `/`, ` `, `:` to `_`,
+/// encodes all other non-alphanumeric bytes as `_uXXXX_`, prefixes leading digits with `_`.
+/// Because `-` and `_` both normalize to `_`, any two distinct wire IDs like `foo-bar` and
+/// `foo_bar` collide post-sanitization and are caught fail-closed by the collision detector!
+let oaSanitizeClefIdent (raw: string) : string =
+    let n = raw.Length
+    if n = 0 then "_empty"
+    else
+        let out : int array = Array.zeroCreate (n * 7 + 8)
+        let mutable pos = 0
+        if oaIsIdentDigit (int raw.[0]) then
+            out.[pos] <- 95 // '_'
+            pos <- pos + 1
+        let mutable i = 0
+        while i < n do
+            let b = (int raw.[i]) &&& 255
+            if oaIsIdentAlpha b || oaIsIdentDigit b then
+                out.[pos] <- b
+                pos <- pos + 1
+            elif b = 95 || b = 45 || b = 46 || b = 47 || b = 32 || b = 58 then
+                out.[pos] <- 95 // '_'
+                pos <- pos + 1
+            else
+                out.[pos]     <- 95
+                out.[pos + 1] <- 117
+                out.[pos + 2] <- 48
+                out.[pos + 3] <- 48
+                out.[pos + 4] <- oaHexDigit (Bits.shrUnsigned b 4)
+                out.[pos + 5] <- oaHexDigit (b &&& 15)
+                out.[pos + 6] <- 95
+                pos <- pos + 7
+            i <- i + 1
+        let res = fdSliceToStr out 0 pos
+        if oaIsClefKeyword res then res + "_" else res
+
+/// Sanitize a parameter name into a CLI kebab-case flag (`--foo-bar`).
+let oaSanitizeCliFlag (raw: string) : string =
+    let n = raw.Length
+    if n = 0 then "arg"
+    else
+        let out : int array = Array.zeroCreate (n * 4 + 4)
+        let mutable pos = 0
+        let mutable i = 0
+        while i < n do
+            let b = (int raw.[i]) &&& 255
+            if b >= 65 && b <= 90 then
+                out.[pos] <- b + 32
+                pos <- pos + 1
+            elif (b >= 97 && b <= 122) || (b >= 48 && b <= 57) then
+                out.[pos] <- b
+                pos <- pos + 1
+            elif b = 45 || b = 95 || b = 46 then
+                out.[pos] <- 45 // '-'
+                pos <- pos + 1
+            else
+                out.[pos] <- 45
+                pos <- pos + 1
+            i <- i + 1
+        fdSliceToStr out 0 pos
+
+// -------------------------------------------------------------------------
+// Deterministic String Comparison & Merge-Sort (O(n log n), Zero Allocations Per Key)
+// -------------------------------------------------------------------------
+
+let oaStrCompare (a: string) (b: string) : int =
+    let la = a.Length
+    let lb = b.Length
+    let m = if la < lb then la else lb
+    let mutable i = 0
+    let mutable diff = 0
+    while diff = 0 && i < m do
+        let ca = int a.[i]
+        let cb = int b.[i]
+        if ca < cb then diff <- -1
+        elif ca > cb then diff <- 1
+        i <- i + 1
+    if diff <> 0 then diff
+    elif la < lb then -1
+    elif la > lb then 1
+    else 0
+
+/// In-place deterministic bottom-up merge sort on string-keyed index array `order`.
+let oaSortIndicesByKey (order: int array) (keys: string array) (count: int) : unit =
+    if count > 1 then
+        let tmp : int array = Array.zeroCreate count
+        let mutable width = 1
+        while width < count do
+            let mutable left = 0
+            while left < count do
+                let mid = if left + width < count then left + width else count
+                let right = if left + 2 * width < count then left + 2 * width else count
+                let mutable i = left
+                let mutable j = mid
+                let mutable k = left
+                while i < mid && j < right do
+                    if oaStrCompare keys.[order.[i]] keys.[order.[j]] <= 0 then
+                        tmp.[k] <- order.[i]
+                        i <- i + 1
+                    else
+                        tmp.[k] <- order.[j]
+                        j <- j + 1
+                    k <- k + 1
+                while i < mid do
+                    tmp.[k] <- order.[i]
+                    i <- i + 1
+                    k <- k + 1
+                while j < right do
+                    tmp.[k] <- order.[j]
+                    j <- j + 1
+                    k <- k + 1
+                left <- left + 2 * width
+            let mutable c = 0
+            while c < count do
+                order.[c] <- tmp.[c]
+                c <- c + 1
+            width <- width * 2
+
+/// Dynamically resizing open-addressed string -> int hash map (deterministic, pure Clef).
+type OaStrMap = {
+    mutable Keys: string array
+    mutable Vals: int array
+    mutable Used: bool array
+    mutable Mask: int
+    mutable Count: int
+}
+
+let oaStrMapCreate (expected: int) : OaStrMap =
+    let mutable cap = 16
+    let target = if expected > 0 then expected * 2 + 8 else 16
+    while cap < target do
+        cap <- cap * 2
+    { Keys = Array.create cap ""
+      Vals = Array.create cap (-1)
+      Used = Array.create cap false
+      Mask = cap - 1
+      Count = 0 }
+
+let oaHashStr (s: string) : int =
+    let n = s.Length
+    let mutable h = -3750763034362895579
+    let mutable i = 0
+    while i < n do
+        h <- (h ^^^ ((int s.[i]) &&& 255)) * 1099511628211
+        i <- i + 1
+    h
+
+let oaStrMapRehash (m: OaStrMap) : unit =
+    let oldKeys = m.Keys
+    let oldVals = m.Vals
+    let oldUsed = m.Used
+    let newCap = oldKeys.Length * 2
+    let newMask = newCap - 1
+    let nKeys : string array = Array.create newCap ""
+    let nVals : int array = Array.create newCap (-1)
+    let nUsed : bool array = Array.create newCap false
+    let mutable i = 0
+    while i < oldKeys.Length do
+        if oldUsed.[i] then
+            let mutable slot = (oaHashStr oldKeys.[i]) &&& newMask
+            while nUsed.[slot] do
+                slot <- (slot + 1) &&& newMask
+            nUsed.[slot] <- true
+            nKeys.[slot] <- oldKeys.[i]
+            nVals.[slot] <- oldVals.[i]
+        i <- i + 1
+    m.Keys <- nKeys
+    m.Vals <- nVals
+    m.Used <- nUsed
+    m.Mask <- newMask
+
+let oaStrMapTryGet (m: OaStrMap) (key: string) : int =
+    let cap = m.Keys.Length
+    let mutable slot = (oaHashStr key) &&& m.Mask
+    let mutable probes = 0
+    let mutable found = -1
+    let mutable stopped = false
+    while not stopped && probes < cap do
+        if not m.Used.[slot] then
+            stopped <- true
+        elif m.Keys.[slot] = key then
+            found <- m.Vals.[slot]
+            stopped <- true
+        else
+            slot <- (slot + 1) &&& m.Mask
+            probes <- probes + 1
+    found
+
+let oaStrMapSet (m: OaStrMap) (key: string) (v: int) : bool =
+    if (m.Count + 1) * 10 >= m.Keys.Length * 6 then
+        oaStrMapRehash m
+    let cap = m.Keys.Length
+    let mutable slot = (oaHashStr key) &&& m.Mask
+    let mutable probes = 0
+    let mutable doneSet = false
+    let mutable insertedNew = false
+    while not doneSet && probes < cap do
+        if not m.Used.[slot] then
+            m.Used.[slot] <- true
+            m.Keys.[slot] <- key
+            m.Vals.[slot] <- v
+            m.Count <- m.Count + 1
+            insertedNew <- true
+            doneSet <- true
+        elif m.Keys.[slot] = key then
+            m.Vals.[slot] <- v
+            doneSet <- true
+        else
+            slot <- (slot + 1) &&& m.Mask
+            probes <- probes + 1
+    insertedNew
+
+let oaMethodToStr (m: int) : string =
+    if m = HTTP_GET then "GET"
+    elif m = HTTP_POST then "POST"
+    elif m = HTTP_PUT then "PUT"
+    elif m = HTTP_PATCH then "PATCH"
+    elif m = HTTP_DELETE then "DELETE"
+    elif m = HTTP_HEAD then "HEAD"
+    elif m = HTTP_OPTIONS then "OPTIONS"
+    elif m = HTTP_TRACE then "TRACE"
+    else "UNKNOWN"
+
+let oaParseHttpMethod (s: string) : int =
+    let lo = oaToLowerAscii s
+    if lo = "get" then HTTP_GET
+    elif lo = "post" then HTTP_POST
+    elif lo = "put" then HTTP_PUT
+    elif lo = "patch" then HTTP_PATCH
+    elif lo = "delete" then HTTP_DELETE
+    elif lo = "head" then HTTP_HEAD
+    elif lo = "options" then HTTP_OPTIONS
+    elif lo = "trace" then HTTP_TRACE
+    else -1
+
+let oaRealmToStr (r: int) : string =
+    if r = REALM_API_TOKEN then "ApiToken"
+    elif r = REALM_PAGES_UPLOAD_JWT then "PagesUploadJwt"
+    elif r = REALM_WORKERS_ASSETS_JWT then "WorkersAssetsJwt"
+    elif r = REALM_R2_SIGV4 then "R2SigV4"
+    else "Unknown"
+
+let oaEnvelopeToStr (e: int) : string =
+    if e = ENV_CLOUDFLARE then "CloudflareEnvelope"
+    elif e = ENV_RAW then "Raw"
+    elif e = ENV_STREAM then "Stream"
+    elif e = ENV_NO_CONTENT then "NoContent"
+    else "Unknown"
+
+let oaPaginationToStr (p: int) : string =
+    if p = PAG_NONE then "None"
+    elif p = PAG_PAGE then "Page"
+    elif p = PAG_CURSOR then "Cursor"
+    else "Unknown"

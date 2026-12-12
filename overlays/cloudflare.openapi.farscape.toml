@@ -1,0 +1,72 @@
+# Pinned Cloudflare OpenAPI 3.0.3 Manifest for `farscape openapi`
+# Upstream: https://raw.githubusercontent.com/cloudflare/api-schemas/2a1696ffbe/openapi.json (2026-12-11T22:53:56Z)
+# Owner Disposition: Farscape #238 comment #14205 (2026-12-12)
+
+[spec]
+name = "cloudflare"
+source = "../artifacts/cloudflare-2a1696ffbe.openapi.json"
+sha256 = "90e7e602eea2e08726d305b58453c5127eae12886d6908c0fa697f9243af186e"
+expected_operations = 4013
+
+[policy]
+lifecycle = { path = "cloudflare/operation-policy.json", sha256 = "d1d4857f93715627c643bc7a68352e9ad56441f4344696716bf6059369e3cacd" }
+taxonomy_override = { path = "cloudflare/taxonomy.json", sha256 = "d8537681a934f76335541de2f2ba02611a6b84a52f2c199f40fb8ca65b6a1dc8" }
+preserve_json_schemas = { path = "cloudflare/preserve-json-schemas.json", sha256 = "62da51c7fce02e62ea334081af0202a8f1ab9827b1d748cfcd9f0174673a9ed7" }
+
+[[overlay]]
+path = "cloudflare/upload-security-schemes.json"
+sha256 = "29696585d66a32b835caa9a7aef57391961efece5bdb5af793bf040d2e00e65a"
+
+[[overlay]]
+path = "cloudflare/upstream-4xx-failure-responses.json"
+sha256 = "0718210a8f25a4dec86e9e5c7faf3a07c140dd71381bfda3f1656a0cb559882b"
+
+[[projection]]
+name = "AccountSummary"
+operation = "accounts-list-accounts"
+fields = ["result[].id:string", "result[].name:string"]
+
+[[projection]]
+name = "ZoneSummary"
+operation = "zones-get"
+fields = ["result[].id:string", "result[].name:string"]
+
+[[projection]]
+name = "D1DatabaseSummary"
+operation = "d1-list-databases"
+fields = ["result[].uuid:string", "result[].name:string"]
+
+[[projection]]
+name = "KvNamespaceSummary"
+operation = "workers-kv-namespace-list-namespaces"
+fields = ["result[].id:string", "result[].title:string"]
+
+[[projection]]
+name = "R2BucketSummary"
+operation = "r2-list-buckets"
+fields = ["result.buckets[].name:string"]
+
+[[projection]]
+name = "WorkerScriptSummary"
+operation = "worker-script-list-workers"
+fields = ["result[].id:string"]
+
+[[projection]]
+name = "PagesProjectSummary"
+operation = "pages-project-get-projects"
+fields = ["result[].id:string", "result[].name:string", "result[].subdomain:string"]
+
+[[projection]]
+name = "PagesUploadToken"
+operation = "pages-project-get-upload-token"
+fields = ["result.jwt:string"]
+
+[[projection]]
+name = "VectorizeIndexSummary"
+operation = "vectorize-list-vectorize-indexes"
+fields = ["result[].name:string"]
+
+[[projection]]
+name = "AiGatewaySummary"
+operation = "aig-config-list-gateway"
+fields = ["result[].id:string"]

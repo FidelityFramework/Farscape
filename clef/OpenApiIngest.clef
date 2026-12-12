@@ -1,0 +1,464 @@
+module Farscape.OpenApi.Ingest
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+
+// =========================================================================
+// Pure-NTU Clef OpenAPI Manifest Parser & Borrowed JSON Document Engine
+// Uses Fidelity.Data.Toml and Fidelity.Data.Json (jsonParseBorrowed +
+// checked JsonChildCursor + JsonObjIndex). Zero filesystem I/O, zero .NET.
+// =========================================================================
+
+// -------------------------------------------------------------------------
+// 1. Declarative Manifest Parser (`.openapi.farscape.toml`)
+// -------------------------------------------------------------------------
+
+let oaRequirePinnedFile (nodes: TomlNodeSoA) (tp: int array) (tblId: int) (label: string) : Result<PinnedFileRef, string> =
+    if tblId < 0 || (tomlKind nodes tblId <> TOML_TABLE && tomlKind nodes tblId <> TOML_INLINE_TABLE) then
+        Error $"Manifest missing required pinned table '{label}'"
+    else
+        let pId = tomlTryGetPath nodes tp tblId "path"
+        let sId = tomlTryGetPath nodes tp tblId "sha256"
+        if pId < 0 || tomlKind nodes pId <> TOML_STRING then
+            Error $"Manifest '{label}' missing string 'path'"
+        elif sId < 0 || tomlKind nodes sId <> TOML_STRING then
+            Error $"Manifest '{label}' missing string 'sha256'"
+        else
+            let p = tomlAsString nodes tp pId
+            let sha = oaToLowerAscii (tomlAsString nodes tp sId)
+            if p.Length = 0 then Error $"Manifest '{label}.path' must be non-empty"
+            elif not (oaIsValidSha256Hex sha) then Error $"Manifest '{label}.sha256' must be 64 hex chars (got '{sha}')"
+            else Ok { Path = p; Sha256 = sha }
+
+let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiManifest, string> =
+    let nodeCap = if srcLen / 8 + 1024 > 4096 then srcLen / 8 + 1024 else 4096
+    let textCap = if srcLen * 2 + 1024 > 4096 then srcLen * 2 + 1024 else 4096
+    let nodes = tomlNodeSoaCreate nodeCap
+    let tp : int array = Array.zeroCreate textCap
+    let meta : int array = Array.zeroCreate 8
+    let rc = tomlParseBytes src srcLen nodes tp meta
+    if rc <> FD_OK then
+        Error $"Invalid .openapi.farscape.toml syntax (err={rc} at byte {meta.[3]})"
+    else
+        let rootId = meta.[4]
+        let specNameId = tomlTryGetPath nodes tp rootId "spec.name"
+        let specSrcId  = tomlTryGetPath nodes tp rootId "spec.source"
+        let specShaId  = tomlTryGetPath nodes tp rootId "spec.sha256"
+        let specExpId  = tomlTryGetPath nodes tp rootId "spec.expected_operations"
+        if specNameId < 0 || tomlKind nodes specNameId <> TOML_STRING then
+            Error "Manifest missing required [spec].name"
+        elif specSrcId < 0 || tomlKind nodes specSrcId <> TOML_STRING then
+            Error "Manifest missing required [spec].source"
+        elif specShaId < 0 || tomlKind nodes specShaId <> TOML_STRING then
+            Error "Manifest missing required [spec].sha256"
+        else
+            let specName = tomlAsString nodes tp specNameId
+            let specSrc  = tomlAsString nodes tp specSrcId
+            let specSha  = oaToLowerAscii (tomlAsString nodes tp specShaId)
+            let expOps   = if specExpId >= 0 && tomlKind nodes specExpId = TOML_INT then tomlAsInt nodes specExpId else -1
+            if specName.Length = 0 || specSrc.Length = 0 then
+                Error "Manifest [spec].name and [spec].source must be non-empty"
+            elif not (oaIsValidSha256Hex specSha) then
+                Error $"Manifest [spec].sha256 must be 64 hex chars (got '{specSha}')"
+            else
+                let lcId   = tomlTryGetPath nodes tp rootId "policy.lifecycle"
+                let taxId  = tomlTryGetPath nodes tp rootId "policy.taxonomy_override"
+                let presId = tomlTryGetPath nodes tp rootId "policy.preserve_json_schemas"
+                match oaRequirePinnedFile nodes tp lcId "policy.lifecycle" with
+                | Error e -> Error e
+                | Ok lcRef ->
+                    match oaRequirePinnedFile nodes tp taxId "policy.taxonomy_override" with
+                    | Error e -> Error e
+                    | Ok taxRef ->
+                        match oaRequirePinnedFile nodes tp presId "policy.preserve_json_schemas" with
+                        | Error e -> Error e
+                        | Ok presRef ->
+                            // Parse ordered [[overlay]] tables
+                            let ovArrId = tomlTryGetPath nodes tp rootId "overlay"
+                            let mutable ovErr = ""
+                            let mutable ovCount = 0
+                            if ovArrId >= 0 then
+                                if tomlKind nodes ovArrId <> TOML_ARRAY then
+                                    ovErr <- "Manifest [[overlay]] must be an array of tables"
+                                else
+                                    ovCount <- tomlChildCount nodes ovArrId
+                            let overlays : PinnedFileRef array = Array.create ovCount { Path = ""; Sha256 = "" }
+                            if ovErr.Length = 0 && ovCount > 0 then
+                                let mutable cur = tomlFirstChild nodes ovArrId
+                                let mutable idx = 0
+                                while ovErr.Length = 0 && cur >= 0 && idx < ovCount do
+                                    match oaRequirePinnedFile nodes tp cur $"overlay[{idx}]" with
+                                    | Error e -> ovErr <- e
+                                    | Ok r -> overlays.[idx] <- r
+                                    cur <- tomlNextSibling nodes cur
+                                    idx <- idx + 1
+                            if ovErr.Length > 0 then Error ovErr
+                            else
+                                // Parse [[projection]] tables
+                                let projArrId = tomlTryGetPath nodes tp rootId "projection"
+                                let mutable projErr = ""
+                                let mutable projCount = 0
+                                if projArrId >= 0 then
+                                    if tomlKind nodes projArrId <> TOML_ARRAY then
+                                        projErr <- "Manifest [[projection]] must be an array of tables"
+                                    else
+                                        projCount <- tomlChildCount nodes projArrId
+                                let projections : ProjectionSpec array = Array.create projCount { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
+                                if projErr.Length = 0 && projCount > 0 then
+                                    let mutable cur = tomlFirstChild nodes projArrId
+                                    let mutable idx = 0
+                                    while projErr.Length = 0 && cur >= 0 && idx < projCount do
+                                        let nId = tomlTryGetPath nodes tp cur "name"
+                                        let oId = tomlTryGetPath nodes tp cur "operation"
+                                        let fId = tomlTryGetPath nodes tp cur "fields"
+                                        if nId < 0 || tomlKind nodes nId <> TOML_STRING then
+                                            projErr <- $"Manifest projection[{idx}] missing string 'name'"
+                                        elif oId < 0 || tomlKind nodes oId <> TOML_STRING then
+                                            projErr <- $"Manifest projection[{idx}] missing string 'operation'"
+                                        elif fId < 0 || tomlKind nodes fId <> TOML_ARRAY then
+                                            projErr <- $"Manifest projection[{idx}] missing string array 'fields'"
+                                        else
+                                            let fc = tomlChildCount nodes fId
+                                            let fields : string array = Array.create fc ""
+                                            let mutable fcur = tomlFirstChild nodes fId
+                                            let mutable fi = 0
+                                            while projErr.Length = 0 && fcur >= 0 && fi < fc do
+                                                if tomlKind nodes fcur <> TOML_STRING then
+                                                    projErr <- $"Manifest projection[{idx}].fields[{fi}] must be a string"
+                                                else
+                                                    fields.[fi] <- tomlAsString nodes tp fcur
+                                                fcur <- tomlNextSibling nodes fcur
+                                                fi <- fi + 1
+                                            if projErr.Length = 0 then
+                                                projections.[idx] <- {
+                                                    Name = tomlAsString nodes tp nId
+                                                    OperationId = tomlAsString nodes tp oId
+                                                    Fields = fields
+                                                }
+                                        cur <- tomlNextSibling nodes cur
+                                        idx <- idx + 1
+                                if projErr.Length > 0 then Error projErr
+                                else
+                                    Ok {
+                                        SpecName = specName
+                                        SpecSource = specSrc
+                                        SpecSha256 = specSha
+                                        ExpectedOperations = expOps
+                                        Lifecycle = lcRef
+                                        TaxonomyOverride = taxRef
+                                        PreserveJsonSchemas = presRef
+                                        Overlays = overlays
+                                        Projections = projections
+                                    }
+
+// -------------------------------------------------------------------------
+// 2. Borrowed JSON Document Engine over Fidelity.Data.Json
+// -------------------------------------------------------------------------
+
+type OaJsonDoc = {
+    Nodes: JsonNodeSoA
+    Spans: JsonSpanSoA
+    Src: int array
+    SrcLen: int
+    EscPool: int array
+    Meta: int array
+    mutable RootId: int
+}
+
+let oaParseJsonBytes (src: int array) (srcLen: int) (extraNodes: int) (extraEsc: int) : Result<OaJsonDoc, string> =
+    if srcLen < 0 || srcLen > src.Length then
+        Error "JSON input length out of bounds"
+    else
+        let baseNodes = srcLen / 16 + 4096
+        let nodeCap = (if baseNodes > 4096 then baseNodes else 4096) + (if extraNodes > 0 then extraNodes else 0)
+        let baseEsc = srcLen / 4 + 8192
+        let escCap = (if baseEsc > 8192 then baseEsc else 8192) + (if extraEsc > 0 then extraEsc else 0)
+        let nodes = jsonNodeSoaCreate nodeCap
+        let spans = jsonSpanSoaCreate nodeCap
+        let escPool : int array = Array.zeroCreate escCap
+        let meta : int array = Array.zeroCreate 8
+        let rc = jsonParseBorrowed src srcLen nodes spans escPool meta
+        if rc <> FD_OK then
+            Error $"JSON parse failed (err={rc} at byte {meta.[3]}, nodes={meta.[0]}/{nodeCap}, esc={meta.[1]}/{escCap})"
+        else
+            Ok {
+                Nodes = nodes
+                Spans = spans
+                Src = src
+                SrcLen = srcLen
+                EscPool = escPool
+                Meta = meta
+                RootId = meta.[4]
+            }
+
+let oaDocNodeCount (doc: OaJsonDoc) : int = doc.Meta.[0]
+let oaDocEscLen (doc: OaJsonDoc) : int = doc.Meta.[1]
+
+let oaDocKind (doc: OaJsonDoc) (id: int) : int =
+    if id >= 0 && id < doc.Meta.[0] then doc.Nodes.Kind.[id] else -1
+
+let oaDocCount (doc: OaJsonDoc) (id: int) : int =
+    if id >= 0 && id < doc.Meta.[0] then
+        let k = doc.Nodes.Kind.[id]
+        if k = JSON_OBJECT || k = JSON_ARRAY then doc.Nodes.Data1.[id] else 0
+    else 0
+
+let oaDocSliceEqStr (doc: OaJsonDoc) (off: int) (len: int) (lit: string) : bool =
+    jsonBorrowedEqStr doc.Src doc.SrcLen doc.EscPool off len lit
+
+let oaDocSliceToStr (doc: OaJsonDoc) (off: int) (len: int) : string =
+    jsonBorrowedToStr doc.Src doc.SrcLen doc.EscPool off len
+
+let oaDocStr (doc: OaJsonDoc) (id: int) : string =
+    if id >= 0 && id < doc.Meta.[0] && doc.Nodes.Kind.[id] = JSON_STRING then
+        jsonBorrowedToStr doc.Src doc.SrcLen doc.EscPool doc.Nodes.Data0.[id] doc.Nodes.Data1.[id]
+    else ""
+
+let oaDocKey (doc: OaJsonDoc) (id: int) : string =
+    if id >= 0 && id < doc.Meta.[0] then
+        jsonBorrowedToStr doc.Src doc.SrcLen doc.EscPool doc.Nodes.KeyOff.[id] doc.Nodes.KeyLen.[id]
+    else ""
+
+let oaDocNumText (doc: OaJsonDoc) (id: int) : string =
+    if id >= 0 && id < doc.Meta.[0] && doc.Nodes.Kind.[id] = JSON_NUM_LIT then
+        jsonBorrowedToStr doc.Src doc.SrcLen doc.EscPool doc.Nodes.Data0.[id] doc.Nodes.Data1.[id]
+    else ""
+
+let oaDocBool (doc: OaJsonDoc) (id: int) : int =
+    if id >= 0 && id < doc.Meta.[0] && doc.Nodes.Kind.[id] = JSON_BOOL then
+        doc.Nodes.Data0.[id]
+    else -1
+
+/// Checked linear property lookup on a JSON_OBJECT node (returns >=0 or -1 if absent).
+let oaDocProp (doc: OaJsonDoc) (objId: int) (key: string) : int =
+    if objId < 0 || objId >= doc.Meta.[0] || doc.Nodes.Kind.[objId] <> JSON_OBJECT then -1
+    else
+        let r = jsonBorrowedPropChecked doc.Nodes doc.Src doc.SrcLen doc.EscPool objId key
+        if r >= 0 then r else -1
+
+let oaDocBuildObjIndex (doc: OaJsonDoc) (objId: int) : JsonObjIndex =
+    jsonBorrowedObjIndexBuildBounded doc.Nodes doc.Meta.[0] doc.Src doc.SrcLen doc.EscPool doc.Meta.[1] objId
+
+let oaDocFindIndexed (doc: OaJsonDoc) (idx: JsonObjIndex) (key: string) : int =
+    let r = jsonBorrowedObjIndexFind idx doc.Nodes doc.Src doc.SrcLen doc.EscPool key
+    if r >= 0 then r else -1
+
+/// Append a string slice into `doc.EscPool`, returning encoded borrowed offset `(doc.SrcLen + 1) + escOff`.
+let oaDocAllocEscSlice (doc: OaJsonDoc) (buf: int array) (off: int) (len: int) : int =
+    if len = 0 then doc.SrcLen + 1
+    else
+        let escPos = doc.Meta.[1]
+        if escPos < 0 || escPos + len > doc.EscPool.Length || off < 0 || off + len > buf.Length then -1
+        else
+            let mutable i = 0
+            while i < len do
+                doc.EscPool.[escPos + i] <- buf.[off + i] &&& 255
+                i <- i + 1
+            doc.Meta.[1] <- escPos + len
+            (doc.SrcLen + 1) + escPos
+
+let oaDocAllocEscStr (doc: OaJsonDoc) (s: string) : int =
+    let n = s.Length
+    if n = 0 then doc.SrcLen + 1
+    else
+        let escPos = doc.Meta.[1]
+        if escPos < 0 || escPos + n > doc.EscPool.Length then -1
+        else
+            let mutable i = 0
+            while i < n do
+                doc.EscPool.[escPos + i] <- (int s.[i]) &&& 255
+                i <- i + 1
+            doc.Meta.[1] <- escPos + n
+            (doc.SrcLen + 1) + escPos
+
+let oaDocCopyBorrowedSlice (dst: OaJsonDoc) (srcDoc: OaJsonDoc) (off: int) (len: int) : int =
+    if len <= 0 then dst.SrcLen + 1
+    elif off <= srcDoc.SrcLen then
+        oaDocAllocEscSlice dst srcDoc.Src off len
+    else
+        oaDocAllocEscSlice dst srcDoc.EscPool (off - (srcDoc.SrcLen + 1)) len
+
+/// Deep-clone a JSON subtree from `srcDoc` into `dst` (for in-place RFC 6902 overlays).
+let rec oaDocCloneSubtree (dst: OaJsonDoc) (srcDoc: OaJsonDoc) (srcId: int) (depth: int) : int =
+    let dMeta = dst.Meta
+    if depth >= JSON_MAX_DEPTH || srcId < 0 || srcId >= srcDoc.Meta.[0] || dMeta.Length < 8 then -1
+    else
+        let k = srcDoc.Nodes.Kind.[srcId]
+        if k = JSON_NULL then
+            jsonAllocNode dst.Nodes dMeta JSON_NULL 0 0
+        elif k = JSON_BOOL then
+            jsonAllocNode dst.Nodes dMeta JSON_BOOL srcDoc.Nodes.Data0.[srcId] 0
+        elif k = JSON_STRING || k = JSON_NUM_LIT then
+            let len = srcDoc.Nodes.Data1.[srcId]
+            let newOff = oaDocCopyBorrowedSlice dst srcDoc srcDoc.Nodes.Data0.[srcId] len
+            if newOff < 0 then -1
+            else jsonAllocNode dst.Nodes dMeta k newOff len
+        elif k = JSON_ARRAY then
+            let newArr = jsonAllocNode dst.Nodes dMeta JSON_ARRAY (-1) 0
+            if newArr < 0 then -1
+            else
+                let mutable cur = jsonChildrenBeginBounded srcDoc.Nodes srcDoc.Meta.[0] srcId
+                let mutable firstChild = -1
+                let mutable lastChild = -1
+                let mutable cnt = 0
+                let mutable ok = jsonCursorErr cur = FD_OK
+                while ok && jsonCursorHasNext cur do
+                    let cid = jsonCursorCurrent cur
+                    let cloned = oaDocCloneSubtree dst srcDoc cid (depth + 1)
+                    if cloned < 0 then ok <- false
+                    else
+                        if firstChild < 0 then firstChild <- cloned
+                        else dst.Nodes.NextSib.[lastChild] <- cloned
+                        lastChild <- cloned
+                        cnt <- cnt + 1
+                        cur <- jsonChildrenNext srcDoc.Nodes cur
+                        if jsonCursorErr cur <> FD_OK then ok <- false
+                if not ok then -1
+                else
+                    dst.Nodes.Data0.[newArr] <- firstChild
+                    dst.Nodes.Data1.[newArr] <- cnt
+                    newArr
+        elif k = JSON_OBJECT then
+            let newObj = jsonAllocNode dst.Nodes dMeta JSON_OBJECT (-1) 0
+            if newObj < 0 then -1
+            else
+                let mutable cur = jsonChildrenBeginBounded srcDoc.Nodes srcDoc.Meta.[0] srcId
+                let mutable firstChild = -1
+                let mutable lastChild = -1
+                let mutable cnt = 0
+                let mutable ok = jsonCursorErr cur = FD_OK
+                while ok && jsonCursorHasNext cur do
+                    let cid = jsonCursorCurrent cur
+                    let cloned = oaDocCloneSubtree dst srcDoc cid (depth + 1)
+                    if cloned < 0 then ok <- false
+                    else
+                        let kLen = srcDoc.Nodes.KeyLen.[cid]
+                        let newKOff = oaDocCopyBorrowedSlice dst srcDoc srcDoc.Nodes.KeyOff.[cid] kLen
+                        if newKOff < 0 then ok <- false
+                        else
+                            dst.Nodes.KeyOff.[cloned] <- newKOff
+                            dst.Nodes.KeyLen.[cloned] <- kLen
+                            if firstChild < 0 then firstChild <- cloned
+                            else dst.Nodes.NextSib.[lastChild] <- cloned
+                            lastChild <- cloned
+                            cnt <- cnt + 1
+                            cur <- jsonChildrenNext srcDoc.Nodes cur
+                            if jsonCursorErr cur <> FD_OK then ok <- false
+                if not ok then -1
+                else
+                    dst.Nodes.Data0.[newObj] <- firstChild
+                    dst.Nodes.Data1.[newObj] <- cnt
+                    newObj
+        else -1
+
+/// Exact deep JSON structural equality across two `OaJsonDoc`s (RFC 6902 `test`).
+/// Object comparison is key-order-independent; array comparison is strictly positional.
+let rec oaDocDeepEqual (a: OaJsonDoc) (aId: int) (b: OaJsonDoc) (bId: int) (depth: int) : bool =
+    if depth >= JSON_MAX_DEPTH || aId < 0 || bId < 0 || aId >= a.Meta.[0] || bId >= b.Meta.[0] then false
+    else
+        let ka = a.Nodes.Kind.[aId]
+        let kb = b.Nodes.Kind.[bId]
+        if ka <> kb then false
+        elif ka = JSON_NULL then true
+        elif ka = JSON_BOOL then a.Nodes.Data0.[aId] = b.Nodes.Data0.[bId]
+        elif ka = JSON_STRING then
+            oaDocStr a aId = oaDocStr b bId
+        elif ka = JSON_NUM_LIT then
+            oaNumCanonEqual (oaDocNumText a aId) (oaDocNumText b bId)
+        elif ka = JSON_ARRAY then
+            if a.Nodes.Data1.[aId] <> b.Nodes.Data1.[bId] then false
+            else
+                let mutable ca = jsonChildrenBeginBounded a.Nodes a.Meta.[0] aId
+                let mutable cb = jsonChildrenBeginBounded b.Nodes b.Meta.[0] bId
+                let mutable eq = jsonCursorErr ca = FD_OK && jsonCursorErr cb = FD_OK
+                while eq && jsonCursorHasNext ca && jsonCursorHasNext cb do
+                    if not (oaDocDeepEqual a (jsonCursorCurrent ca) b (jsonCursorCurrent cb) (depth + 1)) then
+                        eq <- false
+                    else
+                        ca <- jsonChildrenNext a.Nodes ca
+                        cb <- jsonChildrenNext b.Nodes cb
+                        if jsonCursorErr ca <> FD_OK || jsonCursorErr cb <> FD_OK then eq <- false
+                eq && not (jsonCursorHasNext ca) && not (jsonCursorHasNext cb)
+        elif ka = JSON_OBJECT then
+            if a.Nodes.Data1.[aId] <> b.Nodes.Data1.[bId] then false
+            else
+                let mutable ca = jsonChildrenBeginBounded a.Nodes a.Meta.[0] aId
+                let mutable eq = jsonCursorErr ca = FD_OK
+                while eq && jsonCursorHasNext ca do
+                    let cidA = jsonCursorCurrent ca
+                    let k = oaDocKey a cidA
+                    let cidB = oaDocProp b bId k
+                    if cidB < 0 || not (oaDocDeepEqual a cidA b cidB (depth + 1)) then
+                        eq <- false
+                    else
+                        ca <- jsonChildrenNext a.Nodes ca
+                        if jsonCursorErr ca <> FD_OK then eq <- false
+                eq
+        else false
+
+/// Streaming canonical SHA-256 directly over a post-overlay `OaJsonDoc` (sorted object keys,
+/// zero extra 30 MiB serialization buffer!). Guarantees effective spec digest sensitivity
+/// to any change anywhere in the document.
+let oaHashBorrowedSlice (ctx: Sha256Ctx) (doc: OaJsonDoc) (off: int) (len: int) : unit =
+    if len > 0 then
+        if off <= doc.SrcLen then sha256UpdateSlice ctx doc.Src off len
+        else sha256UpdateSlice ctx doc.EscPool (off - (doc.SrcLen + 1)) len
+
+let rec oaHashNodeCanonical (ctx: Sha256Ctx) (doc: OaJsonDoc) (id: int) (depth: int) : unit =
+    if depth < JSON_MAX_DEPTH && id >= 0 && id < doc.Meta.[0] then
+        let k = doc.Nodes.Kind.[id]
+        if k = JSON_NULL then sha256UpdateStr ctx "null"
+        elif k = JSON_BOOL then
+            if doc.Nodes.Data0.[id] <> 0 then sha256UpdateStr ctx "true" else sha256UpdateStr ctx "false"
+        elif k = JSON_NUM_LIT then
+            let (neg, sigD, exp10) = oaNormalizeJsonNumber (oaDocNumText doc id)
+            sha256UpdateStr ctx (if neg then "N-" else "N+")
+            sha256UpdateStr ctx $"{sigD.Length}:{sigD}e{exp10};"
+        elif k = JSON_STRING then
+            let slen = doc.Nodes.Data1.[id]
+            sha256UpdateStr ctx $"S{slen}:"
+            oaHashBorrowedSlice ctx doc doc.Nodes.Data0.[id] slen
+            sha256UpdateByte ctx 59 // ';'
+        elif k = JSON_ARRAY then
+            sha256UpdateByte ctx 91 // '['
+            let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] id
+            let mutable first = true
+            while jsonCursorHasNext cur do
+                if not first then sha256UpdateByte ctx 44
+                first <- false
+                oaHashNodeCanonical ctx doc (jsonCursorCurrent cur) (depth + 1)
+                cur <- jsonChildrenNext doc.Nodes cur
+            sha256UpdateByte ctx 93 // ']'
+        elif k = JSON_OBJECT then
+            sha256UpdateByte ctx 123 // '{'
+            let cnt = doc.Nodes.Data1.[id]
+            if cnt > 0 then
+                let childIds : int array = Array.zeroCreate cnt
+                let childKeys : string array = Array.create cnt ""
+                let order : int array = Array.zeroCreate cnt
+                let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] id
+                let mutable i = 0
+                while i < cnt && jsonCursorHasNext cur do
+                    let cid = jsonCursorCurrent cur
+                    childIds.[i] <- cid
+                    childKeys.[i] <- oaDocKey doc cid
+                    order.[i] <- i
+                    i <- i + 1
+                    cur <- jsonChildrenNext doc.Nodes cur
+                oaSortIndicesByKey order childKeys i
+                let mutable j = 0
+                while j < i do
+                    if j > 0 then sha256UpdateByte ctx 44
+                    let idx = order.[j]
+                    let ck = childKeys.[idx]
+                    sha256UpdateStr ctx $"K{ck.Length}:{ck}="
+                    oaHashNodeCanonical ctx doc childIds.[idx] (depth + 1)
+                    j <- j + 1
+            sha256UpdateByte ctx 125 // '}'
+
+let oaDocHashCanonical (doc: OaJsonDoc) : string =
+    let ctx = sha256Init ()
+    oaHashNodeCanonical ctx doc doc.RootId 0
+    sha256FinalHex ctx

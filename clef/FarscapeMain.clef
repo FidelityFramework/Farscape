@@ -7,6 +7,11 @@ open Farscape.BoundaryTypes
 open Farscape.Overlay
 open Farscape.HeaderIngest
 open Farscape.ContractBuilder
+open Farscape.OpenApi.Types
+open Farscape.OpenApi.Ingest
+open Farscape.OpenApi.Overlay
+open Farscape.OpenApi.Normalize
+open Farscape.OpenApi.Emit
 
 let ensureParentDir (path: string) : unit =
     let bs = fdStrToBytes path
@@ -29,16 +34,173 @@ let ensureParentDir (path: string) : unit =
             let _ = hiRunExec "mkdir" args "" "" true
             ()
 
+let dirOfPath (path: string) : string =
+    let bs = fdStrToBytes path
+    let n = path.Length
+    let mutable lastSep = -1
+    let mutable i = 0
+    while i < n do
+        if bs.[i] = 47 || bs.[i] = 92 then lastSep <- i
+        i <- i + 1
+    if lastSep >= 0 then fdSliceToStr bs 0 lastSep else "."
+
+let joinPath (baseDir: string) (rel: string) : string =
+    if rel.Length > 0 && (int rel.[0] = 47 || int rel.[0] = 92) then rel
+    elif baseDir.Length = 0 || baseDir = "." then rel
+    else baseDir + "/" + rel
+
+let readRawBuf (path: string) : Result<RawBuffer, string> =
+    let st : int array = Array.zeroCreate 64
+    let bytes = readFileBytes path st
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+        Error $"File not found or unreadable: '{path}'"
+    else
+        Ok { Bytes = bytes; Len = st.[(stSlotIdx StateSlot.SrcLen)] }
+
+let runOpenApiGenerate (argv: string array) : int =
+    if argv.Length < 3 then
+        Console.ewriteln "Usage: Farscape openapi generate <manifest.openapi.farscape.toml> [--spec <override.json>] --cat-out <name.opcat> --ops-out <Name.Ops.clef> --report-out <name.opcat.report.json>"
+        1
+    else
+        let manifestPath = argv.[2]
+        let mutable specOverride = ""
+        let mutable catOut = ""
+        let mutable opsOut = ""
+        let mutable reportOut = ""
+        let mutable flagErr = ""
+        let mutable i = 3
+        while flagErr.Length = 0 && i < argv.Length do
+            if argv.[i] = "--spec" && i + 1 < argv.Length then
+                specOverride <- argv.[i + 1]; i <- i + 2
+            elif argv.[i] = "--cat-out" && i + 1 < argv.Length then
+                catOut <- argv.[i + 1]; i <- i + 2
+            elif argv.[i] = "--ops-out" && i + 1 < argv.Length then
+                opsOut <- argv.[i + 1]; i <- i + 2
+            elif argv.[i] = "--report-out" && i + 1 < argv.Length then
+                reportOut <- argv.[i + 1]; i <- i + 2
+            else
+                flagErr <- $"Unknown or incomplete flag: '{argv.[i]}'"
+        if flagErr.Length > 0 then
+            Console.ewriteln flagErr
+            1
+        elif catOut.Length = 0 || opsOut.Length = 0 || reportOut.Length = 0 then
+            Console.ewriteln "Missing required output flags: --cat-out, --ops-out, and --report-out are all required"
+            1
+        else
+            match readRawBuf manifestPath with
+            | Error e -> Console.ewriteln $"Manifest read error: {e}"; 1
+            | Ok mBuf ->
+                match parseOpenApiManifestBytes mBuf.Bytes mBuf.Len with
+                | Error e -> Console.ewriteln $"Manifest parse error: {e}"; 1
+                | Ok manifest ->
+                    let baseDir = dirOfPath manifestPath
+                    let specPath = if specOverride.Length > 0 then specOverride else joinPath baseDir manifest.SpecSource
+                    let lcPath   = joinPath baseDir manifest.Lifecycle.Path
+                    let taxPath  = joinPath baseDir manifest.TaxonomyOverride.Path
+                    let presPath = joinPath baseDir manifest.PreserveJsonSchemas.Path
+                    match readRawBuf specPath with
+                    | Error e -> Console.ewriteln $"Spec read error: {e}"; 1
+                    | Ok specBuf ->
+                        match readRawBuf lcPath with
+                        | Error e -> Console.ewriteln $"Lifecycle policy read error: {e}"; 1
+                        | Ok lcBuf ->
+                            match readRawBuf taxPath with
+                            | Error e -> Console.ewriteln $"Taxonomy read error: {e}"; 1
+                            | Ok taxBuf ->
+                                match readRawBuf presPath with
+                                | Error e -> Console.ewriteln $"Preserve-json-schemas read error: {e}"; 1
+                                | Ok presBuf ->
+                                    let emptyRaw : RawBuffer = { Bytes = Array.zeroCreate 0; Len = 0 }
+                                    let ovBufs : RawBuffer array = Array.create manifest.Overlays.Length emptyRaw
+                                    let mutable ovErr = ""
+                                    let mutable oi = 0
+                                    while ovErr.Length = 0 && oi < manifest.Overlays.Length do
+                                        let ovPath = joinPath baseDir manifest.Overlays.[oi].Path
+                                        match readRawBuf ovPath with
+                                        | Error e -> ovErr <- $"Overlay[{oi}] read error: {e}"
+                                        | Ok b -> ovBufs.[oi] <- b
+                                        oi <- oi + 1
+                                    if ovErr.Length > 0 then
+                                        Console.ewriteln ovErr; 1
+                                    else
+                                        match readRawBuf "/proc/self/exe" with
+                                        | Error e -> Console.ewriteln $"Generator binary digest read error (/proc/self/exe): {e}"; 1
+                                        | Ok exeBuf ->
+                                            let genBuildSha = sha256HexBytes exeBuf.Bytes exeBuf.Len
+                                            let bundle : OpenApiInputBundle = {
+                                                Manifest = manifest
+                                                SpecBuf = specBuf
+                                                LifecycleBuf = lcBuf
+                                                TaxonomyBuf = taxBuf
+                                                PreserveBuf = presBuf
+                                                OverlayBufs = ovBufs
+                                                GeneratorBuildSha256 = genBuildSha
+                                            }
+                                            match oaCompileBundle bundle with
+                                            | Error e ->
+                                                Console.ewriteln $"OpenAPI compile error: {e}"
+                                                1
+                                            | Ok cat ->
+                                                let emitted = oaEmitAll cat
+                                                match oaValidateOpcat emitted.OpcatBytes emitted.OpcatBytes.Length with
+                                                | Error (ec, em) ->
+                                                    Console.ewriteln $"Internal .opcat self-validation failure ({ec}): {em}"
+                                                    1
+                                                | Ok _ ->
+                                                    ensureParentDir catOut
+                                                    ensureParentDir opsOut
+                                                    ensureParentDir reportOut
+                                                    let opsBytes = fdStrToBytes emitted.OpsClefSource
+                                                    let repBytes = fdStrToBytes emitted.ReportJson
+                                                    if writeFileBytes catOut emitted.OpcatBytes emitted.OpcatBytes.Length <> 0 then
+                                                        Console.ewriteln $"Failed to write .opcat: '{catOut}'"; 1
+                                                    elif writeFileBytes opsOut opsBytes emitted.OpsClefSource.Length <> 0 then
+                                                        Console.ewriteln $"Failed to write Ops.clef: '{opsOut}'"; 1
+                                                    elif writeFileBytes reportOut repBytes emitted.ReportJson.Length <> 0 then
+                                                        Console.ewriteln $"Failed to write report JSON: '{reportOut}'"; 1
+                                                    else
+                                                        Console.writeln $"Farscape OpenAPI OK: {manifestPath} -> {catOut} ({emitted.OpcatBytes.Length} bytes, ops={cat.EligibleOps}/{cat.TotalOps}, schemas={cat.Schemas.Length}, unions={cat.WireDisjointTagCount}+{cat.WireDisjointKindCount} wire-disjoint / {cat.PreservedUnionCount} preserved, projections={cat.Projections.Length}, opcat_sha256={emitted.OpcatSha256})"
+                                                        0
+
+let runOpenApiDiff (argv: string array) : int =
+    if argv.Length < 4 then
+        Console.ewriteln "Usage: Farscape openapi diff <old.opcat> <new.opcat>"
+        1
+    else
+        match readRawBuf argv.[2] with
+        | Error e -> Console.ewriteln $"Old opcat read error: {e}"; 1
+        | Ok oldBuf ->
+            match readRawBuf argv.[3] with
+            | Error e -> Console.ewriteln $"New opcat read error: {e}"; 1
+            | Ok newBuf ->
+                match oaValidateOpcat oldBuf.Bytes oldBuf.Len with
+                | Error (ec, em) -> Console.ewriteln $"Old opcat invalid ({ec}): {em}"; 1
+                | Ok oldV ->
+                    match oaValidateOpcat newBuf.Bytes newBuf.Len with
+                    | Error (ec, em) -> Console.ewriteln $"New opcat invalid ({ec}): {em}"; 1
+                    | Ok newV ->
+                        Console.writeln (oaDiffOpcats oldV newV)
+                        0
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length >= 1 && (argv.[0] = "--help" || argv.[0] = "-h") then
-        Console.writeln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        Console.writeln "Usage:"
+        Console.writeln "  Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        Console.writeln "  Farscape openapi generate <manifest.openapi.farscape.toml> [--spec <override.json>] --cat-out <name.opcat> --ops-out <Name.Ops.clef> --report-out <name.opcat.report.json>"
+        Console.writeln "  Farscape openapi diff <old.opcat> <new.opcat>"
         0
     elif argv.Length >= 1 && (argv.[0] = "--version" || argv.[0] = "-V") then
-        Console.writeln "Farscape 0.5.0 (pure-NTU Clef C-header FFI generator, zero .NET)"
+        Console.writeln "Farscape 0.5.0 (pure-NTU Clef C-header & OpenAPI binding/catalog generator, zero .NET)"
         0
+    elif argv.Length >= 2 && argv.[0] = "openapi" then
+        if argv.[1] = "generate" then runOpenApiGenerate argv
+        elif argv.[1] = "diff" then runOpenApiDiff argv
+        else
+            Console.ewriteln $"Unknown openapi subcommand: '{argv.[1]}' (expected 'generate' or 'diff')"
+            1
     elif argv.Length < 3 || argv.[0] <> "generate" then
-        Console.ewriteln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        Console.ewriteln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> | Farscape openapi generate <manifest.openapi.farscape.toml> ..."
         1
     else
         let overlayPath = argv.[1]

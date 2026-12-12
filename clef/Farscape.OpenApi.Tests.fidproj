@@ -1,0 +1,28 @@
+# Pure-NTU Clef Farscape.OpenApi standalone test suite manifest
+# Covers FIPS 180-4 SHA-256 KATs, lossless identifier sanitizer, synthetic positive
+# control (recursive schemas, tag/kind/preserved unions, RFC 6902 overlays, realms,
+# status classes, pagination, lenient projections), all 7 exact-reason negative
+# controls (a)-(g), and all 5 .opcat reader fault-injection controls.
+
+[package]
+name = "Farscape.OpenApi.Tests"
+version = "0.5.0"
+description = "Pure-NTU Clef verification suite for Farscape OpenAPI frontend (Farscape #238)."
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Farscape.OpenApi = { path = "./Farscape.OpenApi.fidproj" }
+
+[build]
+output = "farscape_openapi_tests"
+output_kind = "executable"
+sources = [
+    "Farscape.OpenApi.Tests.clef"
+]

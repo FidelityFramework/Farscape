@@ -1,0 +1,31 @@
+# Pure-NTU Clef Farscape OpenAPI Frontend Library
+# Authoritative specs:
+#   - Farscape Wiki: 12_OpenAPI_Binding_Generation (SHA 4b71ccdc)
+#   - Farscape #238 (and Owner Disposition #14205)
+# Zero filesystem I/O (strictly in FarscapeMain.clef), zero .NET, zero regexes.
+
+[package]
+name = "Farscape.OpenApi"
+version = "0.5.0"
+description = "Pure-NTU Clef OpenAPI 3.x frontend emitting BAREWire .opcat catalogs, lenient schema-verified Ops.clef projections, and provenance reports."
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+BAREWire = { path = "../../BAREWire/clef/BAREWire.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+
+[build]
+output = "farscape_openapi"
+output_kind = "library"
+sources = [
+    "OpenApiTypes.clef",
+    "OpenApiIngest.clef",
+    "OpenApiOverlay.clef",
+    "OpenApiNormalize.clef",
+    "OpenApiEmit.clef"
+]

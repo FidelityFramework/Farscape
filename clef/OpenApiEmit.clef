@@ -1,0 +1,1254 @@
+module Farscape.OpenApi.Emit
+
+open Fidelity.Data.SpanScanner
+open BAREWire.Cursor
+open BAREWire.Primitives
+open Farscape.OpenApi.Types
+
+// =========================================================================
+// Pure-NTU Clef BAREWire .opcat Encoder, Fail-Closed .opcat Validator/Reader,
+// BM25 Search Index Builder, <Name>.Ops.clef Generator & Provenance Reporter.
+// Zero filesystem I/O, zero .NET, zero regexes, byte-deterministic outputs.
+// =========================================================================
+
+// -------------------------------------------------------------------------
+// 1. Dynamic Byte-Buffer Builder (Growable Pure `int array` Octet Buffer)
+// -------------------------------------------------------------------------
+
+type OaByteBuf = {
+    mutable Data: int array
+    mutable Len: int
+}
+
+let oaBufCreate (initialCap: int) : OaByteBuf =
+    let cap = if initialCap > 256 then initialCap else 256
+    { Data = Array.zeroCreate cap; Len = 0 }
+
+let oaBufEnsure (b: OaByteBuf) (extra: int) : unit =
+    let need = b.Len + extra
+    if need > b.Data.Length then
+        let mutable nc = if b.Data.Length > 0 then b.Data.Length * 2 else 512
+        while nc < need do nc <- nc * 2
+        let next : int array = Array.zeroCreate nc
+        let mutable i = 0
+        while i < b.Len do next.[i] <- b.Data.[i]; i <- i + 1
+        b.Data <- next
+
+let oaBufPushByte (b: OaByteBuf) (v: int) : unit =
+    oaBufEnsure b 1
+    b.Data.[b.Len] <- v &&& 255
+    b.Len <- b.Len + 1
+
+let oaBufPushStr (b: OaByteBuf) (s: string) : unit =
+    let n = s.Length
+    if n > 0 then
+        oaBufEnsure b n
+        let dst = b.Len
+        let mutable i = 0
+        while i < n do
+            b.Data.[dst + i] <- (int s.[i]) &&& 255
+            i <- i + 1
+        b.Len <- dst + n
+
+let oaBufPushInt (b: OaByteBuf) (v: int) : unit =
+    oaBufPushStr b $"{v}"
+
+let oaBufPushJsonEscaped (b: OaByteBuf) (s: string) : unit =
+    oaBufPushByte b 34
+    let mutable i = 0
+    while i < s.Length do
+        let c = (int s.[i]) &&& 255
+        if c = 34 then oaBufPushStr b "\\\""
+        elif c = 92 then oaBufPushStr b "\\\\"
+        elif c = 10 then oaBufPushStr b "\\n"
+        elif c = 13 then oaBufPushStr b "\\r"
+        elif c = 9 then oaBufPushStr b "\\t"
+        elif c < 32 then
+            oaBufPushStr b "\\u00"
+            oaBufPushByte b (oaHexDigit (Bits.shrUnsigned c 4))
+            oaBufPushByte b (oaHexDigit (c &&& 15))
+        else
+            oaBufPushByte b c
+        i <- i + 1
+    oaBufPushByte b 34
+
+let oaBufToExact (b: OaByteBuf) : int array =
+    let out : int array = Array.zeroCreate b.Len
+    let mutable i = 0
+    while i < b.Len do out.[i] <- b.Data.[i]; i <- i + 1
+    out
+
+// -------------------------------------------------------------------------
+// 2. Deterministic BM25 Index Builder (Sorted Terms + Postings)
+// -------------------------------------------------------------------------
+
+type OaBm25Term = {
+    StrOff: int
+    StrLen: int
+    PostStart: int
+    PostCount: int
+}
+
+type OaBm25Posting = {
+    OpId: int
+    Tf: int
+}
+
+type OaBm25Index = {
+    Terms: OaBm25Term array
+    Postings: OaBm25Posting array
+}
+
+let oaIsTokChar (b: int) : bool =
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+
+let oaBuildBm25Index (cat: OaCatalog) (emitPool: OaStringPool) : OaBm25Index =
+    // Collect (term, opId) pairs across all eligible operations (incl. OpenAPI tags!),
+    // never mutating `cat.Pool` and growing per-op token buffers dynamically.
+    let mutable pairCap = cat.Ops.Length * 16 + 128
+    let mutable pairTermIds : int array = Array.zeroCreate pairCap
+    let mutable pairOpIds : int array = Array.zeroCreate pairCap
+    let mutable pairTfs : int array = Array.zeroCreate pairCap
+    let mutable pairCount = 0
+
+    let mutable termCap = 1024
+    let mutable termStrs : string array = Array.create termCap ""
+    let mutable termCount = 0
+    let termMap = oaStrMapCreate 4096
+
+    let tokScratch : int array = Array.zeroCreate 128
+    let mutable opTokIds : int array = Array.zeroCreate 256
+    let mutable opTokTfs : int array = Array.zeroCreate 256
+
+    let addTokensFromSlice (buf: int array) (off: int) (len: int) (opTokCntRef: int array) : unit =
+        let mutable i = 0
+        while i < len do
+            while i < len && not (oaIsTokChar buf.[off + i]) do i <- i + 1
+            let mutable tlen = 0
+            while i < len && oaIsTokChar buf.[off + i] do
+                if tlen < 64 then
+                    let c = buf.[off + i] &&& 255
+                    tokScratch.[tlen] <- if c >= 65 && c <= 90 then c + 32 else c
+                    tlen <- tlen + 1
+                i <- i + 1
+            if tlen >= 2 then
+                let tok = fdSliceToStr tokScratch 0 tlen
+                let mutable tid = oaStrMapTryGet termMap tok
+                if tid < 0 then
+                    if termCount >= termStrs.Length then
+                        let nc = termStrs.Length * 2
+                        let next : string array = Array.create nc ""
+                        let mutable q = 0
+                        while q < termCount do next.[q] <- termStrs.[q]; q <- q + 1
+                        termStrs <- next
+                    tid <- termCount
+                    termStrs.[tid] <- tok
+                    termCount <- termCount + 1
+                    let _ = oaStrMapSet termMap tok tid
+                    ()
+                // Increment per-op tf (grow dynamically — zero silent 256-token truncation!)
+                let curCnt = opTokCntRef.[0]
+                let mutable foundSlot = -1
+                let mutable s = 0
+                while foundSlot < 0 && s < curCnt do
+                    if opTokIds.[s] = tid then foundSlot <- s
+                    s <- s + 1
+                if foundSlot >= 0 then
+                    opTokTfs.[foundSlot] <- opTokTfs.[foundSlot] + 1
+                else
+                    if curCnt >= opTokIds.Length then
+                        let nc = opTokIds.Length * 2
+                        let nIds : int array = Array.zeroCreate nc
+                        let nTfs : int array = Array.zeroCreate nc
+                        let mutable q = 0
+                        while q < curCnt do nIds.[q] <- opTokIds.[q]; nTfs.[q] <- opTokTfs.[q]; q <- q + 1
+                        opTokIds <- nIds; opTokTfs <- nTfs
+                    opTokIds.[curCnt] <- tid
+                    opTokTfs.[curCnt] <- 1
+                    opTokCntRef.[0] <- curCnt + 1
+
+    let opTokCntRef : int array = Array.zeroCreate 1
+    let mutable oi = 0
+    while oi < cat.Ops.Length do
+        let op = cat.Ops.[oi]
+        opTokCntRef.[0] <- 0
+        addTokensFromSlice cat.Pool.Buf op.OpIdOff op.OpIdLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.GroupOff op.GroupLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.MethodNameOff op.MethodNameLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.FamilyOff op.FamilyLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.PathOff op.PathLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.TagsOff op.TagsLen opTokCntRef
+        addTokensFromSlice cat.Pool.Buf op.SummaryOff op.SummaryLen opTokCntRef
+        let cnt = opTokCntRef.[0]
+        let mutable j = 0
+        while j < cnt do
+            if pairCount >= pairTermIds.Length then
+                let nc = pairTermIds.Length * 2
+                let nt : int array = Array.zeroCreate nc
+                let no : int array = Array.zeroCreate nc
+                let nf : int array = Array.zeroCreate nc
+                let mutable q = 0
+                while q < pairCount do
+                    nt.[q] <- pairTermIds.[q]; no.[q] <- pairOpIds.[q]; nf.[q] <- pairTfs.[q]; q <- q + 1
+                pairTermIds <- nt; pairOpIds <- no; pairTfs <- nf
+            pairTermIds.[pairCount] <- opTokIds.[j]
+            pairOpIds.[pairCount] <- oi
+            pairTfs.[pairCount] <- opTokTfs.[j]
+            pairCount <- pairCount + 1
+            j <- j + 1
+        oi <- oi + 1
+
+    // Sort terms lexicographically for 100% deterministic BM25 table
+    let termOrd : int array = Array.zeroCreate termCount
+    let mutable ti = 0
+    while ti < termCount do termOrd.[ti] <- ti; ti <- ti + 1
+    oaSortIndicesByKey termOrd termStrs termCount
+
+    let oldToSorted : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
+    let mutable si = 0
+    while si < termCount do
+        oldToSorted.[termOrd.[si]] <- si
+        si <- si + 1
+
+    // Counting-sort postings by sortedTermId (preserves ascending opId order within each term!)
+    let dfCounts : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
+    let mutable pi = 0
+    while pi < pairCount do
+        let st = oldToSorted.[pairTermIds.[pi]]
+        dfCounts.[st] <- dfCounts.[st] + 1
+        pi <- pi + 1
+
+    let terms : OaBm25Term array = Array.create termCount { StrOff = 0; StrLen = 0; PostStart = 0; PostCount = 0 }
+    let writeCursor : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
+    let mutable offset = 0
+    let mutable k = 0
+    while k < termCount do
+        let origTid = termOrd.[k]
+        let (so, sl) = oaPoolAddStr emitPool termStrs.[origTid]
+        let df = dfCounts.[k]
+        terms.[k] <- { StrOff = so; StrLen = sl; PostStart = offset; PostCount = df }
+        writeCursor.[k] <- offset
+        offset <- offset + df
+        k <- k + 1
+
+    let postings : OaBm25Posting array = Array.create pairCount { OpId = 0; Tf = 0 }
+    let mutable pi2 = 0
+    while pi2 < pairCount do
+        let st = oldToSorted.[pairTermIds.[pi2]]
+        let pos = writeCursor.[st]
+        postings.[pos] <- { OpId = pairOpIds.[pi2]; Tf = pairTfs.[pi2] }
+        writeCursor.[st] <- pos + 1
+        pi2 <- pi2 + 1
+
+    { Terms = terms; Postings = postings }
+
+// -------------------------------------------------------------------------
+// 3. Byte-Deterministic BAREWire `.opcat` Binary Encoder
+// -------------------------------------------------------------------------
+
+let oaWriteU32At (buf: int array) (off: int) (v: int) : int =
+    writeU32 buf off v
+
+let oaWriteI32At (buf: int array) (off: int) (v: int) : int =
+    writeI32 buf off v
+
+let oaWriteU64At (buf: int array) (off: int) (v: int) : int =
+    writeU64 buf off v
+
+let oaReadU32At (buf: int array) (off: int) : int =
+    (buf.[off] &&& 255) |||
+    ((buf.[off + 1] &&& 255) <<< 8) |||
+    ((buf.[off + 2] &&& 255) <<< 16) |||
+    ((buf.[off + 3] &&& 255) <<< 24)
+
+let oaReadI32At (buf: int array) (off: int) : int =
+    let u = oaReadU32At buf off
+    if u >= 0x80000000 then u - 0x100000000 else u
+
+let oaReadU64At (buf: int array) (off: int) : int =
+    let lo = oaReadU32At buf off
+    let hi = oaReadU32At buf (off + 4)
+    lo ||| (hi <<< 32)
+
+/// Encode a validated `OaCatalog` into byte-deterministic BAREWire `.opcat` bytes.
+/// Does NOT mutate `cat.Pool`: clones pool locally before interning BM25 terms.
+let oaEncodeOpcat (cat: OaCatalog) : int array =
+    let emitPool = oaPoolClone cat.Pool
+    let bm25 = oaBuildBm25Index cat emitPool
+
+    let lenPool   = emitPool.Len
+    if lenPool < 0 || lenPool > 0x7FFFFFFF then Array.zeroCreate 0
+    else
+        let lenOps    = cat.Ops.Length * STRIDE_OP
+        let lenParams = cat.Params.Length * STRIDE_PARAM
+        let lenResps  = cat.Responses.Length * STRIDE_RESPONSE
+        let lenSch    = cat.Schemas.Length * STRIDE_SCHEMA
+        let lenEdges  = cat.Edges.Length * STRIDE_EDGE
+        let lenBm25   = 8 + bm25.Terms.Length * 16 + bm25.Postings.Length * 8
+
+        let offPool   = OPCAT_HEADER_TOTAL_BYTES
+        let offOps    = offPool + lenPool
+        let offParams = offOps + lenOps
+        let offResps  = offParams + lenParams
+        let offSch    = offResps + lenResps
+        let offEdges  = offSch + lenSch
+        let offBm25   = offEdges + lenEdges
+        let totalLen  = offBm25 + lenBm25
+
+        let out : int array = Array.zeroCreate totalLen
+
+        // 1. Fixed header (280 bytes)
+        let mutable p = 0
+        p <- oaWriteU32At out p OPCAT_MAGIC_U32
+        p <- oaWriteU32At out p OPCAT_FORMAT_VERSION
+        p <- oaWriteU64At out p totalLen
+        p <- oaWriteU32At out p OPCAT_SECTION_COUNT
+        p <- oaWriteU32At out p 0 // flags
+
+        // 7 SHA-256 digests (224 bytes)
+        let _ = oaHexTo32Bytes cat.SourceSpecSha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.EffectiveSpecSha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.OverlaysAggSha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.LifecycleSha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.TaxonomySha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.PreserveSha256 out p; p <- p + 32
+        let _ = oaHexTo32Bytes cat.GeneratorBuildSha256 out p; p <- p + 32
+
+        // 8 Accounting u32s (32 bytes) -> total 24 + 224 + 32 = 280 bytes
+        p <- oaWriteU32At out p cat.TotalOps
+        p <- oaWriteU32At out p cat.EligibleOps
+        p <- oaWriteU32At out p cat.RetiredOps
+        p <- oaWriteU32At out p cat.InternalOps
+        p <- oaWriteU32At out p cat.WireDisjointTagCount
+        p <- oaWriteU32At out p cat.WireDisjointKindCount
+        p <- oaWriteU32At out p cat.PreservedUnionCount
+        p <- oaWriteU32At out p cat.Schemas.Length
+
+        // 2. Section directory (7 * 28 = 196 bytes)
+        let writeDir (tag: int) (off: int) (len: int) (cnt: int) (stride: int) : unit =
+            p <- oaWriteU32At out p tag
+            p <- oaWriteU64At out p off
+            p <- oaWriteU64At out p len
+            p <- oaWriteU32At out p cnt
+            p <- oaWriteU32At out p stride
+
+        writeDir SEC_STRING_POOL offPool   lenPool   lenPool             1
+        writeDir SEC_OPS         offOps    lenOps    cat.Ops.Length      STRIDE_OP
+        writeDir SEC_PARAMS      offParams lenParams cat.Params.Length   STRIDE_PARAM
+        writeDir SEC_RESPONSES   offResps  lenResps  cat.Responses.Length STRIDE_RESPONSE
+        writeDir SEC_SCHEMAS     offSch    lenSch    cat.Schemas.Length  STRIDE_SCHEMA
+        writeDir SEC_EDGES       offEdges  lenEdges  cat.Edges.Length    STRIDE_EDGE
+        writeDir SEC_BM25        offBm25   lenBm25   bm25.Terms.Length   1
+
+        // 3. SEC_STRING_POOL
+        let mutable sp = 0
+        while sp < lenPool do
+            out.[offPool + sp] <- emitPool.Buf.[sp] &&& 255
+            sp <- sp + 1
+
+        // 4. SEC_OPS (128 bytes/entry = 32 x u32/i32 — full metadata incl. permissions, token group, tags, req media)
+        let mutable oi = 0
+        let mutable pos = offOps
+        while oi < cat.Ops.Length do
+            let op = cat.Ops.[oi]
+            pos <- oaWriteU32At out pos op.Id
+            pos <- oaWriteU32At out pos op.Method
+            pos <- oaWriteU32At out pos op.PathOff
+            pos <- oaWriteU32At out pos op.PathLen
+            pos <- oaWriteU32At out pos op.OpIdOff
+            pos <- oaWriteU32At out pos op.OpIdLen
+            pos <- oaWriteU32At out pos op.ClefIdentOff
+            pos <- oaWriteU32At out pos op.ClefIdentLen
+            pos <- oaWriteU32At out pos op.GroupOff
+            pos <- oaWriteU32At out pos op.GroupLen
+            pos <- oaWriteU32At out pos op.MethodNameOff
+            pos <- oaWriteU32At out pos op.MethodNameLen
+            pos <- oaWriteU32At out pos op.FamilyOff
+            pos <- oaWriteU32At out pos op.FamilyLen
+            pos <- oaWriteU32At out pos op.SummaryOff
+            pos <- oaWriteU32At out pos op.SummaryLen
+            pos <- oaWriteU32At out pos op.ConfirmOff
+            pos <- oaWriteU32At out pos op.ConfirmLen
+            let packedMeta = (op.Flags &&& 0xFF) ||| ((op.AuthRealm &&& 0xFF) <<< 8) ||| ((op.EnvelopeClass &&& 0xFF) <<< 16) ||| ((op.PaginationClass &&& 0xFF) <<< 24)
+            pos <- oaWriteU32At out pos packedMeta
+            pos <- oaWriteU32At out pos op.ParamStart
+            pos <- oaWriteU32At out pos op.ParamCount
+            pos <- oaWriteU32At out pos op.RespStart
+            pos <- oaWriteU32At out pos op.RespCount
+            pos <- oaWriteI32At out pos op.ReqSchemaId
+            pos <- oaWriteU32At out pos op.PermissionsOff
+            pos <- oaWriteU32At out pos op.PermissionsLen
+            pos <- oaWriteU32At out pos op.TokenGroupOff
+            pos <- oaWriteU32At out pos op.TokenGroupLen
+            pos <- oaWriteU32At out pos op.TagsOff
+            pos <- oaWriteU32At out pos op.TagsLen
+            pos <- oaWriteU32At out pos op.ReqMediaOff
+            pos <- oaWriteU32At out pos op.ReqMediaLen
+            oi <- oi + 1
+
+        // 5. SEC_PARAMS (40 bytes/entry = 10 x u32/i32)
+        let mutable pri = 0
+        pos <- offParams
+        while pri < cat.Params.Length do
+            let pr = cat.Params.[pri]
+            pos <- oaWriteU32At out pos pr.OpId
+            pos <- oaWriteU32At out pos pr.NameOff
+            pos <- oaWriteU32At out pos pr.NameLen
+            pos <- oaWriteU32At out pos pr.FlagOff
+            pos <- oaWriteU32At out pos pr.FlagLen
+            pos <- oaWriteU32At out pos pr.Location
+            pos <- oaWriteU32At out pos (if pr.Required then 1 else 0)
+            pos <- oaWriteU32At out pos (if pr.Sensitive then 1 else 0)
+            pos <- oaWriteU32At out pos pr.QueryEncoding
+            pos <- oaWriteI32At out pos pr.SchemaId
+            pri <- pri + 1
+
+        // 6. SEC_RESPONSES (28 bytes/entry = 7 x u32/i32)
+        let mutable ri = 0
+        pos <- offResps
+        while ri < cat.Responses.Length do
+            let r = cat.Responses.[ri]
+            pos <- oaWriteU32At out pos r.OpId
+            pos <- oaWriteU32At out pos r.StatusClass
+            pos <- oaWriteU32At out pos r.ExactCode
+            pos <- oaWriteU32At out pos r.MediaOff
+            pos <- oaWriteU32At out pos r.MediaLen
+            pos <- oaWriteI32At out pos r.SchemaId
+            pos <- oaWriteU32At out pos 0 // reserved
+            ri <- ri + 1
+
+        // 7. SEC_SCHEMAS (48 bytes/entry = 12 x u32/i32)
+        let mutable si = 0
+        pos <- offSch
+        while si < cat.Schemas.Length do
+            let s = cat.Schemas.[si]
+            pos <- oaWriteU32At out pos s.Id
+            pos <- oaWriteU32At out pos s.NameOff
+            pos <- oaWriteU32At out pos s.NameLen
+            pos <- oaWriteU32At out pos s.Kind
+            pos <- oaWriteU32At out pos s.UnionClass
+            pos <- oaWriteU32At out pos s.Flags
+            pos <- oaWriteU32At out pos s.DiscPropOff
+            pos <- oaWriteU32At out pos s.DiscPropLen
+            pos <- oaWriteU32At out pos s.EdgeStart
+            pos <- oaWriteU32At out pos s.EdgeCount
+            pos <- oaWriteI32At out pos s.ItemSchemaId
+            pos <- oaWriteI32At out pos s.AddlSchemaId
+            si <- si + 1
+
+        // 8. SEC_EDGES (20 bytes/entry = 5 x u32/i32)
+        let mutable ei = 0
+        pos <- offEdges
+        while ei < cat.Edges.Length do
+            let e = cat.Edges.[ei]
+            pos <- oaWriteU32At out pos e.Kind
+            pos <- oaWriteU32At out pos e.Flags
+            pos <- oaWriteU32At out pos e.NameOff
+            pos <- oaWriteU32At out pos e.NameLen
+            pos <- oaWriteI32At out pos e.TargetSchemaId
+            ei <- ei + 1
+
+        // 9. SEC_BM25
+        pos <- offBm25
+        pos <- oaWriteU32At out pos bm25.Terms.Length
+        pos <- oaWriteU32At out pos bm25.Postings.Length
+        let mutable bi = 0
+        while bi < bm25.Terms.Length do
+            let t = bm25.Terms.[bi]
+            pos <- oaWriteU32At out pos t.StrOff
+            pos <- oaWriteU32At out pos t.StrLen
+            pos <- oaWriteU32At out pos t.PostStart
+            pos <- oaWriteU32At out pos t.PostCount
+            bi <- bi + 1
+        let mutable bpi = 0
+        while bpi < bm25.Postings.Length do
+            let bp = bm25.Postings.[bpi]
+            pos <- oaWriteU32At out pos bp.OpId
+            pos <- oaWriteU32At out pos bp.Tf
+            bpi <- bpi + 1
+
+        out
+
+// -------------------------------------------------------------------------
+// 4. Fail-Closed `.opcat` Binary Reader & Validator (Single Linear Pass)
+// -------------------------------------------------------------------------
+
+type OpcatView = {
+    Bytes: int array
+    Len: int
+    SourceSpecSha256: string
+    EffectiveSpecSha256: string
+    TotalOps: int
+    EligibleOps: int
+    RetiredOps: int
+    InternalOps: int
+    WireDisjointTagCount: int
+    WireDisjointKindCount: int
+    PreservedUnionCount: int
+    PoolOff: int
+    PoolLen: int
+    OpsOff: int
+    OpsCount: int
+    ParamsOff: int
+    ParamsCount: int
+    RespsOff: int
+    RespsCount: int
+    SchemasOff: int
+    SchemasCount: int
+    EdgesOff: int
+    EdgesCount: int
+    Bm25Off: int
+    Bm25Len: int
+    Bm25TermCount: int
+    Bm25PostingCount: int
+}
+
+let oaStrSpanValid (poolLen: int) (off: int) (len: int) : bool =
+    off >= 0 && len >= 0 && off <= poolLen && len <= poolLen - off
+
+let oaRangeValid (start: int) (cnt: int) (limit: int) : bool =
+    start >= 0 && cnt >= 0 && start <= limit && cnt <= limit - start
+
+let oaSchemaTargetValid (sid: int) (schemaCount: int) : bool =
+    sid = -1 || (sid >= 0 && sid < schemaCount)
+
+/// Validate an `.opcat` binary buffer completely before exposing any lookup.
+/// Returns `Ok OpcatView` or `Error (errCode, message)` with distinct codes for:
+///   - Truncation (`OA_ERR_OPCAT_TRUNCATED`)
+///   - Bad magic/version (`OA_ERR_OPCAT_BAD_MAGIC`)
+///   - Overlapping sections (`OA_ERR_OPCAT_OVERLAP`)
+///   - Bad directory stride/length (`OA_ERR_OPCAT_OOB_SECTION`)
+///   - Out-of-bounds string-pool offset (`OA_ERR_OPCAT_BAD_STRING_OFFSET`)
+///   - Corrupt edge/param/resp range (`OA_ERR_OPCAT_BAD_EDGE_RANGE`)
+///   - Out-of-range schema-edge target ID (`OA_ERR_OPCAT_BAD_EDGE_TARGET`)
+///   - Corrupt BM25 postings (`OA_ERR_OPCAT_BAD_BM25`)
+let oaValidateOpcat (buf: int array) (bufLen: int) : Result<OpcatView, int * string> =
+    if bufLen < OPCAT_HEADER_TOTAL_BYTES || bufLen > buf.Length then
+        Error (OA_ERR_OPCAT_TRUNCATED, $"opcat truncated: length={bufLen} < header={OPCAT_HEADER_TOTAL_BYTES}")
+    else
+        let magic = oaReadU32At buf 0
+        let ver   = oaReadU32At buf 4
+        if magic <> OPCAT_MAGIC_U32 then
+            Error (OA_ERR_OPCAT_BAD_MAGIC, $"opcat invalid magic: 0x{oaBytesToHex buf 4}")
+        elif ver <> OPCAT_FORMAT_VERSION then
+            Error (OA_ERR_OPCAT_BAD_MAGIC, $"opcat unsupported version: {ver}")
+        else
+            let declTotal = oaReadU64At buf 8
+            let secCount  = oaReadU32At buf 16
+            if declTotal <> bufLen then
+                Error (OA_ERR_OPCAT_TRUNCATED, $"opcat length mismatch: header declares {declTotal} bytes, buffer has {bufLen}")
+            elif secCount <> OPCAT_SECTION_COUNT then
+                Error (OA_ERR_OPCAT_OOB_SECTION, $"opcat expected {OPCAT_SECTION_COUNT} sections, got {secCount}")
+            else
+                // Parse & validate section directory (monotone non-overlapping offsets >= header total)
+                let secTags    : int array = Array.zeroCreate OPCAT_SECTION_COUNT
+                let secOffs    : int array = Array.zeroCreate OPCAT_SECTION_COUNT
+                let secLens    : int array = Array.zeroCreate OPCAT_SECTION_COUNT
+                let secCounts  : int array = Array.zeroCreate OPCAT_SECTION_COUNT
+                let secStrides : int array = Array.zeroCreate OPCAT_SECTION_COUNT
+                let mutable errCode = OA_OK
+                let mutable errMsg = ""
+                let mutable prevEnd = OPCAT_HEADER_TOTAL_BYTES
+                let mutable si = 0
+                while errCode = OA_OK && si < OPCAT_SECTION_COUNT do
+                    let dOff = OPCAT_HEADER_FIXED_BYTES + si * OPCAT_DIR_ENTRY_BYTES
+                    let tag    = oaReadU32At buf dOff
+                    let off    = oaReadU64At buf (dOff + 4)
+                    let len    = oaReadU64At buf (dOff + 12)
+                    let cnt    = oaReadU32At buf (dOff + 20)
+                    let stride = oaReadU32At buf (dOff + 24)
+                    if tag <> si + 1 then
+                        errCode <- OA_ERR_OPCAT_OOB_SECTION
+                        errMsg <- $"opcat section[{si}] expected tag {si + 1}, got {tag}"
+                    elif off < OPCAT_HEADER_TOTAL_BYTES || off < prevEnd then
+                        errCode <- OA_ERR_OPCAT_OVERLAP
+                        errMsg <- $"opcat section[{si}] (tag={tag}) offset {off} overlaps previous end {prevEnd}"
+                    elif len < 0 || off > bufLen || len > bufLen - off then
+                        errCode <- OA_ERR_OPCAT_TRUNCATED
+                        errMsg <- $"opcat section[{si}] (tag={tag}) range [{off}..{off + len}) exceeds file length {bufLen}"
+                    elif tag <> SEC_BM25 && (stride <= 0 || cnt * stride <> len) then
+                        errCode <- OA_ERR_OPCAT_OOB_SECTION
+                        errMsg <- $"opcat section[{si}] (tag={tag}) len={len} <> count({cnt})*stride({stride})"
+                    else
+                        secTags.[si] <- tag
+                        secOffs.[si] <- off
+                        secLens.[si] <- len
+                        secCounts.[si] <- cnt
+                        secStrides.[si] <- stride
+                        prevEnd <- off + len
+                    si <- si + 1
+
+                if errCode <> OA_OK then Error (errCode, errMsg)
+                elif secStrides.[0] <> 1 || secStrides.[1] <> STRIDE_OP || secStrides.[2] <> STRIDE_PARAM || secStrides.[3] <> STRIDE_RESPONSE || secStrides.[4] <> STRIDE_SCHEMA || secStrides.[5] <> STRIDE_EDGE then
+                    Error (OA_ERR_OPCAT_OOB_SECTION, "opcat section stride mismatch")
+                elif prevEnd <> bufLen then
+                    Error (OA_ERR_OPCAT_OOB_SECTION, $"opcat trailing bytes: last section ends at {prevEnd}, buffer length is {bufLen}")
+                else
+                    let hdrTotalOps   = oaReadU32At buf 248
+                    let hdrEligOps    = oaReadU32At buf 252
+                    let hdrRetOps     = oaReadU32At buf 256
+                    let hdrIntOps     = oaReadU32At buf 260
+                    let hdrSchemasCnt = oaReadU32At buf 276
+                    let poolOff   = secOffs.[0]
+                    let poolLen   = secLens.[0]
+                    let opsOff    = secOffs.[1]
+                    let opsCnt    = secCounts.[1]
+                    let paramsOff = secOffs.[2]
+                    let paramsCnt = secCounts.[2]
+                    let respsOff  = secOffs.[3]
+                    let respsCnt  = secCounts.[3]
+                    let schOff    = secOffs.[4]
+                    let schCnt    = secCounts.[4]
+                    let edgesOff  = secOffs.[5]
+                    let edgesCnt  = secCounts.[5]
+                    let bm25Off   = secOffs.[6]
+                    let bm25Len   = secLens.[6]
+                    let bm25DirCnt = secCounts.[6]
+
+                    if hdrEligOps <> opsCnt || hdrSchemasCnt <> schCnt || hdrEligOps + hdrRetOps + hdrIntOps <> hdrTotalOps then
+                        errCode <- OA_ERR_OPCAT_OOB_SECTION
+                        errMsg <- $"opcat header accounting disagrees with sections (hdrElig={hdrEligOps} ops={opsCnt} hdrSch={hdrSchemasCnt} sch={schCnt})"
+
+                    // Validate every Op record (all string spans, enum ranges, param/resp ranges, reqSchemaId)
+                    let mutable oi = 0
+                    while errCode = OA_OK && oi < opsCnt do
+                        let baseOff = opsOff + oi * STRIDE_OP
+                        let opMeth  = oaReadU32At buf (baseOff + 4)
+                        let pathOff = oaReadU32At buf (baseOff + 8)
+                        let pathLen = oaReadU32At buf (baseOff + 12)
+                        let opIdOff = oaReadU32At buf (baseOff + 16)
+                        let opIdLen = oaReadU32At buf (baseOff + 20)
+                        let ciOff   = oaReadU32At buf (baseOff + 24)
+                        let ciLen   = oaReadU32At buf (baseOff + 28)
+                        let gOff    = oaReadU32At buf (baseOff + 32)
+                        let gLen    = oaReadU32At buf (baseOff + 36)
+                        let mnOff   = oaReadU32At buf (baseOff + 40)
+                        let mnLen   = oaReadU32At buf (baseOff + 44)
+                        let fmOff   = oaReadU32At buf (baseOff + 48)
+                        let fmLen   = oaReadU32At buf (baseOff + 52)
+                        let smOff   = oaReadU32At buf (baseOff + 56)
+                        let smLen   = oaReadU32At buf (baseOff + 60)
+                        let cfOff   = oaReadU32At buf (baseOff + 64)
+                        let cfLen   = oaReadU32At buf (baseOff + 68)
+                        let packed  = oaReadU32At buf (baseOff + 72)
+                        let realm   = (Bits.shrUnsigned packed 8) &&& 0xFF
+                        let envCls  = (Bits.shrUnsigned packed 16) &&& 0xFF
+                        let pagCls  = (Bits.shrUnsigned packed 24) &&& 0xFF
+                        let pStart  = oaReadU32At buf (baseOff + 76)
+                        let pCnt    = oaReadU32At buf (baseOff + 80)
+                        let rStart  = oaReadU32At buf (baseOff + 84)
+                        let rCnt    = oaReadU32At buf (baseOff + 88)
+                        let reqSid  = oaReadI32At buf (baseOff + 92)
+                        let pmOff   = oaReadU32At buf (baseOff + 96)
+                        let pmLen   = oaReadU32At buf (baseOff + 100)
+                        let tgOff   = oaReadU32At buf (baseOff + 104)
+                        let tgLen   = oaReadU32At buf (baseOff + 108)
+                        let tagOff  = oaReadU32At buf (baseOff + 112)
+                        let tagLen  = oaReadU32At buf (baseOff + 116)
+                        let rmOff   = oaReadU32At buf (baseOff + 120)
+                        let rmLen   = oaReadU32At buf (baseOff + 124)
+                        if not (oaStrSpanValid poolLen pathOff pathLen && oaStrSpanValid poolLen opIdOff opIdLen &&
+                                oaStrSpanValid poolLen ciOff ciLen && oaStrSpanValid poolLen gOff gLen &&
+                                oaStrSpanValid poolLen mnOff mnLen && oaStrSpanValid poolLen fmOff fmLen &&
+                                oaStrSpanValid poolLen smOff smLen && oaStrSpanValid poolLen cfOff cfLen &&
+                                oaStrSpanValid poolLen pmOff pmLen && oaStrSpanValid poolLen tgOff tgLen &&
+                                oaStrSpanValid poolLen tagOff tagLen && oaStrSpanValid poolLen rmOff rmLen) then
+                            errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                            errMsg <- $"opcat op[{oi}] has out-of-range string pool offset"
+                        elif opMeth > HTTP_TRACE || realm > REALM_R2_SIGV4 || envCls > ENV_NO_CONTENT || pagCls > PAG_CURSOR then
+                            errCode <- OA_ERR_OPCAT_OOB_SECTION
+                            errMsg <- $"opcat op[{oi}] has out-of-range enum tag"
+                        elif not (oaRangeValid pStart pCnt paramsCnt && oaRangeValid rStart rCnt respsCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_RANGE
+                            errMsg <- $"opcat op[{oi}] has corrupt param/response range"
+                        elif not (oaSchemaTargetValid reqSid schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat op[{oi}] has out-of-range reqSchemaId {reqSid} (schemaCount={schCnt})"
+                        oi <- oi + 1
+
+                    // Validate every Param record
+                    let mutable pri = 0
+                    while errCode = OA_OK && pri < paramsCnt do
+                        let baseOff = paramsOff + pri * STRIDE_PARAM
+                        let pOpId  = oaReadU32At buf baseOff
+                        let nOff   = oaReadU32At buf (baseOff + 4)
+                        let nLen   = oaReadU32At buf (baseOff + 8)
+                        let fOff   = oaReadU32At buf (baseOff + 12)
+                        let fLen   = oaReadU32At buf (baseOff + 16)
+                        let pLoc   = oaReadU32At buf (baseOff + 20)
+                        let pSid   = oaReadI32At buf (baseOff + 36)
+                        if not (oaStrSpanValid poolLen nOff nLen && oaStrSpanValid poolLen fOff fLen) then
+                            errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                            errMsg <- $"opcat param[{pri}] has out-of-range string pool offset"
+                        elif pLoc > PARAM_BODY_MEDIA then
+                            errCode <- OA_ERR_OPCAT_OOB_SECTION
+                            errMsg <- $"opcat param[{pri}] has invalid location {pLoc}"
+                        elif pOpId < 0 || pOpId >= opsCnt then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_RANGE
+                            errMsg <- $"opcat param[{pri}] references invalid opId {pOpId}"
+                        elif not (oaSchemaTargetValid pSid schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat param[{pri}] has out-of-range schemaId {pSid}"
+                        pri <- pri + 1
+
+                    // Validate every Response record
+                    let mutable ri = 0
+                    while errCode = OA_OK && ri < respsCnt do
+                        let baseOff = respsOff + ri * STRIDE_RESPONSE
+                        let rOpId = oaReadU32At buf baseOff
+                        let rCls  = oaReadU32At buf (baseOff + 4)
+                        let mOff  = oaReadU32At buf (baseOff + 12)
+                        let mLen  = oaReadU32At buf (baseOff + 16)
+                        let rSid  = oaReadI32At buf (baseOff + 20)
+                        if not (oaStrSpanValid poolLen mOff mLen) then
+                            errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                            errMsg <- $"opcat response[{ri}] has out-of-range string pool offset"
+                        elif rCls > STATUS_DEFAULT then
+                            errCode <- OA_ERR_OPCAT_OOB_SECTION
+                            errMsg <- $"opcat response[{ri}] has invalid statusClass {rCls}"
+                        elif rOpId < 0 || rOpId >= opsCnt then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_RANGE
+                            errMsg <- $"opcat response[{ri}] references invalid opId {rOpId}"
+                        elif not (oaSchemaTargetValid rSid schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat response[{ri}] has out-of-range schemaId {rSid}"
+                        ri <- ri + 1
+
+                    // Validate every Schema record (name/disc strings, enum ranges, edge range, item/addl targets)
+                    let mutable sci = 0
+                    while errCode = OA_OK && sci < schCnt do
+                        let baseOff = schOff + sci * STRIDE_SCHEMA
+                        let sIdFld = oaReadU32At buf baseOff
+                        let nOff   = oaReadU32At buf (baseOff + 4)
+                        let nLen   = oaReadU32At buf (baseOff + 8)
+                        let sKind  = oaReadU32At buf (baseOff + 12)
+                        let uCls   = oaReadU32At buf (baseOff + 16)
+                        let dOff   = oaReadU32At buf (baseOff + 24)
+                        let dLen   = oaReadU32At buf (baseOff + 28)
+                        let eStart = oaReadU32At buf (baseOff + 32)
+                        let eCnt   = oaReadU32At buf (baseOff + 36)
+                        let iSid   = oaReadI32At buf (baseOff + 40)
+                        let aSid   = oaReadI32At buf (baseOff + 44)
+                        if not (oaStrSpanValid poolLen nOff nLen && oaStrSpanValid poolLen dOff dLen) then
+                            errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                            errMsg <- $"opcat schema[{sci}] has out-of-range string pool offset"
+                        elif sIdFld <> sci || sKind > SCHEMA_PRESERVED_JSON || uCls > UNION_PRESERVED_JSON then
+                            errCode <- OA_ERR_OPCAT_OOB_SECTION
+                            errMsg <- $"opcat schema[{sci}] has invalid id/kind/unionClass"
+                        elif not (oaRangeValid eStart eCnt edgesCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_RANGE
+                            errMsg <- $"opcat schema[{sci}] has corrupt edge range [{eStart}..{eStart + eCnt}) (edgesCount={edgesCnt})"
+                        elif not (oaSchemaTargetValid iSid schCnt && oaSchemaTargetValid aSid schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat schema[{sci}] has out-of-range item/addl schema target"
+                        sci <- sci + 1
+
+                    // Validate every Edge record (kind, name string + targetSchemaId; union branch & prop edges MUST be >= 0!)
+                    let mutable ei = 0
+                    while errCode = OA_OK && ei < edgesCnt do
+                        let baseOff = edgesOff + ei * STRIDE_EDGE
+                        let eKind  = oaReadU32At buf baseOff
+                        let nOff   = oaReadU32At buf (baseOff + 8)
+                        let nLen   = oaReadU32At buf (baseOff + 12)
+                        let tSid   = oaReadI32At buf (baseOff + 16)
+                        if not (oaStrSpanValid poolLen nOff nLen) then
+                            errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                            errMsg <- $"opcat edge[{ei}] has out-of-range string pool offset"
+                        elif eKind > EDGE_MULTIPART then
+                            errCode <- OA_ERR_OPCAT_OOB_SECTION
+                            errMsg <- $"opcat edge[{ei}] has invalid edge kind {eKind}"
+                        elif (eKind = EDGE_UNION_BRANCH || eKind = EDGE_PROP) && (tSid < 0 || tSid >= schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat edge[{ei}] (kind={eKind}) has invalid targetSchemaId {tSid} (schemaCount={schCnt})"
+                        elif not (oaSchemaTargetValid tSid schCnt) then
+                            errCode <- OA_ERR_OPCAT_BAD_EDGE_TARGET
+                            errMsg <- $"opcat edge[{ei}] has out-of-range targetSchemaId {tSid} (schemaCount={schCnt})"
+                        ei <- ei + 1
+
+                    // Validate SEC_BM25 (directory count == header termCount, strict ascending term sort, valid postings)
+                    let mutable bmTerms = 0
+                    let mutable bmPosts = 0
+                    if errCode = OA_OK then
+                        if bm25Len < 8 then
+                            errCode <- OA_ERR_OPCAT_TRUNCATED
+                            errMsg <- "opcat BM25 section shorter than 8-byte header"
+                        else
+                            bmTerms <- oaReadU32At buf bm25Off
+                            bmPosts <- oaReadU32At buf (bm25Off + 4)
+                            let expectBmLen = 8 + bmTerms * 16 + bmPosts * 8
+                            if bmTerms <> bm25DirCnt then
+                                errCode <- OA_ERR_OPCAT_BAD_BM25
+                                errMsg <- $"opcat BM25 directory count ({bm25DirCnt}) disagrees with section header ({bmTerms})"
+                            elif expectBmLen <> bm25Len then
+                                errCode <- OA_ERR_OPCAT_BAD_BM25
+                                errMsg <- $"opcat BM25 length mismatch: expected {expectBmLen}, got {bm25Len}"
+                            else
+                                let mutable prevTerm = ""
+                                let mutable ti = 0
+                                while errCode = OA_OK && ti < bmTerms do
+                                    let tOff = bm25Off + 8 + ti * 16
+                                    let sOff = oaReadU32At buf tOff
+                                    let sLen = oaReadU32At buf (tOff + 4)
+                                    let pSt  = oaReadU32At buf (tOff + 8)
+                                    let pCn  = oaReadU32At buf (tOff + 12)
+                                    if not (oaStrSpanValid poolLen sOff sLen) then
+                                        errCode <- OA_ERR_OPCAT_BAD_STRING_OFFSET
+                                        errMsg <- $"opcat BM25 term[{ti}] string offset out of range"
+                                    elif not (oaRangeValid pSt pCn bmPosts) then
+                                        errCode <- OA_ERR_OPCAT_BAD_BM25
+                                        errMsg <- $"opcat BM25 term[{ti}] posting range out of bounds"
+                                    else
+                                        let curTerm = fdSliceToStr buf (poolOff + sOff) sLen
+                                        if ti > 0 && oaStrCompare prevTerm curTerm >= 0 then
+                                            errCode <- OA_ERR_OPCAT_BAD_BM25
+                                            errMsg <- $"opcat BM25 terms out of strict ascending order at index {ti}"
+                                        prevTerm <- curTerm
+                                    ti <- ti + 1
+                                let postsBase = bm25Off + 8 + bmTerms * 16
+                                let mutable pi2 = 0
+                                while errCode = OA_OK && pi2 < bmPosts do
+                                    let pOp = oaReadU32At buf (postsBase + pi2 * 8)
+                                    if pOp < 0 || pOp >= opsCnt then
+                                        errCode <- OA_ERR_OPCAT_BAD_BM25
+                                        errMsg <- $"opcat BM25 posting[{pi2}] opId {pOp} out of range"
+                                    pi2 <- pi2 + 1
+
+                    if errCode <> OA_OK then Error (errCode, errMsg)
+                    else
+                        let srcShaBuf : int array = Array.zeroCreate 32
+                        let effShaBuf : int array = Array.zeroCreate 32
+                        let mutable d = 0
+                        while d < 32 do
+                            srcShaBuf.[d] <- buf.[24 + d]
+                            effShaBuf.[d] <- buf.[56 + d]
+                            d <- d + 1
+                        Ok {
+                            Bytes = buf
+                            Len = bufLen
+                            SourceSpecSha256 = oaBytesToHex srcShaBuf 32
+                            EffectiveSpecSha256 = oaBytesToHex effShaBuf 32
+                            TotalOps = oaReadU32At buf 248
+                            EligibleOps = oaReadU32At buf 252
+                            RetiredOps = oaReadU32At buf 256
+                            InternalOps = oaReadU32At buf 260
+                            WireDisjointTagCount = oaReadU32At buf 264
+                            WireDisjointKindCount = oaReadU32At buf 268
+                            PreservedUnionCount = oaReadU32At buf 272
+                            PoolOff = poolOff
+                            PoolLen = poolLen
+                            OpsOff = opsOff
+                            OpsCount = opsCnt
+                            ParamsOff = paramsOff
+                            ParamsCount = paramsCnt
+                            RespsOff = respsOff
+                            RespsCount = respsCnt
+                            SchemasOff = schOff
+                            SchemasCount = schCnt
+                            EdgesOff = edgesOff
+                            EdgesCount = edgesCnt
+                            Bm25Off = bm25Off
+                            Bm25Len = bm25Len
+                            Bm25TermCount = bmTerms
+                            Bm25PostingCount = bmPosts
+                        }
+
+let oaViewPoolStr (v: OpcatView) (off: int) (len: int) : string =
+    if len <= 0 || off < 0 || off + len > v.PoolLen then ""
+    else fdSliceToStr v.Bytes (v.PoolOff + off) len
+
+let oaViewOpId (v: OpcatView) (denseId: int) : string =
+    if denseId < 0 || denseId >= v.OpsCount then ""
+    else
+        let baseOff = v.OpsOff + denseId * STRIDE_OP
+        oaViewPoolStr v (oaReadU32At v.Bytes (baseOff + 16)) (oaReadU32At v.Bytes (baseOff + 20))
+
+let oaViewOpPath (v: OpcatView) (denseId: int) : string =
+    if denseId < 0 || denseId >= v.OpsCount then ""
+    else
+        let baseOff = v.OpsOff + denseId * STRIDE_OP
+        oaViewPoolStr v (oaReadU32At v.Bytes (baseOff + 8)) (oaReadU32At v.Bytes (baseOff + 12))
+
+let oaViewOpMethod (v: OpcatView) (denseId: int) : int =
+    if denseId < 0 || denseId >= v.OpsCount then -1
+    else oaReadU32At v.Bytes (v.OpsOff + denseId * STRIDE_OP + 4)
+
+let oaLookupOpById (v: OpcatView) (targetOpId: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while found < 0 && i < v.OpsCount do
+        if oaViewOpId v i = targetOpId then found <- i
+        i <- i + 1
+    found
+
+/// Binary-search a lowercase token in the sorted BM25 term table; returns posting op IDs.
+let oaSearchBm25Token (v: OpcatView) (token: string) : int array =
+    let loTok = oaToLowerAscii token
+    let mutable lo = 0
+    let mutable hi = v.Bm25TermCount - 1
+    let mutable foundIdx = -1
+    while foundIdx < 0 && lo <= hi do
+        let mid = lo + (hi - lo) / 2
+        let tOff = v.Bm25Off + 8 + mid * 16
+        let s = oaViewPoolStr v (oaReadU32At v.Bytes tOff) (oaReadU32At v.Bytes (tOff + 4))
+        let cmp = oaStrCompare s loTok
+        if cmp = 0 then foundIdx <- mid
+        elif cmp < 0 then lo <- mid + 1
+        else hi <- mid - 1
+    if foundIdx < 0 then Array.zeroCreate 0
+    else
+        let tOff = v.Bm25Off + 8 + foundIdx * 16
+        let pStart = oaReadU32At v.Bytes (tOff + 8)
+        let pCount = oaReadU32At v.Bytes (tOff + 12)
+        let postsBase = v.Bm25Off + 8 + v.Bm25TermCount * 16
+        let out : int array = Array.zeroCreate pCount
+        let mutable i = 0
+        while i < pCount do
+            out.[i] <- oaReadU32At v.Bytes (postsBase + (pStart + i) * 8)
+            i <- i + 1
+        out
+
+/// Diff two validated `.opcat` catalogs by operation identity and effective digests.
+let oaDiffOpcats (oldV: OpcatView) (newV: OpcatView) : string =
+    let oldMap = oaStrMapCreate (oldV.OpsCount + 16)
+    let mutable i = 0
+    while i < oldV.OpsCount do
+        let _ = oaStrMapSet oldMap (oaViewOpId oldV i) i
+        i <- i + 1
+    let newMap = oaStrMapCreate (newV.OpsCount + 16)
+    let mutable j = 0
+    while j < newV.OpsCount do
+        let _ = oaStrMapSet newMap (oaViewOpId newV j) j
+        j <- j + 1
+    let mutable added = 0
+    let mutable removed = 0
+    let mutable changed = 0
+    let mutable a = 0
+    while a < newV.OpsCount do
+        let oid = oaViewOpId newV a
+        let prev = oaStrMapTryGet oldMap oid
+        if prev < 0 then added <- added + 1
+        elif oaViewOpPath oldV prev <> oaViewOpPath newV a || oaViewOpMethod oldV prev <> oaViewOpMethod newV a then
+            changed <- changed + 1
+        a <- a + 1
+    let mutable r = 0
+    while r < oldV.OpsCount do
+        let oid = oaViewOpId oldV r
+        if oaStrMapTryGet newMap oid < 0 then removed <- removed + 1
+        r <- r + 1
+    $"opcat diff: oldSpec={oldV.EffectiveSpecSha256} newSpec={newV.EffectiveSpecSha256} oldOps={oldV.EligibleOps} newOps={newV.EligibleOps} added={added} removed={removed} changed={changed}"
+
+// -------------------------------------------------------------------------
+// 5. Byte-Deterministic `<Name>.Ops.clef` Generator (Lenient Projections)
+// -------------------------------------------------------------------------
+
+let oaCapitalizeModuleName (name: string) : string =
+    if name.Length = 0 then "Generated"
+    else
+        let out : int array = Array.zeroCreate name.Length
+        let c0 = (int name.[0]) &&& 255
+        out.[0] <- if c0 >= 97 && c0 <= 122 then c0 - 32 else c0
+        let mutable i = 1
+        while i < name.Length do
+            let c = (int name.[i]) &&& 255
+            out.[i] <- if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) then c else 95
+            i <- i + 1
+        fdSliceToStr out 0 name.Length
+
+let oaProjClefTypeStr (leafType: int) : string =
+    if leafType = PROJ_TYPE_STRING then "string"
+    elif leafType = PROJ_TYPE_INT then "int"
+    elif leafType = PROJ_TYPE_NUMBER then "string"
+    elif leafType = PROJ_TYPE_BOOL then "bool"
+    else "int" // JSON node ID for object/array projections
+
+let oaProjDefaultExpr (leafType: int) : string =
+    if leafType = PROJ_TYPE_STRING then "\"\""
+    elif leafType = PROJ_TYPE_INT then "0"
+    elif leafType = PROJ_TYPE_NUMBER then "\"0\""
+    elif leafType = PROJ_TYPE_BOOL then "false"
+    else "-1"
+
+/// Emit `<Name>.Ops.clef`:
+/// - Catalog-digest-bound constants (`OPCAT_SHA256`, `SOURCE_SPEC_SHA256`, `EFFECTIVE_SPEC_SHA256`)
+/// - Dense operation ID constants for all projected operations (`OP_<IDENT>`)
+/// - Schema-verified lenient `Fidelity.Data.Json` projection record types & extractors
+///   that tolerate unrelated additive JSON fields while failing closed with exact field-path
+///   diagnostics on missing or mistyped projected fields.
+let oaEmitOpsClef (cat: OaCatalog) (opcatSha256: string) : string =
+    let modName = oaCapitalizeModuleName cat.SpecName
+    let b = oaBufCreate 16384
+    oaBufPushStr b $"module {modName}.Ops\n\n"
+    oaBufPushStr b "open Fidelity.Data.SpanScanner\n"
+    oaBufPushStr b "open Fidelity.Data.Json\n\n"
+    oaBufPushStr b "// AUTO-GENERATED BY Farscape.OpenApi 0.5.0 (PURE-NTU CLEF) — DO NOT EDIT\n"
+    oaBufPushStr b "// Bound to BAREWire .opcat catalog digest; lenient projections tolerate additive fields\n"
+    oaBufPushStr b "// and fail closed with exact field-path diagnostics on any schema contract violation.\n\n"
+    oaBufPushStr b $"let literal OPCAT_SHA256 = \"{opcatSha256}\"\n"
+    oaBufPushStr b $"let literal SOURCE_SPEC_SHA256 = \"{cat.SourceSpecSha256}\"\n"
+    oaBufPushStr b $"let literal EFFECTIVE_SPEC_SHA256 = \"{cat.EffectiveSpecSha256}\"\n"
+    oaBufPushStr b $"let literal TOTAL_OP_COUNT = {cat.TotalOps}\n"
+    oaBufPushStr b $"let literal ELIGIBLE_OP_COUNT = {cat.EligibleOps}\n"
+    oaBufPushStr b $"let literal SCHEMA_COUNT = {cat.Schemas.Length}\n\n"
+
+    // Emit dense operation ID constants for all projected operations (deduplicated)
+    let emittedOps = oaStrMapCreate (cat.Projections.Length + 8)
+    let mutable pi = 0
+    while pi < cat.Projections.Length do
+        let pr = cat.Projections.[pi]
+        let op = cat.Ops.[pr.OpDenseId]
+        let ident = oaPoolGetStr cat.Pool op.ClefIdentOff op.ClefIdentLen
+        if oaStrMapTryGet emittedOps ident < 0 then
+            let _ = oaStrMapSet emittedOps ident 1
+            oaBufPushStr b $"let literal OP_{ident} = {pr.OpDenseId}\n"
+        pi <- pi + 1
+    oaBufPushStr b "\n"
+
+    // Shared checked lenient field-extraction helpers (zero allocations on success)
+    oaBufPushStr b "let projGetProp (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (objId: int) (key: string) : int =\n"
+    oaBufPushStr b "    let r = jsonBorrowedPropChecked nodes src srcLen escPool objId key\n"
+    oaBufPushStr b "    if r >= 0 then r else -1\n\n"
+
+    // Emit each verified [[projection]] record type + lenient extractor
+    let mutable pj = 0
+    while pj < cat.Projections.Length do
+        let pr = cat.Projections.[pj]
+        let recName = oaSanitizeClefIdent pr.Name
+        oaBufPushStr b $"type {recName} = {{\n"
+        let mutable fi = 0
+        while fi < pr.Fields.Length do
+            let f = pr.Fields.[fi]
+            oaBufPushStr b $"    {f.ClefFieldName}: {oaProjClefTypeStr f.LeafType}\n"
+            fi <- fi + 1
+        oaBufPushStr b "}\n\n"
+
+        // Determine whether this projection iterates an array prefix (e.g. `result[]` or `result.buckets[]`)
+        let mutable arrayPrefixSteps = 0
+        if pr.Fields.Length > 0 then
+            let st0 = pr.Fields.[0].Steps
+            let mutable s = 0
+            while arrayPrefixSteps = 0 && s < st0.Length do
+                if st0.[s].IsArrayElem then arrayPrefixSteps <- s + 1
+                s <- s + 1
+
+        if arrayPrefixSteps > 0 then
+            // Array projection: navigate prefix steps to array node, iterate elements leniently
+            let st0 = pr.Fields.[0].Steps
+            oaBufPushStr b $"let project{recName} (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (meta: int array) (rootId: int) : Result<{recName} array, string> =\n"
+            oaBufPushStr b "    let mutable arrNode = rootId\n"
+            let mutable s = 0
+            while s < arrayPrefixSteps do
+                oaBufPushStr b $"    arrNode <- if arrNode >= 0 then projGetProp nodes src srcLen escPool arrNode \"{st0.[s].PropName}\" else -1\n"
+                s <- s + 1
+            oaBufPushStr b "    if arrNode < 0 || jsonKind nodes arrNode <> JSON_ARRAY then\n"
+            oaBufPushStr b $"        Error \"missing or non-array field '{st0.[arrayPrefixSteps - 1].PropName}' for {recName}\"\n"
+            oaBufPushStr b "    else\n"
+            oaBufPushStr b "        let cnt = jsonCount nodes arrNode\n"
+            oaBufPushStr b $"        let defItem : {recName} = {{ "
+            let mutable di = 0
+            while di < pr.Fields.Length do
+                if di > 0 then oaBufPushStr b "; "
+                oaBufPushStr b $"{pr.Fields.[di].ClefFieldName} = {oaProjDefaultExpr pr.Fields.[di].LeafType}"
+                di <- di + 1
+            oaBufPushStr b " }\n"
+            oaBufPushStr b $"        let out : {recName} array = Array.create cnt defItem\n"
+            oaBufPushStr b "        let mutable cur = jsonChildrenBeginBounded nodes meta.[0] arrNode\n"
+            oaBufPushStr b "        let mutable idx = 0\n"
+            oaBufPushStr b "        let mutable err = \"\"\n"
+            oaBufPushStr b "        while err.Length = 0 && idx < cnt && jsonCursorHasNext cur do\n"
+            oaBufPushStr b "            let elem = jsonCursorCurrent cur\n"
+            let mutable fi2 = 0
+            while fi2 < pr.Fields.Length do
+                let f = pr.Fields.[fi2]
+                let vName = $"v_{fi2}"
+                oaBufPushStr b $"            let mutable n_{fi2} = elem\n"
+                let mutable st = arrayPrefixSteps
+                while st < f.Steps.Length do
+                    oaBufPushStr b $"            n_{fi2} <- if n_{fi2} >= 0 then projGetProp nodes src srcLen escPool n_{fi2} \"{f.Steps.[st].PropName}\" else -1\n"
+                    st <- st + 1
+                if f.LeafType = PROJ_TYPE_STRING then
+                    oaBufPushStr b $"            let mutable {vName} = \"\"\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonKind nodes n_{fi2} <> JSON_STRING then err <- $\"type mismatch at {f.RawPath} (expected string) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- jsonBorrowedAsString nodes src srcLen escPool n_{fi2}\n"
+                elif f.LeafType = PROJ_TYPE_INT then
+                    oaBufPushStr b $"            let mutable {vName} = 0\n"
+                    oaBufPushStr b $"            let iOut_{fi2} : int array = Array.zeroCreate 1\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonBorrowedTryAsInt64 nodes src srcLen n_{fi2} iOut_{fi2} = 0 then err <- $\"type mismatch at {f.RawPath} (expected int) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- iOut_{fi2}.[0]\n"
+                elif f.LeafType = PROJ_TYPE_BOOL then
+                    oaBufPushStr b $"            let mutable {vName} = false\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonKind nodes n_{fi2} <> JSON_BOOL then err <- $\"type mismatch at {f.RawPath} (expected bool) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- (jsonAsBool nodes n_{fi2} = 1)\n"
+                elif f.LeafType = PROJ_TYPE_NUMBER then
+                    oaBufPushStr b $"            let mutable {vName} = \"0\"\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonKind nodes n_{fi2} <> JSON_NUM_LIT then err <- $\"type mismatch at {f.RawPath} (expected number) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- jsonBorrowedNumText nodes src srcLen n_{fi2}\n"
+                elif f.LeafType = PROJ_TYPE_OBJECT then
+                    oaBufPushStr b $"            let mutable {vName} = -1\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonKind nodes n_{fi2} <> JSON_OBJECT then err <- $\"type mismatch at {f.RawPath} (expected object) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- n_{fi2}\n"
+                else
+                    oaBufPushStr b $"            let mutable {vName} = -1\n"
+                    oaBufPushStr b $"            if n_{fi2} < 0 then err <- $\"missing field {f.RawPath} at element {{idx}}\"\n"
+                    oaBufPushStr b $"            elif jsonKind nodes n_{fi2} <> JSON_ARRAY then err <- $\"type mismatch at {f.RawPath} (expected array) at element {{idx}}\"\n"
+                    oaBufPushStr b $"            else {vName} <- n_{fi2}\n"
+                fi2 <- fi2 + 1
+            oaBufPushStr b "            if err.Length = 0 then\n"
+            oaBufPushStr b $"                let item : {recName} = {{ "
+            let mutable fi3 = 0
+            while fi3 < pr.Fields.Length do
+                if fi3 > 0 then oaBufPushStr b "; "
+                oaBufPushStr b $"{pr.Fields.[fi3].ClefFieldName} = v_{fi3}"
+                fi3 <- fi3 + 1
+            oaBufPushStr b " }\n"
+            oaBufPushStr b "                out.[idx] <- item\n"
+            oaBufPushStr b "            idx <- idx + 1\n"
+            oaBufPushStr b "            cur <- jsonChildrenNext nodes cur\n"
+            oaBufPushStr b "        if err.Length > 0 then Error err else Ok out\n\n"
+        else
+            // Single-object projection (e.g. `result.jwt:string`)
+            oaBufPushStr b $"let project{recName} (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (rootId: int) : Result<{recName}, string> =\n"
+            oaBufPushStr b "    let mutable err = \"\"\n"
+            let mutable fi2 = 0
+            while fi2 < pr.Fields.Length do
+                let f = pr.Fields.[fi2]
+                let vName = $"v_{fi2}"
+                oaBufPushStr b $"    let mutable n_{fi2} = rootId\n"
+                let mutable st = 0
+                while st < f.Steps.Length do
+                    oaBufPushStr b $"    n_{fi2} <- if n_{fi2} >= 0 then projGetProp nodes src srcLen escPool n_{fi2} \"{f.Steps.[st].PropName}\" else -1\n"
+                    st <- st + 1
+                if f.LeafType = PROJ_TYPE_STRING then
+                    oaBufPushStr b $"    let mutable {vName} = \"\"\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonKind nodes n_{fi2} <> JSON_STRING then err <- \"type mismatch at {f.RawPath} (expected string)\"\n"
+                    oaBufPushStr b $"        else {vName} <- jsonBorrowedAsString nodes src srcLen escPool n_{fi2}\n"
+                elif f.LeafType = PROJ_TYPE_INT then
+                    oaBufPushStr b $"    let mutable {vName} = 0\n"
+                    oaBufPushStr b $"    let iOut_{fi2} : int array = Array.zeroCreate 1\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonBorrowedTryAsInt64 nodes src srcLen n_{fi2} iOut_{fi2} = 0 then err <- \"type mismatch at {f.RawPath} (expected int)\"\n"
+                    oaBufPushStr b $"        else {vName} <- iOut_{fi2}.[0]\n"
+                elif f.LeafType = PROJ_TYPE_BOOL then
+                    oaBufPushStr b $"    let mutable {vName} = false\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonKind nodes n_{fi2} <> JSON_BOOL then err <- \"type mismatch at {f.RawPath} (expected bool)\"\n"
+                    oaBufPushStr b $"        else {vName} <- (jsonAsBool nodes n_{fi2} = 1)\n"
+                elif f.LeafType = PROJ_TYPE_NUMBER then
+                    oaBufPushStr b $"    let mutable {vName} = \"0\"\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonKind nodes n_{fi2} <> JSON_NUM_LIT then err <- \"type mismatch at {f.RawPath} (expected number)\"\n"
+                    oaBufPushStr b $"        else {vName} <- jsonBorrowedNumText nodes src srcLen n_{fi2}\n"
+                elif f.LeafType = PROJ_TYPE_OBJECT then
+                    oaBufPushStr b $"    let mutable {vName} = -1\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonKind nodes n_{fi2} <> JSON_OBJECT then err <- \"type mismatch at {f.RawPath} (expected object)\"\n"
+                    oaBufPushStr b $"        else {vName} <- n_{fi2}\n"
+                else
+                    oaBufPushStr b $"    let mutable {vName} = -1\n"
+                    oaBufPushStr b $"    if err.Length = 0 then\n"
+                    oaBufPushStr b $"        if n_{fi2} < 0 then err <- \"missing field {f.RawPath}\"\n"
+                    oaBufPushStr b $"        elif jsonKind nodes n_{fi2} <> JSON_ARRAY then err <- \"type mismatch at {f.RawPath} (expected array)\"\n"
+                    oaBufPushStr b $"        else {vName} <- n_{fi2}\n"
+                fi2 <- fi2 + 1
+            oaBufPushStr b "    if err.Length > 0 then Error err\n"
+            oaBufPushStr b "    else\n"
+            oaBufPushStr b $"        let item : {recName} = {{ "
+            let mutable fi3 = 0
+            while fi3 < pr.Fields.Length do
+                if fi3 > 0 then oaBufPushStr b "; "
+                oaBufPushStr b $"{pr.Fields.[fi3].ClefFieldName} = v_{fi3}"
+                fi3 <- fi3 + 1
+            oaBufPushStr b " }\n"
+            oaBufPushStr b "        Ok item\n\n"
+        pj <- pj + 1
+
+    fdSliceToStr b.Data 0 b.Len
+
+// -------------------------------------------------------------------------
+// 6. Byte-Deterministic `<name>.opcat.report.json` Provenance Emitter
+// -------------------------------------------------------------------------
+
+let oaEmitReportJson (cat: OaCatalog) (opcatSha256: string) (opcatBytes: int) (opsClefSha256: string) : string =
+    let b = oaBufCreate 4096
+    oaBufPushStr b "{\n"
+    oaBufPushStr b "  \"status\": \"PASS\",\n"
+    oaBufPushStr b "  \"specName\": "; oaBufPushJsonEscaped b cat.SpecName; oaBufPushStr b ",\n"
+    oaBufPushStr b "  \"digests\": {\n"
+    oaBufPushStr b "    \"sourceSpecSha256\": "; oaBufPushJsonEscaped b cat.SourceSpecSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"effectiveSpecSha256\": "; oaBufPushJsonEscaped b cat.EffectiveSpecSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"overlaysAggSha256\": "; oaBufPushJsonEscaped b cat.OverlaysAggSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"lifecycleSha256\": "; oaBufPushJsonEscaped b cat.LifecycleSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"taxonomySha256\": "; oaBufPushJsonEscaped b cat.TaxonomySha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"preserveJsonSchemasSha256\": "; oaBufPushJsonEscaped b cat.PreserveSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"generatorBuildSha256\": "; oaBufPushJsonEscaped b cat.GeneratorBuildSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"opcatSha256\": "; oaBufPushJsonEscaped b opcatSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"opsClefSha256\": "; oaBufPushJsonEscaped b opsClefSha256; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"overlaySha256s\": ["
+    let mutable oi = 0
+    while oi < cat.OverlayShas.Length do
+        if oi > 0 then oaBufPushStr b ", "
+        oaBufPushJsonEscaped b cat.OverlayShas.[oi]
+        oi <- oi + 1
+    oaBufPushStr b "]\n"
+    oaBufPushStr b "  },\n"
+    oaBufPushStr b "  \"operations\": {\n"
+    oaBufPushStr b "    \"source\": "; oaBufPushInt b cat.TotalOps; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"eligible\": "; oaBufPushInt b cat.EligibleOps; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"retired\": "; oaBufPushInt b cat.RetiredOps; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"internal\": "; oaBufPushInt b cat.InternalOps; oaBufPushStr b "\n"
+    oaBufPushStr b "  },\n"
+    oaBufPushStr b "  \"schemas\": {\n"
+    oaBufPushStr b "    \"component\": "; oaBufPushInt b cat.ComponentSchemaCount; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"inlineUnions\": "; oaBufPushInt b cat.InlineUnionCount; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"total\": "; oaBufPushInt b cat.Schemas.Length; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"edges\": "; oaBufPushInt b cat.Edges.Length; oaBufPushStr b "\n"
+    oaBufPushStr b "  },\n"
+    oaBufPushStr b "  \"unions\": {\n"
+    oaBufPushStr b "    \"wireDisjointTag\": "; oaBufPushInt b cat.WireDisjointTagCount; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"wireDisjointKind\": "; oaBufPushInt b cat.WireDisjointKindCount; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"wireDisjointTotal\": "; oaBufPushInt b (cat.WireDisjointTagCount + cat.WireDisjointKindCount); oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"preservedJson\": "; oaBufPushInt b cat.PreservedUnionCount; oaBufPushStr b ",\n"
+    oaBufPushStr b "    \"uncovered\": "; oaBufPushInt b cat.UncoveredUnionCount; oaBufPushStr b "\n"
+    oaBufPushStr b "  },\n"
+    oaBufPushStr b "  \"overlaysAppliedOps\": "; oaBufPushInt b cat.AllOfOverlaysApplied; oaBufPushStr b ",\n"
+    oaBufPushStr b "  \"projectionsVerified\": "; oaBufPushInt b cat.Projections.Length; oaBufPushStr b ",\n"
+    oaBufPushStr b "  \"opcatBytes\": "; oaBufPushInt b opcatBytes; oaBufPushStr b "\n"
+    oaBufPushStr b "}\n"
+    fdSliceToStr b.Data 0 b.Len
+
+type OaEmitOutputs = {
+    Catalog: OaCatalog
+    OpcatBytes: int array
+    OpcatSha256: string
+    OpsClefSource: string
+    OpsClefSha256: string
+    ReportJson: string
+    ReportSha256: string
+}
+
+let oaEmitAll (cat: OaCatalog) : OaEmitOutputs =
+    let opcatBytes = oaEncodeOpcat cat
+    let opcatSha = sha256HexBytes opcatBytes opcatBytes.Length
+    let opsSrc = oaEmitOpsClef cat opcatSha
+    let opsSha = sha256HexStr opsSrc
+    let repJson = oaEmitReportJson cat opcatSha opcatBytes.Length opsSha
+    let repSha = sha256HexStr repJson
+    {
+        Catalog = cat
+        OpcatBytes = opcatBytes
+        OpcatSha256 = opcatSha
+        OpsClefSource = opsSrc
+        OpsClefSha256 = opsSha
+        ReportJson = repJson
+        ReportSha256 = repSha
+    }

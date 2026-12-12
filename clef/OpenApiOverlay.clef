@@ -1,0 +1,563 @@
+module Farscape.OpenApi.Overlay
+
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Farscape.OpenApi.Types
+open Farscape.OpenApi.Ingest
+
+// =========================================================================
+// Pure-NTU Clef SHA-256 Pin Verification, Ordered RFC 6902 Overlay Engine,
+// and Lifecycle Operation-Policy Validator.
+// Zero-fallback contract:
+//   - Any SHA-256 mismatch FAILS CLOSED immediately.
+//   - Every RFC 6902 `replace` MUST have an immediately preceding exact-pointer
+//     `test` precondition that succeeded (no unguarded replacements).
+//   - Any failed `test`, dangling pointer, bad escape, or unknown op FAILS CLOSED.
+//   - Lifecycle policy accounting MUST equal source operations exactly.
+// =========================================================================
+
+let oaVerifySha256Pin (label: string) (expectedHex: string) (buf: int array) (len: int) : Result<string, string> =
+    let actual = sha256HexBytes buf len
+    let exp = oaToLowerAscii expectedHex
+    if actual <> exp then
+        Error $"SHA-256 pin mismatch for {label}: expected={exp}, actual={actual}"
+    else
+        Ok actual
+
+// -------------------------------------------------------------------------
+// RFC 6901 JSON Pointer Decoder (`~1` -> `/`, `~0` -> `~`)
+// -------------------------------------------------------------------------
+
+let oaDecodeJsonPointer (ptr: string) : Result<string array, string> =
+    let n = ptr.Length
+    if n = 0 then Ok (Array.create 0 "")
+    elif int ptr.[0] <> 47 then
+        Error $"Invalid RFC 6901 JSON Pointer '{ptr}' (must start with '/')"
+    else
+        let mutable segCount = 0
+        let mutable i = 0
+        while i < n do
+            if int ptr.[i] = 47 then segCount <- segCount + 1
+            i <- i + 1
+        let segs : string array = Array.create segCount ""
+        let scratch : int array = Array.zeroCreate (n + 4)
+        let mutable si = 0
+        let mutable pos = 1
+        let mutable err = ""
+        while err.Length = 0 && si < segCount do
+            let mutable outLen = 0
+            while err.Length = 0 && pos < n && int ptr.[pos] <> 47 do
+                let b = int ptr.[pos]
+                if b = 126 then // '~'
+                    if pos + 1 >= n then
+                        err <- $"Truncated '~' escape in JSON Pointer '{ptr}'"
+                    else
+                        let nxt = int ptr.[pos + 1]
+                        if nxt = 48 then // '~0' -> '~'
+                            scratch.[outLen] <- 126
+                            outLen <- outLen + 1
+                            pos <- pos + 2
+                        elif nxt = 49 then // '~1' -> '/'
+                            scratch.[outLen] <- 47
+                            outLen <- outLen + 1
+                            pos <- pos + 2
+                        else
+                            err <- $"Invalid '~' escape in JSON Pointer '{ptr}'"
+                else
+                    scratch.[outLen] <- b &&& 255
+                    outLen <- outLen + 1
+                    pos <- pos + 1
+            if err.Length = 0 then
+                segs.[si] <- fdSliceToStr scratch 0 outLen
+                si <- si + 1
+                if pos < n && int ptr.[pos] = 47 then pos <- pos + 1
+        if err.Length > 0 then Error err else Ok segs
+
+let oaParseArrayIdx (seg: string) : int =
+    if seg = "-" then -2
+    elif seg.Length = 0 then -1
+    elif seg.Length > 1 && int seg.[0] = 48 then -1 // RFC 6901 forbids leading zeroes
+    else
+        let mutable v = 0
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < seg.Length do
+            let c = int seg.[i]
+            if c >= 48 && c <= 57 then
+                let d = c - 48
+                if v > 214748364 || (v = 214748364 && d > 7) then
+                    ok <- false
+                else
+                    v <- v * 10 + d
+            else
+                ok <- false
+            i <- i + 1
+        if ok then v else -1
+
+// -------------------------------------------------------------------------
+// Fast Pointer Resolution & Mutation on In-Place `OaJsonDoc`
+// -------------------------------------------------------------------------
+
+type OaPatchCache = {
+    PathsId: int
+    mutable PathsIdx: JsonObjIndex
+    mutable PathsIdxValid: bool
+    SchemasId: int
+    mutable SchemasIdx: JsonObjIndex
+    mutable SchemasIdxValid: bool
+}
+
+let oaCreatePatchCache (doc: OaJsonDoc) : OaPatchCache =
+    let pathsId = oaDocProp doc doc.RootId "paths"
+    let compsId = oaDocProp doc doc.RootId "components"
+    let schemasId = if compsId >= 0 then oaDocProp doc compsId "schemas" else -1
+    let pIdx = if pathsId >= 0 then oaDocBuildObjIndex doc pathsId else oaDocBuildObjIndex doc (-1)
+    let sIdx = if schemasId >= 0 then oaDocBuildObjIndex doc schemasId else oaDocBuildObjIndex doc (-1)
+    {
+        PathsId = pathsId
+        PathsIdx = pIdx
+        PathsIdxValid = pathsId >= 0 && pIdx.Err = FD_OK
+        SchemasId = schemasId
+        SchemasIdx = sIdx
+        SchemasIdxValid = schemasId >= 0 && sIdx.Err = FD_OK
+    }
+
+let oaStepChild (doc: OaJsonDoc) (cache: OaPatchCache) (curId: int) (seg: string) : int =
+    let k = oaDocKind doc curId
+    if k = JSON_OBJECT then
+        if curId = cache.PathsId && cache.PathsIdxValid then
+            oaDocFindIndexed doc cache.PathsIdx seg
+        elif curId = cache.SchemasId && cache.SchemasIdxValid then
+            oaDocFindIndexed doc cache.SchemasIdx seg
+        else
+            oaDocProp doc curId seg
+    elif k = JSON_ARRAY then
+        let idx = oaParseArrayIdx seg
+        if idx < 0 then -1
+        else
+            let r = jsonItemChecked doc.Nodes curId idx
+            if r >= 0 then r else -1
+    else -1
+
+let oaResolvePointer (doc: OaJsonDoc) (cache: OaPatchCache) (segs: string array) (stopBeforeLast: bool) : int =
+    let lim = if stopBeforeLast then segs.Length - 1 else segs.Length
+    let mutable cur = doc.RootId
+    let mutable i = 0
+    while cur >= 0 && i < lim do
+        cur <- oaStepChild doc cache cur segs.[i]
+        i <- i + 1
+    cur
+
+let oaObjectInsertOrReplace (doc: OaJsonDoc) (cache: OaPatchCache) (parentId: int) (key: string) (newValId: int) (mustExist: bool) (allowOverwriteExisting: bool) : Result<unit, string> =
+    if oaDocKind doc parentId <> JSON_OBJECT then
+        Error "RFC 6902 parent is not a JSON object"
+    else
+        let mutable prev = -1
+        let mutable cur = doc.Nodes.Data0.[parentId]
+        let mutable found = -1
+        let mutable guard = 0
+        let maxN = doc.Meta.[0]
+        while cur >= 0 && found < 0 && guard <= maxN do
+            if oaDocKey doc cur = key then found <- cur
+            else
+                prev <- cur
+                cur <- doc.Nodes.NextSib.[cur]
+            guard <- guard + 1
+        if found >= 0 then
+            if not allowOverwriteExisting then
+                Error $"RFC 6902 add/move would silently overwrite existing key '{key}' without preceding matching 'test'"
+            else
+                // Splice newValId in place of found, preserving key and sibling chain
+                let nextSib = doc.Nodes.NextSib.[found]
+                doc.Nodes.KeyOff.[newValId] <- doc.Nodes.KeyOff.[found]
+                doc.Nodes.KeyLen.[newValId] <- doc.Nodes.KeyLen.[found]
+                doc.Nodes.NextSib.[newValId] <- nextSib
+                if prev < 0 then doc.Nodes.Data0.[parentId] <- newValId
+                else doc.Nodes.NextSib.[prev] <- newValId
+                if parentId = cache.PathsId then cache.PathsIdxValid <- false
+                if parentId = cache.SchemasId then cache.SchemasIdxValid <- false
+                Ok ()
+        elif mustExist then
+            Error $"RFC 6902 replace target key '{key}' does not exist"
+        else
+            let kOff = oaDocAllocEscStr doc key
+            if kOff < 0 then Error "Escape pool exhausted during RFC 6902 add"
+            else
+                doc.Nodes.KeyOff.[newValId] <- kOff
+                doc.Nodes.KeyLen.[newValId] <- key.Length
+                doc.Nodes.NextSib.[newValId] <- -1
+                if prev < 0 then doc.Nodes.Data0.[parentId] <- newValId
+                else doc.Nodes.NextSib.[prev] <- newValId
+                doc.Nodes.Data1.[parentId] <- doc.Nodes.Data1.[parentId] + 1
+                if parentId = cache.PathsId then cache.PathsIdxValid <- false
+                if parentId = cache.SchemasId then cache.SchemasIdxValid <- false
+                Ok ()
+
+let oaArrayInsertOrReplace (doc: OaJsonDoc) (parentId: int) (seg: string) (newValId: int) (isReplace: bool) : Result<unit, string> =
+    if oaDocKind doc parentId <> JSON_ARRAY then
+        Error "RFC 6902 parent is not a JSON array"
+    else
+        let cnt = doc.Nodes.Data1.[parentId]
+        let idx = oaParseArrayIdx seg
+        if isReplace then
+            if idx < 0 || idx >= cnt then Error $"RFC 6902 replace array index '{seg}' out of range (len={cnt})"
+            else
+                let mutable prev = -1
+                let mutable cur = doc.Nodes.Data0.[parentId]
+                let mutable i = 0
+                while i < idx && cur >= 0 do
+                    prev <- cur
+                    cur <- doc.Nodes.NextSib.[cur]
+                    i <- i + 1
+                if cur < 0 then Error $"RFC 6902 corrupt array chain at index {idx}"
+                else
+                    doc.Nodes.KeyOff.[newValId] <- -1
+                    doc.Nodes.KeyLen.[newValId] <- 0
+                    doc.Nodes.NextSib.[newValId] <- doc.Nodes.NextSib.[cur]
+                    if prev < 0 then doc.Nodes.Data0.[parentId] <- newValId
+                    else doc.Nodes.NextSib.[prev] <- newValId
+                    Ok ()
+        else
+            let targetIdx = if idx = -2 then cnt else idx
+            if targetIdx < 0 || targetIdx > cnt then Error $"RFC 6902 add array index '{seg}' out of range (len={cnt})"
+            else
+                let mutable prev = -1
+                let mutable cur = doc.Nodes.Data0.[parentId]
+                let mutable i = 0
+                while i < targetIdx && cur >= 0 do
+                    prev <- cur
+                    cur <- doc.Nodes.NextSib.[cur]
+                    i <- i + 1
+                doc.Nodes.KeyOff.[newValId] <- -1
+                doc.Nodes.KeyLen.[newValId] <- 0
+                doc.Nodes.NextSib.[newValId] <- cur
+                if prev < 0 then doc.Nodes.Data0.[parentId] <- newValId
+                else doc.Nodes.NextSib.[prev] <- newValId
+                doc.Nodes.Data1.[parentId] <- cnt + 1
+                Ok ()
+
+let oaRemoveAt (doc: OaJsonDoc) (cache: OaPatchCache) (parentId: int) (seg: string) : Result<int, string> =
+    let pk = oaDocKind doc parentId
+    if pk = JSON_OBJECT then
+        let mutable prev = -1
+        let mutable cur = doc.Nodes.Data0.[parentId]
+        let mutable found = -1
+        let mutable guard = 0
+        let maxN = doc.Meta.[0]
+        while cur >= 0 && found < 0 && guard <= maxN do
+            if oaDocKey doc cur = seg then found <- cur
+            else
+                prev <- cur
+                cur <- doc.Nodes.NextSib.[cur]
+            guard <- guard + 1
+        if found < 0 then Error $"RFC 6902 remove key '{seg}' not found"
+        else
+            let nxt = doc.Nodes.NextSib.[found]
+            if prev < 0 then doc.Nodes.Data0.[parentId] <- nxt
+            else doc.Nodes.NextSib.[prev] <- nxt
+            doc.Nodes.Data1.[parentId] <- doc.Nodes.Data1.[parentId] - 1
+            doc.Nodes.NextSib.[found] <- -1
+            if parentId = cache.PathsId then cache.PathsIdxValid <- false
+            if parentId = cache.SchemasId then cache.SchemasIdxValid <- false
+            Ok found
+    elif pk = JSON_ARRAY then
+        let cnt = doc.Nodes.Data1.[parentId]
+        let idx = oaParseArrayIdx seg
+        if idx < 0 || idx >= cnt then Error $"RFC 6902 remove array index '{seg}' out of range (len={cnt})"
+        else
+            let mutable prev = -1
+            let mutable cur = doc.Nodes.Data0.[parentId]
+            let mutable i = 0
+            while i < idx && cur >= 0 do
+                prev <- cur
+                cur <- doc.Nodes.NextSib.[cur]
+                i <- i + 1
+            if cur < 0 then Error $"RFC 6902 corrupt array chain at index {idx}"
+            else
+                let nxt = doc.Nodes.NextSib.[cur]
+                if prev < 0 then doc.Nodes.Data0.[parentId] <- nxt
+                else doc.Nodes.NextSib.[prev] <- nxt
+                doc.Nodes.Data1.[parentId] <- cnt - 1
+                doc.Nodes.NextSib.[cur] <- -1
+                Ok cur
+    else Error "RFC 6902 remove parent is neither object nor array"
+
+/// Apply one ordered RFC 6902 overlay buffer fail-closed onto `specDoc`.
+/// Enforces mandatory adjacent exact-pointer `test` guard before every `replace`.
+let oaApplyOverlayBytes (specDoc: OaJsonDoc) (cache: OaPatchCache) (overlayName: string) (ovBytes: int array) (ovLen: int) : Result<int, string> =
+    match oaParseJsonBytes ovBytes ovLen 256 256 with
+    | Error e -> Error $"Overlay '{overlayName}' JSON parse error: {e}"
+    | Ok ovDoc ->
+        if oaDocKind ovDoc ovDoc.RootId <> JSON_ARRAY then
+            Error $"Overlay '{overlayName}' must be a JSON array of RFC 6902 operations"
+        else
+            let mutable cur = jsonChildrenBeginBounded ovDoc.Nodes ovDoc.Meta.[0] ovDoc.RootId
+            let mutable opIdx = 0
+            let mutable appliedCount = 0
+            let mutable hasLastTest = false
+            let mutable lastTestedPtr = ""
+            let mutable err = ""
+            while err.Length = 0 && jsonCursorHasNext cur do
+                let opNode = jsonCursorCurrent cur
+                if oaDocKind ovDoc opNode <> JSON_OBJECT then
+                    err <- $"Overlay '{overlayName}' op[{opIdx}] is not a JSON object"
+                else
+                    let opId = oaDocProp ovDoc opNode "op"
+                    let pathId = oaDocProp ovDoc opNode "path"
+                    if opId < 0 || oaDocKind ovDoc opId <> JSON_STRING || pathId < 0 || oaDocKind ovDoc pathId <> JSON_STRING then
+                        err <- $"Overlay '{overlayName}' op[{opIdx}] missing string 'op' or 'path'"
+                    else
+                        let opKind = oaDocStr ovDoc opId
+                        let ptr = oaDocStr ovDoc pathId
+                        match oaDecodeJsonPointer ptr with
+                        | Error pe -> err <- $"Overlay '{overlayName}' op[{opIdx}]: {pe}"
+                        | Ok segs ->
+                            if opKind = "test" then
+                                let valId = oaDocProp ovDoc opNode "value"
+                                if valId < 0 then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] test missing 'value' at '{ptr}'"
+                                else
+                                    let targetId = oaResolvePointer specDoc cache segs false
+                                    if targetId < 0 then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] test precondition failed (path not found): '{ptr}'"
+                                    elif not (oaDocDeepEqual specDoc targetId ovDoc valId 0) then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] test precondition mismatch at '{ptr}'"
+                                    else
+                                        hasLastTest <- true
+                                        lastTestedPtr <- ptr
+                            elif opKind = "replace" then
+                                // Mandatory test guard before replace (including root pointer `""`!)
+                                if not hasLastTest || lastTestedPtr <> ptr then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] replace at '{ptr}' lacks immediately preceding matching 'test' precondition"
+                                else
+                                    hasLastTest <- false
+                                    lastTestedPtr <- ""
+                                    let valId = oaDocProp ovDoc opNode "value"
+                                    if valId < 0 then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] replace missing 'value' at '{ptr}'"
+                                    elif segs.Length = 0 then
+                                        let cloned = oaDocCloneSubtree specDoc ovDoc valId 0
+                                        if cloned < 0 then err <- $"Overlay '{overlayName}' op[{opIdx}] clone failed at root"
+                                        else
+                                            specDoc.RootId <- cloned
+                                            appliedCount <- appliedCount + 1
+                                    else
+                                        let parentId = oaResolvePointer specDoc cache segs true
+                                        if parentId < 0 then
+                                            err <- $"Overlay '{overlayName}' op[{opIdx}] replace parent missing at '{ptr}'"
+                                        else
+                                            let cloned = oaDocCloneSubtree specDoc ovDoc valId 0
+                                            if cloned < 0 then
+                                                err <- $"Overlay '{overlayName}' op[{opIdx}] clone exhausted arena at '{ptr}'"
+                                            else
+                                                let lastSeg = segs.[segs.Length - 1]
+                                                let res : Result<unit, string> =
+                                                    if oaDocKind specDoc parentId = JSON_ARRAY then
+                                                        oaArrayInsertOrReplace specDoc parentId lastSeg cloned true
+                                                    else
+                                                        oaObjectInsertOrReplace specDoc cache parentId lastSeg cloned true true
+                                                match res with
+                                                | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] at '{ptr}': {re}"
+                                                | Ok () -> appliedCount <- appliedCount + 1
+                            elif opKind = "add" then
+                                let allowOverwrite = hasLastTest && lastTestedPtr = ptr
+                                hasLastTest <- false
+                                lastTestedPtr <- ""
+                                let valId = oaDocProp ovDoc opNode "value"
+                                if valId < 0 then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] add missing 'value' at '{ptr}'"
+                                elif segs.Length = 0 then
+                                    if not allowOverwrite then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] root add lacks preceding matching 'test' precondition"
+                                    else
+                                        let cloned = oaDocCloneSubtree specDoc ovDoc valId 0
+                                        if cloned < 0 then err <- $"Overlay '{overlayName}' op[{opIdx}] clone failed at root"
+                                        else
+                                            specDoc.RootId <- cloned
+                                            appliedCount <- appliedCount + 1
+                                else
+                                    let parentId = oaResolvePointer specDoc cache segs true
+                                    if parentId < 0 then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] add parent missing at '{ptr}'"
+                                    else
+                                        let cloned = oaDocCloneSubtree specDoc ovDoc valId 0
+                                        if cloned < 0 then
+                                            err <- $"Overlay '{overlayName}' op[{opIdx}] clone exhausted arena at '{ptr}'"
+                                        else
+                                            let lastSeg = segs.[segs.Length - 1]
+                                            let res : Result<unit, string> =
+                                                if oaDocKind specDoc parentId = JSON_ARRAY then
+                                                    oaArrayInsertOrReplace specDoc parentId lastSeg cloned false
+                                                else
+                                                    oaObjectInsertOrReplace specDoc cache parentId lastSeg cloned false allowOverwrite
+                                            match res with
+                                            | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] at '{ptr}': {re}"
+                                            | Ok () -> appliedCount <- appliedCount + 1
+                            elif opKind = "remove" then
+                                hasLastTest <- false
+                                lastTestedPtr <- ""
+                                if segs.Length = 0 then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] cannot remove document root"
+                                else
+                                    let parentId = oaResolvePointer specDoc cache segs true
+                                    if parentId < 0 then
+                                        err <- $"Overlay '{overlayName}' op[{opIdx}] remove parent missing at '{ptr}'"
+                                    else
+                                        match oaRemoveAt specDoc cache parentId segs.[segs.Length - 1] with
+                                        | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] at '{ptr}': {re}"
+                                        | Ok _ -> appliedCount <- appliedCount + 1
+                            elif opKind = "move" then
+                                let allowOverwrite = hasLastTest && lastTestedPtr = ptr
+                                hasLastTest <- false
+                                lastTestedPtr <- ""
+                                let fromId = oaDocProp ovDoc opNode "from"
+                                if fromId < 0 || oaDocKind ovDoc fromId <> JSON_STRING then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] move missing string 'from'"
+                                else
+                                    let fromPtr = oaDocStr ovDoc fromId
+                                    match oaDecodeJsonPointer fromPtr with
+                                    | Error pe -> err <- $"Overlay '{overlayName}' op[{opIdx}] move from: {pe}"
+                                    | Ok fromSegs ->
+                                        if fromSegs.Length = 0 || segs.Length = 0 then
+                                            err <- $"Overlay '{overlayName}' op[{opIdx}] move cannot target root"
+                                        else
+                                            let fromParent = oaResolvePointer specDoc cache fromSegs true
+                                            if fromParent < 0 then
+                                                err <- $"Overlay '{overlayName}' op[{opIdx}] move source parent missing at '{fromPtr}'"
+                                            else
+                                                match oaRemoveAt specDoc cache fromParent fromSegs.[fromSegs.Length - 1] with
+                                                | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] move from '{fromPtr}': {re}"
+                                                | Ok movedId ->
+                                                    let dstParent = oaResolvePointer specDoc cache segs true
+                                                    if dstParent < 0 then
+                                                        err <- $"Overlay '{overlayName}' op[{opIdx}] move target parent missing at '{ptr}'"
+                                                    else
+                                                        let lastSeg = segs.[segs.Length - 1]
+                                                        let res : Result<unit, string> =
+                                                            if oaDocKind specDoc dstParent = JSON_ARRAY then
+                                                                oaArrayInsertOrReplace specDoc dstParent lastSeg movedId false
+                                                            else
+                                                                oaObjectInsertOrReplace specDoc cache dstParent lastSeg movedId false allowOverwrite
+                                                        match res with
+                                                        | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] move to '{ptr}': {re}"
+                                                        | Ok () -> appliedCount <- appliedCount + 1
+                            elif opKind = "copy" then
+                                let allowOverwrite = hasLastTest && lastTestedPtr = ptr
+                                hasLastTest <- false
+                                lastTestedPtr <- ""
+                                let fromId = oaDocProp ovDoc opNode "from"
+                                if fromId < 0 || oaDocKind ovDoc fromId <> JSON_STRING then
+                                    err <- $"Overlay '{overlayName}' op[{opIdx}] copy missing string 'from'"
+                                else
+                                    let fromPtr = oaDocStr ovDoc fromId
+                                    match oaDecodeJsonPointer fromPtr with
+                                    | Error pe -> err <- $"Overlay '{overlayName}' op[{opIdx}] copy from: {pe}"
+                                    | Ok fromSegs ->
+                                        let srcId = oaResolvePointer specDoc cache fromSegs false
+                                        if srcId < 0 then
+                                            err <- $"Overlay '{overlayName}' op[{opIdx}] copy source missing at '{fromPtr}'"
+                                        elif segs.Length = 0 then
+                                            if not allowOverwrite then
+                                                err <- $"Overlay '{overlayName}' op[{opIdx}] unguarded copy to document root '' (must be preceded by matching 'test' op)"
+                                            else
+                                                let cloned = oaDocCloneSubtree specDoc specDoc srcId 0
+                                                if cloned < 0 then err <- $"Overlay '{overlayName}' op[{opIdx}] copy clone failed (arena exhausted)"
+                                                else
+                                                    specDoc.RootId <- cloned
+                                                    cache.PathsIdxValid <- false
+                                                    cache.SchemasIdxValid <- false
+                                                    appliedCount <- appliedCount + 1
+                                        else
+                                            let dstParent = oaResolvePointer specDoc cache segs true
+                                            if dstParent < 0 then
+                                                err <- $"Overlay '{overlayName}' op[{opIdx}] copy target parent missing at '{ptr}'"
+                                            else
+                                                let cloned = oaDocCloneSubtree specDoc specDoc srcId 0
+                                                if cloned < 0 then
+                                                    err <- $"Overlay '{overlayName}' op[{opIdx}] copy clone failed (arena exhausted)"
+                                                else
+                                                    let lastSeg = segs.[segs.Length - 1]
+                                                    let res : Result<unit, string> =
+                                                        if oaDocKind specDoc dstParent = JSON_ARRAY then
+                                                            oaArrayInsertOrReplace specDoc dstParent lastSeg cloned false
+                                                        else
+                                                            oaObjectInsertOrReplace specDoc cache dstParent lastSeg cloned false allowOverwrite
+                                                    match res with
+                                                    | Error re -> err <- $"Overlay '{overlayName}' op[{opIdx}] copy to '{ptr}': {re}"
+                                                    | Ok () -> appliedCount <- appliedCount + 1
+                            else
+                                err <- $"Overlay '{overlayName}' op[{opIdx}] unsupported RFC 6902 op '{opKind}'"
+                opIdx <- opIdx + 1
+                cur <- jsonChildrenNext ovDoc.Nodes cur
+                if err.Length = 0 && jsonCursorErr cur <> FD_OK then
+                    err <- $"Overlay '{overlayName}' corrupt JSON array cursor"
+            if err.Length > 0 then Error err else Ok appliedCount
+
+// -------------------------------------------------------------------------
+// Lifecycle Operation Policy (`operation-policy.json`)
+// -------------------------------------------------------------------------
+
+let literal DISP_ELIGIBLE = 0
+let literal DISP_RETIRED  = 1
+let literal DISP_INTERNAL = 2
+
+type OaLifecyclePolicy = {
+    ExcludedMap: OaStrMap // key = "method path" -> DISP_RETIRED | DISP_INTERNAL
+    EntryKeys: string array
+    EntryDisps: int array
+    EntryCount: int
+    DeclaredSchemaSha256: string
+}
+
+let oaLoadLifecyclePolicy (buf: int array) (len: int) : Result<OaLifecyclePolicy, string> =
+    match oaParseJsonBytes buf len 128 128 with
+    | Error e -> Error $"Lifecycle policy JSON parse error: {e}"
+    | Ok doc ->
+        if oaDocKind doc doc.RootId <> JSON_OBJECT then
+            Error "Lifecycle policy root must be a JSON object"
+        else
+            let shaNode = oaDocProp doc doc.RootId "schemaSha256"
+            let declSha = if shaNode >= 0 && oaDocKind doc shaNode = JSON_STRING then oaToLowerAscii (oaDocStr doc shaNode) else ""
+            let opsId = oaDocProp doc doc.RootId "operations"
+            if opsId < 0 || oaDocKind doc opsId <> JSON_ARRAY then
+                Error "Lifecycle policy missing 'operations' array"
+            else
+                let cnt = oaDocCount doc opsId
+                let map = oaStrMapCreate (cnt + 8)
+                let keys : string array = Array.create cnt ""
+                let disps : int array = Array.zeroCreate cnt
+                let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] opsId
+                let mutable idx = 0
+                let mutable err = ""
+                while err.Length = 0 && jsonCursorHasNext cur do
+                    let item = jsonCursorCurrent cur
+                    let mId = oaDocProp doc item "method"
+                    let pId = oaDocProp doc item "path"
+                    let dId = oaDocProp doc item "disposition"
+                    if mId < 0 || pId < 0 || dId < 0 then
+                        err <- $"Lifecycle policy operations[{idx}] missing method/path/disposition"
+                    else
+                        let m = oaToLowerAscii (oaDocStr doc mId)
+                        let p = oaDocStr doc pId
+                        let dStr = oaDocStr doc dId
+                        let dVal =
+                            if dStr = "exclude-retired" then DISP_RETIRED
+                            elif dStr = "exclude-internal" then DISP_INTERNAL
+                            elif dStr = "eligible" then DISP_ELIGIBLE
+                            else -1
+                        if oaParseHttpMethod m < 0 then
+                            err <- $"Lifecycle policy operations[{idx}] invalid HTTP method '{m}'"
+                        elif dVal < 0 then
+                            err <- $"Lifecycle policy operations[{idx}] unknown disposition '{dStr}'"
+                        else
+                            let key = m + " " + p
+                            if oaStrMapTryGet map key >= 0 then
+                                err <- $"Lifecycle policy duplicate entry for '{key}'"
+                            else
+                                let _ = oaStrMapSet map key dVal
+                                keys.[idx] <- key
+                                disps.[idx] <- dVal
+                    idx <- idx + 1
+                    cur <- jsonChildrenNext doc.Nodes cur
+                if err.Length > 0 then Error err
+                else Ok { ExcludedMap = map; EntryKeys = keys; EntryDisps = disps; EntryCount = idx; DeclaredSchemaSha256 = declSha }
