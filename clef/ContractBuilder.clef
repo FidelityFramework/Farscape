@@ -419,6 +419,43 @@ let sanitizeClefIdent (raw: string) : string =
         String.concat2 raw "_"
     else raw
 
+let isOuterOptionType (ty: string) : bool =
+    let t = trimAscii ty
+    if not (strStartsWith t "option<") then false
+    else
+        let bs = fdStrToBytes t
+        let n = t.Length
+        let mutable depth = 0
+        let mutable closeAt = -1
+        let mutable i = 6
+        while i < n && closeAt < 0 do
+            if bs.[i] = 60 then depth <- depth + 1
+            elif bs.[i] = 62 then
+                depth <- depth - 1
+                if depth = 0 then closeAt <- i
+            i <- i + 1
+        closeAt = n - 1
+
+let resolveExactNestedStructId (measuredStructs: MeasuredStruct array) (mf: MeasuredField) : Result<int, string> =
+    if mf.NestedStructId >= 0 then
+        if mf.NestedStructId < measuredStructs.Length &&
+           (measuredStructs.[mf.NestedStructId].ClefName = mf.NestedStructName || measuredStructs.[mf.NestedStructId].CName = mf.NestedStructName) then
+            Ok mf.NestedStructId
+        else
+            Error $"Invalid pre-validated NestedStructId {mf.NestedStructId} for '{mf.NestedStructName}'"
+    else
+        let mutable found = -1
+        let mutable matches = 0
+        let mutable i = 0
+        while i < measuredStructs.Length do
+            if measuredStructs.[i].ClefName = mf.NestedStructName || measuredStructs.[i].CName = mf.NestedStructName then
+                found <- i
+                matches <- matches + 1
+            i <- i + 1
+        if matches = 0 then Error $"unknown nested struct '{mf.NestedStructName}'"
+        elif matches > 1 then Error $"ambiguous nested struct name '{mf.NestedStructName}'"
+        else Ok found
+
 let boundaryCarrierOfRepr (repr: int) : int * int * string * string =
     if repr = ReprI8 then (CARRIER_SINT, WIDTH_W8, "Sint8", "int")
     elif repr = ReprI16 then (CARRIER_SINT, WIDTH_W16, "Sint16", "int")
@@ -506,6 +543,22 @@ let buildAndEmit
     let mutable sKeyCount = 0
 
     let mutable buildErr = ""
+    // Pass 0 over structs: register all struct names -> struct IDs so nested struct fields resolve in any order
+    let mutable si0 = 0
+    while si0 < measuredStructs.Length do
+        let ms = measuredStructs.[si0]
+        if sKeyCount < sKeyCap then
+            sKeys.[sKeyCount] <- ms.ClefName; sIds.[sKeyCount] <- si0; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+        if sKeyCount < sKeyCap then
+            sKeys.[sKeyCount] <- ms.CName; sIds.[sKeyCount] <- si0; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+        let bareC = stripPtrAndTagWords ms.CName
+        if bareC.Length > 0 && sKeyCount < sKeyCap then
+            sKeys.[sKeyCount] <- bareC; sIds.[sKeyCount] <- si0; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+        if bareC.Length > 0 && sKeyCount < sKeyCap then
+            let tagged = if ms.IsUnion then $"union {bareC}" else $"struct {bareC}"
+            sKeys.[sKeyCount] <- tagged; sIds.[sKeyCount] <- si0; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
+        si0 <- si0 + 1
+
     let mutable si = 0
     while si < measuredStructs.Length && buildErr.Length = 0 do
         let ms = measuredStructs.[si]
@@ -514,19 +567,36 @@ let buildAndEmit
         | Ok () ->
             let fStart = bFieldCount
             let mutable fi = 0
-            while fi < ms.Fields.Length do
+            while fi < ms.Fields.Length && buildErr.Length = 0 do
                 let mf = ms.Fields.[fi]
-                let (cTag, wAux, _, _) = boundaryCarrierOfRepr mf.Repr
-                bFields.[bFieldCount] <- {
-                    Name = mf.ClefName
-                    Offset = mf.Offset
-                    Size = mf.Size
-                    Align = mf.Align
-                    CarrierTag = cTag
-                    WidthOrAux = wAux
-                    AccessTag = WIRE_ACC_READWRITE
-                }
-                bFieldCount <- bFieldCount + 1
+                let mutable cTag = CARRIER_UINT
+                let mutable wAux = WIDTH_W64
+                if mf.NestedStructName.Length > 0 then
+                    match resolveExactNestedStructId measuredStructs mf with
+                    | Error e -> buildErr <- $"Struct '{ms.ClefName}' field '{mf.ClefName}' {e}"
+                    | Ok nsid ->
+                        if nsid = si then
+                            buildErr <- $"Struct '{ms.ClefName}' field '{mf.ClefName}' cannot recursively embed itself by value"
+                        elif measuredStructs.[nsid].Size <> mf.Size || measuredStructs.[nsid].Align <> mf.Align then
+                            buildErr <- $"Struct '{ms.ClefName}' field '{mf.ClefName}' nested struct '{mf.NestedStructName}' ABI size/align ({measuredStructs.[nsid].Size}/{measuredStructs.[nsid].Align}) disagrees with measured field ({mf.Size}/{mf.Align})"
+                        else
+                            cTag <- CARRIER_STRUCT
+                            wAux <- nsid
+                else
+                    let (ct0, wa0, _, _) = boundaryCarrierOfRepr mf.Repr
+                    cTag <- ct0
+                    wAux <- wa0
+                if buildErr.Length = 0 then
+                    bFields.[bFieldCount] <- {
+                        Name = mf.ClefName
+                        Offset = mf.Offset
+                        Size = mf.Size
+                        Align = mf.Align
+                        CarrierTag = cTag
+                        WidthOrAux = wAux
+                        AccessTag = WIRE_ACC_READWRITE
+                    }
+                    bFieldCount <- bFieldCount + 1
                 fi <- fi + 1
             bStructs.[si] <- {
                 Name = ms.ClefName
@@ -537,16 +607,6 @@ let buildAndEmit
                 FieldStart = fStart
                 FieldCount = ms.Fields.Length
             }
-            if sKeyCount < sKeyCap then
-                sKeys.[sKeyCount] <- ms.ClefName; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
-            if sKeyCount < sKeyCap then
-                sKeys.[sKeyCount] <- ms.CName; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
-            let bareC = stripPtrAndTagWords ms.CName
-            if bareC.Length > 0 && sKeyCount < sKeyCap then
-                sKeys.[sKeyCount] <- bareC; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
-            if bareC.Length > 0 && sKeyCount < sKeyCap then
-                let tagged = if ms.IsUnion then $"union {bareC}" else $"struct {bareC}"
-                sKeys.[sKeyCount] <- tagged; sIds.[sKeyCount] <- si; sClefNames.[sKeyCount] <- ms.ClefName; sKeyCount <- sKeyCount + 1
         si <- si + 1
 
     // Callbacks SoA
@@ -594,8 +654,20 @@ let buildAndEmit
         let mutable fi = 0
         while fi < ms.Fields.Length do
             let mf = ms.Fields.[fi]
-            let (_, _, carrier, clefTy) = boundaryCarrierOfRepr mf.Repr
-            fdEmitStr bodyBuf bodyPos $"    {mf.ClefName}: {clefTy} // AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = {carrier})\n"
+            if mf.NestedStructName.Length > 0 then
+                match resolveExactNestedStructId measuredStructs mf with
+                | Ok nsid ->
+                    let nsClefName = measuredStructs.[nsid].ClefName
+                    fdEmitStr bodyBuf bodyPos $"    {mf.ClefName}: {nsClefName} // AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = Struct(\"{nsClefName}\"))\n"
+                | Error _ -> ()
+            else
+                let (_, _, carrier, clefTy) = boundaryCarrierOfRepr mf.Repr
+                let elemSize = reprSize abi mf.Repr
+                let elemCount = if elemSize > 0 && mf.Size > elemSize then mf.Size / elemSize else 1
+                if mf.IsArray || elemCount > 1 then
+                    fdEmitStr bodyBuf bodyPos $"    {mf.ClefName}: {clefTy} array // AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = {carrier}, Count = {elemCount})\n"
+                else
+                    fdEmitStr bodyBuf bodyPos $"    {mf.ClefName}: {clefTy} // AbiField(Offset = {mf.Offset}, Size = {mf.Size}, Align = {mf.Align}, Carrier = {carrier})\n"
             fi <- fi + 1
         fdEmitStr bodyBuf bodyPos "}\n\n"
         smi <- smi + 1
@@ -640,7 +712,7 @@ let buildAndEmit
                     let retClefTy =
                         if hasOv && overlay.Functions.[ovIdx].RetClefTypeOverride.Length > 0 then
                             overlay.Functions.[ovIdx].RetClefTypeOverride
-                        elif hasOv && overlay.Functions.[ovIdx].RetNullable && not (strStartsWith infRetClefTy "option<") then
+                        elif hasOv && overlay.Functions.[ovIdx].RetNullable && not (isOuterOptionType infRetClefTy) then
                             $"option<{infRetClefTy}>"
                         else infRetClefTy
 
@@ -802,12 +874,17 @@ let buildAndEmit
                                                 pAbiAttr <- ""
                                                 attrParts.[attrCnt] <- $"Callback({po.CallbackSpec})"
                                                 attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.MinLength <> -1 then
+                                        if po.MinLength <= 0 then
+                                            buildErr <- $"Invalid min_length ({po.MinLength}) in '{cName}' param '{cp.Name}' (must be >= 1)"
+                                        elif infPC <> CARRIER_OPAQUE_HANDLE || not hasByRef then
+                                            buildErr <- $"Implicit conversion rejected in '{cName}' param '{cp.Name}': min_length requires a ByRef C pointer parameter"
                                     if buildErr.Length = 0 && po.Nullable then pNull <- NULL_NULLABLE
                                     if buildErr.Length = 0 then
                                         if po.ClefTypeOverride.Length > 0 then
                                             pClefTy <- po.ClefTypeOverride
-                                            if strStartsWith pClefTy "option<" then pNull <- NULL_NULLABLE
-                                        elif po.Nullable && not (strStartsWith pClefTy "option<") then
+                                            if isOuterOptionType pClefTy then pNull <- NULL_NULLABLE
+                                        if po.Nullable && not (isOuterOptionType pClefTy) then
                                             pClefTy <- $"option<{pClefTy}>"
                                 else
                                     if infPClefTy = "string" then
@@ -849,14 +926,24 @@ let buildAndEmit
                                             if pAcc = WIRE_ACC_READONLY then "inref"
                                             elif pAcc = WIRE_ACC_WRITEONLY then "outref"
                                             else "byref"
-                                        pClefTy <- $"{refType}<{pClefTy}>"
+                                        if isOuterOptionType pClefTy then
+                                            let tTrim = trimAscii pClefTy
+                                            let innerTy = fdSliceToStr (fdStrToBytes tTrim) 7 (tTrim.Length - 8)
+                                            pClefTy <- $"option<{refType}<{innerTy}>>"
+                                        else
+                                            pClefTy <- $"{refType}<{pClefTy}>"
                                     paramStrs.[clefOrd] <- $"({attrPrefix}{pName}: {pClefTy})"
                                     clefOrd <- clefOrd + 1
                         pi <- pi + 1
 
-                    // Resolve CountedByParam links & collect count parameter names for `require` contracts
-                    let reqCounts : string array = Array.zeroCreate 8
+                    // Resolve CountedByParam links & collect count / min_length contracts for `require` clauses
+                    let reqCap = if pLen > 0 then pLen else 1
+                    let reqCounts : string array = Array.zeroCreate reqCap
                     let mutable reqCountN = 0
+                    let reqMinNames : string array = Array.zeroCreate reqCap
+                    let reqMinLens : int array = Array.zeroCreate reqCap
+                    let reqMinNullable : bool array = Array.zeroCreate reqCap
+                    let mutable reqMinN = 0
                     if buildErr.Length = 0 && hasOv then
                         let ov = overlay.Functions.[ovIdx]
                         let mutable pi2 = 0
@@ -864,6 +951,11 @@ let buildAndEmit
                             let cp = decl.Params.[pi2]
                             let pName = sanitizeClefIdent cp.Name
                             let poIdx = findParamOverlay ov.Params cp.Name pName
+                            if poIdx >= 0 && ov.Params.[poIdx].MinLength > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                                reqMinNames.[reqMinN] <- pName
+                                reqMinLens.[reqMinN] <- ov.Params.[poIdx].MinLength
+                                reqMinNullable.[reqMinN] <- (bParams.[pStart + pi2].NullabilityTag = NULL_NULLABLE)
+                                reqMinN <- reqMinN + 1
                             if poIdx >= 0 && ov.Params.[poIdx].CountedBy.Length > 0 then
                                 let tgtNm = ov.Params.[poIdx].CountedBy
                                 let mutable tgtSlot = -1
@@ -882,7 +974,7 @@ let buildAndEmit
                                     while rc < reqCountN && not dup do
                                         if reqCounts.[rc] = tgtSan then dup <- true
                                         rc <- rc + 1
-                                    if not dup && reqCountN < 8 && bParams.[pStart + tgtSlot].RoleTag <> ROLE_FIXED_CONST then
+                                    if not dup && bParams.[pStart + tgtSlot].RoleTag <> ROLE_FIXED_CONST then
                                         reqCounts.[reqCountN] <- tgtSan
                                         reqCountN <- reqCountN + 1
                             pi2 <- pi2 + 1
@@ -890,7 +982,7 @@ let buildAndEmit
                     if buildErr.Length = 0 then
                         let extId = bExtCount
                         let clefParamCount = if clefOrd = 0 then 1 else clefOrd
-                        let retNullTag = if strStartsWith retClefTy "option<" then NULL_NULLABLE else NULL_NON_NULL
+                        let retNullTag = if isOuterOptionType retClefTy then NULL_NULLABLE else NULL_NON_NULL
                         let retExt0 = if hasOv && overlay.Functions.[ovIdx].RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
                         bExterns.[extId] <- {
                             BindingNodeG = -1
@@ -971,12 +1063,20 @@ let buildAndEmit
                                 fdEmitStr bodyBuf bodyPos paramStrs.[k]
                                 k <- k + 1
                         fdEmitStr bodyBuf bodyPos $" : {retClefTy}\n"
-                        // Emit zero-runtime-cost `require` contract for counted buffer parameters
+                        // Emit zero-runtime-cost `require` contracts for counted & fixed-min-length buffer parameters
                         if reqCountN > 0 then
                             let mutable rc = 0
                             while rc < reqCountN do
                                 fdEmitStr bodyBuf bodyPos $"    require ({reqCounts.[rc]} >= 0)\n"
                                 rc <- rc + 1
+                        if reqMinN > 0 then
+                            let mutable rm = 0
+                            while rm < reqMinN do
+                                if reqMinNullable.[rm] then
+                                    fdEmitStr bodyBuf bodyPos $"    require (match {reqMinNames.[rm]} with | Some arr -> arr.Length >= {reqMinLens.[rm]} | None -> true)\n"
+                                else
+                                    fdEmitStr bodyBuf bodyPos $"    require ({reqMinNames.[rm]}.Length >= {reqMinLens.[rm]})\n"
+                                rm <- rm + 1
                         fdEmitByte bodyBuf bodyPos 10
         fnIdx <- fnIdx + 1
 

@@ -37,6 +37,9 @@ type MeasuredField = {
     Size: int
     Align: int
     Repr: int
+    IsArray: bool
+    NestedStructName: string
+    NestedStructId: int
 }
 
 type MeasuredStruct = {
@@ -69,21 +72,93 @@ let inferRepr (size: int) (isSigned: bool) (isFloat: bool) (isPtr: bool) : int =
     elif size = 8 then if isSigned then ReprI64 else ReprU64
     else ReprU64
 
+let tryInferScalarRepr (size: int) (isSigned: bool) (isFloat: bool) (isPtr: bool) : Result<int, string> =
+    if isPtr then Ok ReprPointer
+    elif isFloat then
+        if size = 4 then Ok ReprF32
+        elif size = 8 then Ok ReprF64
+        else Error $"Unsupported C float field size {size} (expected 4 or 8)"
+    elif size = 1 then Ok (if isSigned then ReprI8 else ReprU8)
+    elif size = 2 then Ok (if isSigned then ReprI16 else ReprU16)
+    elif size = 4 then Ok (if isSigned then ReprI32 else ReprU32)
+    elif size = 8 then Ok (if isSigned then ReprI64 else ReprU64)
+    else Error $"Unsupported C scalar field size {size} (expected 1, 2, 4, or 8)"
+
 let inferReprFromKind (size: int) (align: int) (kind: string) : int =
     if kind = "ptr" then ReprPointer
     elif kind = "bool" then ReprBool
     elif kind = "float" then inferRepr size false true false
     elif kind = "uint" then inferRepr size false false false
     elif kind = "sint" then inferRepr size true false false
-    elif kind = "array" then
+    elif kind = "array_sint" then
+        let elemSize = if align > 0 && size > 0 && (size % align) = 0 then align else 1
+        inferRepr elemSize true false false
+    elif kind = "array_uint" || kind = "array" then
         let elemSize = if align > 0 && size > 0 && (size % align) = 0 then align else 1
         inferRepr elemSize false false false
+    elif kind = "array_float" then
+        let elemSize = if align = 4 || align = 8 then align else 8
+        inferRepr elemSize false true false
+    elif kind = "array_bool" then ReprBool
+    else -1
+
+let tryInferFieldRepr (fieldKey: string) (size: int) (align: int) (elemSizeMeasured: int) (kind: string) (nestedStructName: string) : Result<int * bool, string> =
+    if kind <> "struct" && nestedStructName.Length > 0 then
+        Error $"Field '{fieldKey}' specifies nested struct '{nestedStructName}', but measured C field kind is '{kind}' (expected 'struct')"
+    elif kind = "ptr" then Ok (ReprPointer, false)
+    elif kind = "bool" then
+        if size = 1 then Ok (ReprBool, false)
+        else Error $"Unsupported C _Bool field size {size} on '{fieldKey}'"
+    elif kind = "float" then
+        match tryInferScalarRepr size false true false with
+        | Ok r -> Ok (r, false)
+        | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "uint" then
+        match tryInferScalarRepr size false false false with
+        | Ok r -> Ok (r, false)
+        | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "sint" then
+        match tryInferScalarRepr size true false false with
+        | Ok r -> Ok (r, false)
+        | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "array_sint" then
+        if size <= 0 || elemSizeMeasured <= 0 || (size % elemSizeMeasured) <> 0 then
+            Error $"Field '{fieldKey}': invalid signed array layout size={size}, elemSize={elemSizeMeasured}"
+        else
+            match tryInferScalarRepr elemSizeMeasured true false false with
+            | Ok r -> Ok (r, true)
+            | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "array_uint" || kind = "array" then
+        if size <= 0 || elemSizeMeasured <= 0 || (size % elemSizeMeasured) <> 0 then
+            Error $"Field '{fieldKey}': invalid unsigned array layout size={size}, elemSize={elemSizeMeasured}"
+        else
+            match tryInferScalarRepr elemSizeMeasured false false false with
+            | Ok r -> Ok (r, true)
+            | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "array_float" then
+        if size <= 0 || elemSizeMeasured <= 0 || (size % elemSizeMeasured) <> 0 then
+            Error $"Field '{fieldKey}': invalid float array layout size={size}, elemSize={elemSizeMeasured}"
+        else
+            match tryInferScalarRepr elemSizeMeasured false true false with
+            | Ok r -> Ok (r, true)
+            | Error e -> Error $"Field '{fieldKey}': {e}"
+    elif kind = "array_bool" then
+        if size <= 0 || elemSizeMeasured <> 1 then
+            Error $"Field '{fieldKey}': invalid bool array layout size={size}, elemSize={elemSizeMeasured}"
+        else Ok (ReprBool, true)
+    elif kind = "struct" then
+        if nestedStructName.Length = 0 then
+            Error $"Unmapped nested C struct field '{fieldKey}': declare a [[structs]] entry and map '<c_field>:<ClefField>:<StructName>'"
+        elif size <= 0 || align <= 0 || (size % align) <> 0 then
+            Error $"Field '{fieldKey}': invalid nested struct layout size={size}, align={align}"
+        else
+            // For BAREWire.Hardware stride/alignment verification, represent the nested struct span by its alignment unit;
+            // live Clang _Static_assert verifies exact C-type compatibility and ContractBuilder validates CARRIER_STRUCT StructId.
+            match tryInferScalarRepr align false false false with
+            | Ok r -> Ok (r, false)
+            | Error e -> Error $"Field '{fieldKey}': {e}"
     else
-        let elemSize =
-            if size = 1 || size = 2 || size = 4 || size = 8 then size
-            elif align > 0 && (size % align) = 0 then align
-            else 1
-        inferRepr elemSize false false false
+        Error $"Unsupported C struct field kind '{kind}' on '{fieldKey}' (size={size}, align={align}); no implicit fallback permitted"
 
 /// Validate a measured C struct or union layout against `BAREWire.Hardware.validateLayout`.
 let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit, string> =
@@ -111,8 +186,10 @@ let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit,
                 let elemAlign = reprAlign abi mf.Repr
                 if elemSize <= 0 || (mf.Size % elemSize) <> 0 then
                     err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': size {mf.Size} incompatible with Repr {mf.Repr}"
-                elif mf.Align <> elemAlign then
+                elif (not mf.IsArray) && mf.Align <> elemAlign then
                     err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': alignment {mf.Align} disagrees with ABI alignment {elemAlign}"
+                elif mf.IsArray && (mf.Align < elemAlign || (mf.Align % elemAlign) <> 0) then
+                    err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': array alignment {mf.Align} incompatible with element alignment {elemAlign}"
                 else
                     fNames.[i] <- mf.ClefName
                     fOffsets.[i] <- mf.Offset
@@ -993,7 +1070,7 @@ let hiToWslPath (winPath: string) : string =
             i <- i + 1
     fdSliceToStr out 0 pos.[0]
 
-let buildOverlayPreamble (overlay: FarscapeOverlay) (out: int array) (pos: int array) : unit =
+let buildOverlayDefines (overlay: FarscapeOverlay) (out: int array) (pos: int array) : unit =
     require (pos.Length >= 1)
     let mutable di = 0
     while di < overlay.Defines.Length do
@@ -1016,6 +1093,9 @@ let buildOverlayPreamble (overlay: FarscapeOverlay) (out: int array) (pos: int a
                 fdEmitStr out pos d
                 fdEmitByte out pos 10
         di <- di + 1
+
+let buildOverlayHeaders (overlay: FarscapeOverlay) (out: int array) (pos: int array) : unit =
+    require (pos.Length >= 1)
     let mutable hi = 0
     while hi < overlay.Headers.Length do
         let h = trimAscii overlay.Headers.[hi]
@@ -1028,6 +1108,11 @@ let buildOverlayPreamble (overlay: FarscapeOverlay) (out: int array) (pos: int a
             fdEmitStr out pos h
             fdEmitStr out pos ">\n"
         hi <- hi + 1
+
+let buildOverlayPreamble (overlay: FarscapeOverlay) (out: int array) (pos: int array) : unit =
+    require (pos.Length >= 1)
+    buildOverlayDefines overlay out pos
+    buildOverlayHeaders overlay out pos
 
 let formatIncludeFlags (isWin: bool) (dirs: string array) : string =
     if dirs.Length = 0 then ""
@@ -1110,8 +1195,16 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
                 hiRunExec "bash" args3 inPath outPath true
         let _ = c_unlink inPath
         if rc <> 0 then
+            let errSt : int array = Array.zeroCreate 64
+            let errBytes = readFileBytes outPath errSt
             let _ = c_unlink outPath
-            Error $"Offline clang command failed with exit code {rc}"
+            let errLen = if errSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then errSt.[(stSlotIdx StateSlot.SrcLen)] else 0
+            let clipLen = if errLen > 4096 then 4096 else errLen
+            let detail = if clipLen > 0 then fdSliceToStr errBytes 0 clipLen else ""
+            if detail.Length > 0 then
+                Error $"Offline clang command failed with exit code {rc}: {detail}"
+            else
+                Error $"Offline clang command failed with exit code {rc}"
         else
             let rSt : int array = Array.zeroCreate 64
             let outBytes = readFileBytes outPath rSt
@@ -1140,18 +1233,35 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
     else
         let sb : int array = Array.zeroCreate 65536
         let pos : int array = Array.zeroCreate 1
+        // Emit pinned feature-test defines BEFORE any system header so glibc <features.h> sees them identically to AST ingestion.
+        buildOverlayDefines overlay sb pos
         fdEmitStr sb pos "#include <stddef.h>\n#include <stdio.h>\n#include <stdbool.h>\n"
-        buildOverlayPreamble overlay sb pos
+        buildOverlayHeaders overlay sb pos
+        fdEmitStr sb pos "#define FARSCAPE_ARRAY_KIND(expr) _Generic((expr), \\\n"
+        fdEmitStr sb pos "  signed char *: \"array_sint\", short *: \"array_sint\", int *: \"array_sint\", long *: \"array_sint\", long long *: \"array_sint\", \\\n"
+        fdEmitStr sb pos "  unsigned char *: \"array_uint\", unsigned short *: \"array_uint\", unsigned int *: \"array_uint\", unsigned long *: \"array_uint\", unsigned long long *: \"array_uint\", \\\n"
+        fdEmitStr sb pos "  char *: (((char)-1 < 0) ? \"array_sint\" : \"array_uint\"), \\\n"
+        fdEmitStr sb pos "  float *: \"array_float\", double *: \"array_float\", _Bool *: \"array_bool\", \\\n"
+        fdEmitStr sb pos "  default: \"array_other\")\n"
+        fdEmitStr sb pos "#define FARSCAPE_ARRAY_ELEM_SIZE(expr) _Generic((expr), \\\n"
+        fdEmitStr sb pos "  signed char *: sizeof(signed char), char *: sizeof(char), unsigned char *: sizeof(unsigned char), _Bool *: sizeof(_Bool), \\\n"
+        fdEmitStr sb pos "  short *: sizeof(short), unsigned short *: sizeof(unsigned short), \\\n"
+        fdEmitStr sb pos "  int *: sizeof(int), unsigned int *: sizeof(unsigned int), \\\n"
+        fdEmitStr sb pos "  long *: sizeof(long), unsigned long *: sizeof(unsigned long), \\\n"
+        fdEmitStr sb pos "  long long *: sizeof(long long), unsigned long long *: sizeof(unsigned long long), \\\n"
+        fdEmitStr sb pos "  float *: sizeof(float), double *: sizeof(double), \\\n"
+        fdEmitStr sb pos "  default: (size_t)0)\n"
         fdEmitStr sb pos "#define FARSCAPE_FIELD_KIND(expr) \\\n"
         fdEmitStr sb pos "  _Generic((expr), \\\n"
         fdEmitStr sb pos "    _Bool: \"bool\", float: \"float\", double: \"float\", long double: \"float\", \\\n"
         fdEmitStr sb pos "    signed char: \"sint\", short: \"sint\", int: \"sint\", long: \"sint\", long long: \"sint\", \\\n"
         fdEmitStr sb pos "    unsigned char: \"uint\", unsigned short: \"uint\", unsigned int: \"uint\", unsigned long: \"uint\", unsigned long long: \"uint\", \\\n"
         fdEmitStr sb pos "    char: (((char)-1 < 0) ? \"sint\" : \"uint\"), \\\n"
-        fdEmitStr sb pos "    default: (__builtin_classify_type(expr) == 5 ? (__builtin_types_compatible_p(__typeof__(expr), __typeof__(0 ? (expr) : (expr))) ? \"ptr\" : \"array\") : (__builtin_classify_type(expr) == 8 ? \"float\" : (__builtin_classify_type(expr) == 4 ? \"bool\" : (__builtin_classify_type(expr) == 1 || __builtin_classify_type(expr) == 3 ? \"sint\" : \"other\")))))\n"
+        fdEmitStr sb pos "    default: (__builtin_classify_type(expr) == 5 ? (__builtin_types_compatible_p(__typeof__(expr), __typeof__(0 ? (expr) : (expr))) ? \"ptr\" : FARSCAPE_ARRAY_KIND(expr)) : (__builtin_classify_type(expr) == 12 ? \"struct\" : (__builtin_classify_type(expr) == 8 ? \"float\" : (__builtin_classify_type(expr) == 4 ? \"bool\" : (__builtin_classify_type(expr) == 1 || __builtin_classify_type(expr) == 3 ? \"sint\" : \"other\"))))))\n"
         fdEmitStr sb pos "int main(void) {\n"
+        let mutable probeGenErr = ""
         let mutable si = 0
-        while si < overlay.Structs.Length do
+        while si < overlay.Structs.Length && probeGenErr.Length = 0 do
             let s = overlay.Structs.[si]
             fdEmitStr sb pos "  printf(\"STRUCT|"
             fdEmitStr sb pos s.CName
@@ -1161,36 +1271,64 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
             fdEmitStr sb pos s.CName
             fdEmitStr sb pos "));\n"
             let mutable fi = 0
-            while fi < s.Fields.Length do
+            while fi < s.Fields.Length && probeGenErr.Length = 0 do
                 let f = s.Fields.[fi]
                 let fExpr = $"(({s.CName}*)0)->{f.CName}"
-                fdEmitStr sb pos "  printf(\"FIELD|"
-                fdEmitStr sb pos s.CName
-                fdEmitStr sb pos "|"
-                fdEmitStr sb pos f.CName
-                fdEmitStr sb pos "|%zu|%zu|%zu|%s\\n\", offsetof("
-                fdEmitStr sb pos s.CName
-                fdEmitStr sb pos ", "
-                fdEmitStr sb pos f.CName
-                fdEmitStr sb pos "), sizeof("
-                fdEmitStr sb pos fExpr
-                fdEmitStr sb pos "), _Alignof("
-                fdEmitStr sb pos fExpr
-                fdEmitStr sb pos "), FARSCAPE_FIELD_KIND("
-                fdEmitStr sb pos fExpr
-                fdEmitStr sb pos "));\n"
+                if f.NestedStructName.Length > 0 then
+                    let mutable targetCName = ""
+                    let mutable matchCnt = 0
+                    let mutable ti = 0
+                    while ti < overlay.Structs.Length do
+                        if overlay.Structs.[ti].ClefName = f.NestedStructName || overlay.Structs.[ti].CName = f.NestedStructName then
+                            targetCName <- overlay.Structs.[ti].CName
+                            matchCnt <- matchCnt + 1
+                        ti <- ti + 1
+                    if matchCnt = 0 then
+                        probeGenErr <- $"Struct '{s.ClefName}' field '{f.ClefName}' references unknown nested struct '{f.NestedStructName}'"
+                    elif matchCnt > 1 then
+                        probeGenErr <- $"Struct '{s.ClefName}' field '{f.ClefName}' nested struct name '{f.NestedStructName}' is ambiguous"
+                    else
+                        fdEmitStr sb pos "  _Static_assert(__builtin_types_compatible_p(__typeof__("
+                        fdEmitStr sb pos fExpr
+                        fdEmitStr sb pos "), "
+                        fdEmitStr sb pos targetCName
+                        fdEmitStr sb pos "), \"Farscape nested struct C-type mismatch on "
+                        fdEmitStr sb pos s.CName
+                        fdEmitStr sb pos "."
+                        fdEmitStr sb pos f.CName
+                        fdEmitStr sb pos "\");\n"
+                if probeGenErr.Length = 0 then
+                    fdEmitStr sb pos "  printf(\"FIELD|"
+                    fdEmitStr sb pos s.CName
+                    fdEmitStr sb pos "|"
+                    fdEmitStr sb pos f.CName
+                    fdEmitStr sb pos "|%zu|%zu|%zu|%s|%zu\\n\", offsetof("
+                    fdEmitStr sb pos s.CName
+                    fdEmitStr sb pos ", "
+                    fdEmitStr sb pos f.CName
+                    fdEmitStr sb pos "), sizeof("
+                    fdEmitStr sb pos fExpr
+                    fdEmitStr sb pos "), _Alignof("
+                    fdEmitStr sb pos fExpr
+                    fdEmitStr sb pos "), FARSCAPE_FIELD_KIND("
+                    fdEmitStr sb pos fExpr
+                    fdEmitStr sb pos "), FARSCAPE_ARRAY_ELEM_SIZE("
+                    fdEmitStr sb pos fExpr
+                    fdEmitStr sb pos "));\n"
                 fi <- fi + 1
             si <- si + 1
         fdEmitStr sb pos "  return 0;\n}\n"
 
+        if probeGenErr.Length > 0 then Error probeGenErr
+        else
         let incFlags = formatIncludeFlags (hiIsWindows ()) overlay.IncludeDirs
-        let bashCmd = $"tmp=$(mktemp -d) && cat > \"$tmp/probe.c\" && clang -O0{incFlags} \"$tmp/probe.c\" -o \"$tmp/probe\" && \"$tmp/probe\"; rc=$?; rm -rf \"$tmp\"; exit $rc"
+        let bashCmd = $"tmp=$(mktemp -d) && cat > \"$tmp/probe.c\" && (clang -O0{incFlags} \"$tmp/probe.c\" -o \"$tmp/probe\" 2>&1 && \"$tmp/probe\"); rc=$?; rm -rf \"$tmp\"; exit $rc"
         match runClangBash bashCmd sb pos.[0] "probe" with
-        | Error e -> Error $"Offline ABI struct probe failed: {e}"
+        | Error e -> Error $"Offline ABI struct probe failed (C type or layout verification rejected): {e}"
         | Ok res ->
             let outBytes = res.Bytes
             let outLen = res.Len
-            // Parse `STRUCT|name|sz|al` and `FIELD|sname|fname|off|sz|al|kind` lines
+            // Parse `STRUCT|name|sz|al` and `FIELD|sname|fname|off|sz|al|kind|elem_sz` lines
             let sNames : string array = Array.zeroCreate 256
             let sSizes : int array = Array.zeroCreate 256
             let sAligns : int array = Array.zeroCreate 256
@@ -1201,6 +1339,7 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
             let fSizes : int array = Array.zeroCreate 1024
             let fAligns : int array = Array.zeroCreate 1024
             let fKinds : string array = Array.zeroCreate 1024
+            let fElemSizes : int array = Array.zeroCreate 1024
             let mutable fCnt = 0
 
             let numOut : int array = Array.zeroCreate 1
@@ -1230,7 +1369,7 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                         if fdTryParseInt64Slice outBytes pStarts.[2] pLens.[2] numOut <> 0 then sSizes.[sCnt] <- numOut.[0]
                         if fdTryParseInt64Slice outBytes pStarts.[3] pLens.[3] numOut <> 0 then sAligns.[sCnt] <- numOut.[0]
                         sCnt <- sCnt + 1
-                    elif pc >= 7 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "FIELD" && fCnt < 1024 then
+                    elif pc >= 8 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "FIELD" && fCnt < 1024 then
                         let sn = fdSliceToStr outBytes pStarts.[1] pLens.[1]
                         let fnm = fdSliceToStr outBytes pStarts.[2] pLens.[2]
                         fKeys.[fCnt] <- $"{sn}.{fnm}"
@@ -1238,6 +1377,7 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                         if fdTryParseInt64Slice outBytes pStarts.[4] pLens.[4] numOut <> 0 then fSizes.[fCnt] <- numOut.[0]
                         if fdTryParseInt64Slice outBytes pStarts.[5] pLens.[5] numOut <> 0 then fAligns.[fCnt] <- numOut.[0]
                         fKinds.[fCnt] <- fdSliceToStr outBytes pStarts.[6] pLens.[6]
+                        if fdTryParseInt64Slice outBytes pStarts.[7] pLens.[7] numOut <> 0 then fElemSizes.[fCnt] <- numOut.[0]
                         fCnt <- fCnt + 1
 
             let abi = abiProfileOfTriple overlay.TargetTriple
@@ -1267,15 +1407,27 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                         if fIdx < 0 then
                             vErr <- $"Missing probe output for field '{key}'"
                         else
-                            let repr = inferReprFromKind fSizes.[fIdx] fAligns.[fIdx] fKinds.[fIdx]
-                            mFields.[fi] <- {
-                                CName = fm.CName
-                                ClefName = fm.ClefName
-                                Offset = fOffs.[fIdx]
-                                Size = fSizes.[fIdx]
-                                Align = fAligns.[fIdx]
-                                Repr = repr
-                            }
+                            match tryInferFieldRepr key fSizes.[fIdx] fAligns.[fIdx] fElemSizes.[fIdx] fKinds.[fIdx] fm.NestedStructName with
+                            | Error e -> vErr <- e
+                            | Ok (repr, isArr) ->
+                                let mutable nestedId = -1
+                                if fm.NestedStructName.Length > 0 then
+                                    let mutable ti2 = 0
+                                    while ti2 < overlay.Structs.Length && nestedId < 0 do
+                                        if overlay.Structs.[ti2].ClefName = fm.NestedStructName || overlay.Structs.[ti2].CName = fm.NestedStructName then
+                                            nestedId <- ti2
+                                        ti2 <- ti2 + 1
+                                mFields.[fi] <- {
+                                    CName = fm.CName
+                                    ClefName = fm.ClefName
+                                    Offset = fOffs.[fIdx]
+                                    Size = fSizes.[fIdx]
+                                    Align = fAligns.[fIdx]
+                                    Repr = repr
+                                    IsArray = isArr
+                                    NestedStructName = fm.NestedStructName
+                                    NestedStructId = nestedId
+                                }
                         fi <- fi + 1
                     if vErr.Length = 0 then
                         let ms : MeasuredStruct = {

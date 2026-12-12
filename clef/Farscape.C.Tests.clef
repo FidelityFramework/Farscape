@@ -75,11 +75,15 @@ let makeEmptyParamOv (pName: string) : ParamOverlay =
         AbiOverride = ""
         ByRefAccess = ""
         CountedBy = ""
+        MinLength = -1
         NullTerminated = false
         Nullable = false
         CallbackSpec = ""
         ClefTypeOverride = ""
     }
+
+let makeScalarField (cNm: string) (clefNm: string) (off: int) (sz: int) (al: int) (repr: int) : MeasuredField =
+    { CName = cNm; ClefName = clefNm; Offset = off; Size = sz; Align = al; Repr = repr; IsArray = false; NestedStructName = ""; NestedStructId = -1 }
 
 let resolveOverlaysDir (argv: string array) : string =
     if argv.Length >= 1 && argv.[0].Length > 0 then argv.[0]
@@ -144,7 +148,7 @@ let main (argv: string array) : int =
     let expectedFnCounts : int array = Array.zeroCreate 14
     expectedFnCounts.[0] <- 3
     expectedFnCounts.[1] <- 8
-    expectedFnCounts.[2] <- 10
+    expectedFnCounts.[2] <- 33
     expectedFnCounts.[3] <- 9
     expectedFnCounts.[4] <- 6
     expectedFnCounts.[5] <- 5
@@ -167,8 +171,8 @@ let main (argv: string array) : int =
             let okBasic = ov.ModuleName.Length > 0 && ov.Library.Length > 0 && ov.Headers.Length >= 1 && ov.IncludeFunctions.Length = expectedFnCounts.[oi]
             checkTest st okBasic $"TOML parse & validate real overlay {all14.[oi]}"
             if oi = 2 then
-                // libc.farscape.toml has 3 [[structs]]
-                checkTest st (ov.Structs.Length = 3 && ov.Structs.[0].ClefName = "TimeSpec") "libc overlay parsed 3 [[structs]]"
+                // libc.farscape.toml has 10 [[structs]], 1 handle (DIR -> DirStream), and 2 defines
+                checkTest st (ov.Structs.Length = 10 && ov.Structs.[0].ClefName = "TimeSpec" && ov.Structs.[3].ClefName = "Termios" && ov.Structs.[4].ClefName = "SignalFdSigInfo" && ov.OpaqueHandles.Length = 1 && ov.Defines.Length = 2) "libc overlay parsed 10 [[structs]], 1 handle, and 2 defines"
             elif oi = 4 then
                 // pcre2.farscape.toml has defines + 5 handles
                 checkTest st (ov.Defines.Length = 1 && ov.OpaqueHandles.Length = 5) "pcre2 overlay parsed defines & 5 handles"
@@ -261,15 +265,15 @@ let main (argv: string array) : int =
 
     // Mixed AbiStruct (size 40, align 8)
     let mixedFields : MeasuredField array = Array.zeroCreate 9
-    mixedFields.[0] <- { CName = "flag"; ClefName = "Flag"; Offset = 0; Size = 1; Align = 1; Repr = ReprBool }
-    mixedFields.[1] <- { CName = "u8"; ClefName = "U8"; Offset = 1; Size = 1; Align = 1; Repr = ReprU8 }
-    mixedFields.[2] <- { CName = "u16"; ClefName = "U16"; Offset = 2; Size = 2; Align = 2; Repr = ReprU16 }
-    mixedFields.[3] <- { CName = "u32"; ClefName = "U32"; Offset = 4; Size = 4; Align = 4; Repr = ReprU32 }
-    mixedFields.[4] <- { CName = "f32"; ClefName = "F32"; Offset = 8; Size = 4; Align = 4; Repr = ReprF32 }
-    mixedFields.[5] <- { CName = "i32"; ClefName = "I32"; Offset = 12; Size = 4; Align = 4; Repr = ReprI32 }
-    mixedFields.[6] <- { CName = "f64"; ClefName = "F64"; Offset = 16; Size = 8; Align = 8; Repr = ReprF64 }
-    mixedFields.[7] <- { CName = "u64"; ClefName = "U64"; Offset = 24; Size = 8; Align = 8; Repr = ReprU64 }
-    mixedFields.[8] <- { CName = "handle"; ClefName = "Handle"; Offset = 32; Size = 8; Align = 8; Repr = ReprPointer }
+    mixedFields.[0] <- makeScalarField "flag" "Flag" 0 1 1 ReprBool
+    mixedFields.[1] <- makeScalarField "u8" "U8" 1 1 1 ReprU8
+    mixedFields.[2] <- makeScalarField "u16" "U16" 2 2 2 ReprU16
+    mixedFields.[3] <- makeScalarField "u32" "U32" 4 4 4 ReprU32
+    mixedFields.[4] <- makeScalarField "f32" "F32" 8 4 4 ReprF32
+    mixedFields.[5] <- makeScalarField "i32" "I32" 12 4 4 ReprI32
+    mixedFields.[6] <- makeScalarField "f64" "F64" 16 8 8 ReprF64
+    mixedFields.[7] <- makeScalarField "u64" "U64" 24 8 8 ReprU64
+    mixedFields.[8] <- makeScalarField "handle" "Handle" 32 8 8 ReprPointer
     let mixedStruct : MeasuredStruct = { CName = "struct mixed_abi"; ClefName = "MixedAbi"; Size = 40; Align = 8; IsUnion = false; Fields = mixedFields }
     let mixedStructsArr : MeasuredStruct array = Array.zeroCreate 1
     mixedStructsArr.[0] <- mixedStruct
@@ -291,10 +295,10 @@ let main (argv: string array) : int =
 
     // Synthetic AbiUnion (size 8, align 8)
     let unionFields : MeasuredField array = Array.zeroCreate 4
-    unionFields.[0] <- { CName = "u32"; ClefName = "AsU32"; Offset = 0; Size = 4; Align = 4; Repr = ReprU32 }
-    unionFields.[1] <- { CName = "f32"; ClefName = "AsF32"; Offset = 0; Size = 4; Align = 4; Repr = ReprF32 }
-    unionFields.[2] <- { CName = "f64"; ClefName = "AsF64"; Offset = 0; Size = 8; Align = 8; Repr = ReprF64 }
-    unionFields.[3] <- { CName = "ptr"; ClefName = "AsPtr"; Offset = 0; Size = 8; Align = 8; Repr = ReprPointer }
+    unionFields.[0] <- makeScalarField "u32" "AsU32" 0 4 4 ReprU32
+    unionFields.[1] <- makeScalarField "f32" "AsF32" 0 4 4 ReprF32
+    unionFields.[2] <- makeScalarField "f64" "AsF64" 0 8 8 ReprF64
+    unionFields.[3] <- makeScalarField "ptr" "AsPtr" 0 8 8 ReprPointer
     let unionStruct : MeasuredStruct = { CName = "union value_u"; ClefName = "ValueUnion"; Size = 8; Align = 8; IsUnion = true; Fields = unionFields }
     let unionArr : MeasuredStruct array = Array.zeroCreate 1
     unionArr.[0] <- unionStruct
@@ -377,7 +381,94 @@ let main (argv: string array) : int =
                             let zoneF = gen.Store.Fields.[tmS.FieldStart + tmS.FieldCount - 1]
                             checkTest st (gen.StructCount = 2 && gen.FunctionCount = 4 && zoneF.Name = "Zone" && zoneF.CarrierTag = CARRIER_OPAQUE_HANDLE && zoneF.Offset = 48) "Live E2E time_struct.farscape.toml (BrokenDownTime.Zone@48 OpaqueHandle)"
                         elif li = 2 then
-                            checkTest st (gen.StructCount = 3 && gen.FunctionCount = 10 && strContains gen.ClefSource "Ret = Struct(\"DivT\")" && strContains gen.ClefSource "require (__n >= 0)") "Live E2E libc.farscape.toml (3 structs + Struct(\"DivT\") + require)"
+                            let termS = gen.Store.Structs.[3]
+                            let termLflag = gen.Store.Fields.[termS.FieldStart + 3]
+                            let termCc = gen.Store.Fields.[termS.FieldStart + 5]
+                            let termIspeed = gen.Store.Fields.[termS.FieldStart + 6]
+                            let termOspeed = gen.Store.Fields.[termS.FieldStart + 7]
+                            let sigInfoS = gen.Store.Structs.[4]
+                            let ssiSigno = gen.Store.Fields.[sigInfoS.FieldStart + 0]
+                            let ssiPid = gen.Store.Fields.[sigInfoS.FieldStart + 3]
+                            let ssiStatus = gen.Store.Fields.[sigInfoS.FieldStart + 10]
+                            let ssiAddr = gen.Store.Fields.[sigInfoS.FieldStart + 15]
+                            let ssiPad = gen.Store.Fields.[sigInfoS.FieldStart + 21]
+                            let sigSetS = gen.Store.Structs.[5]
+                            let spawnFaS = gen.Store.Structs.[6]
+                            let schedParamS = gen.Store.Structs.[7]
+                            let spawnAttrS = gen.Store.Structs.[8]
+                            let saSd = gen.Store.Fields.[spawnAttrS.FieldStart + 2]
+                            let saSs = gen.Store.Fields.[spawnAttrS.FieldStart + 3]
+                            let saSp = gen.Store.Fields.[spawnAttrS.FieldStart + 4]
+                            let direntS = gen.Store.Structs.[9]
+                            let direntName = gen.Store.Fields.[direntS.FieldStart + 4]
+                            // Verify BAREWire param metadata for tcgetattr (idx 10), posix_spawn (idx 24)
+                            let tcgetEx = gen.Store.Externs.[10]
+                            let tcgetP1 = gen.Store.Params.[tcgetEx.ParamStart + 1]
+                            let spawnEx = gen.Store.Externs.[24]
+                            let spawnFaP = gen.Store.Params.[spawnEx.ParamStart + 2]
+                            let spawnAttrP = gen.Store.Params.[spawnEx.ParamStart + 3]
+                            let spawnArgvP = gen.Store.Params.[spawnEx.ParamStart + 4]
+                            let spawnEnvpP = gen.Store.Params.[spawnEx.ParamStart + 5]
+                            checkTest st (gen.StructCount = 10 && gen.FunctionCount = 33 && strContains gen.ClefSource "Ret = Struct(\"DivT\")" && strContains gen.ClefSource "require (__n >= 0)") "Live E2E libc.farscape.toml (10 structs, 33 externs, Struct(\"DivT\"), require)"
+                            checkTest st (
+                                termS.Name = "Termios" && termS.Size = 60 && termS.Align = 4 && termS.FieldCount = 8 &&
+                                termLflag.Name = "Lflag" && termLflag.Offset = 12 && termLflag.Size = 4 &&
+                                termCc.Name = "Cc" && termCc.Offset = 17 && termCc.Size = 32 &&
+                                termIspeed.Name = "Ispeed" && termIspeed.Offset = 52 && termIspeed.Size = 4 &&
+                                termOspeed.Name = "Ospeed" && termOspeed.Offset = 56 && termOspeed.Size = 4
+                            ) "Live E2E libc.farscape.toml measured Termios layout (60B, align 4, lflag@12, cc@17, ispeed@52, ospeed@56)"
+                            checkTest st (
+                                sigInfoS.Name = "SignalFdSigInfo" && sigInfoS.Size = 128 && sigInfoS.Align = 8 && sigInfoS.FieldCount = 22 &&
+                                ssiSigno.Name = "Signo" && ssiSigno.Offset = 0 && ssiSigno.Size = 4 &&
+                                ssiPid.Name = "Pid" && ssiPid.Offset = 12 && ssiPid.Size = 4 &&
+                                ssiStatus.Name = "Status" && ssiStatus.Offset = 40 && ssiStatus.Size = 4 &&
+                                ssiAddr.Name = "Addr" && ssiAddr.Offset = 72 && ssiAddr.Size = 8 &&
+                                ssiPad.Name = "Pad" && ssiPad.Offset = 100 && ssiPad.Size = 28
+                            ) "Live E2E libc.farscape.toml measured SignalFdSigInfo layout (128B, align 8, signo@0, pid@12, status@40, addr@72)"
+                            checkTest st (
+                                sigSetS.Name = "SigSet" && sigSetS.Size = 128 && sigSetS.Align = 8 &&
+                                spawnFaS.Name = "PosixSpawnFileActions" && spawnFaS.Size = 80 && spawnFaS.Align = 8 &&
+                                schedParamS.Name = "SchedParam" && schedParamS.Size = 4 && schedParamS.Align = 4 &&
+                                spawnAttrS.Name = "PosixSpawnAttr" && spawnAttrS.Size = 336 && spawnAttrS.Align = 8 &&
+                                saSd.CarrierTag = CARRIER_STRUCT && saSd.WidthOrAux = 5 &&
+                                saSs.CarrierTag = CARRIER_STRUCT && saSs.WidthOrAux = 5 &&
+                                saSp.CarrierTag = CARRIER_STRUCT && saSp.WidthOrAux = 7 &&
+                                direntS.Name = "Dirent" && direntS.Size = 280 && direntS.Align = 8 &&
+                                direntName.Name = "Name" && direntName.Offset = 19 && direntName.Size = 256
+                            ) "Live E2E libc.farscape.toml measured SigSet/PosixSpawn*/SchedParam/Dirent layouts & nested CARRIER_STRUCT IDs"
+                            checkTest st (
+                                tcgetEx.CName = "tcgetattr" && tcgetP1.CarrierTag = CARRIER_STRUCT && tcgetP1.WidthOrAux = 3 &&
+                                spawnEx.CName = "posix_spawn" &&
+                                spawnFaP.CarrierTag = CARRIER_STRUCT && spawnFaP.WidthOrAux = 6 && spawnFaP.NullabilityTag = NULL_NULLABLE &&
+                                spawnAttrP.CarrierTag = CARRIER_STRUCT && spawnAttrP.WidthOrAux = 8 && spawnAttrP.NullabilityTag = NULL_NULLABLE &&
+                                spawnArgvP.NullabilityTag = NULL_NON_NULL && spawnArgvP.ExtentTag = EXTENT_NUL_TERMINATED &&
+                                spawnEnvpP.NullabilityTag = NULL_NON_NULL && spawnEnvpP.ExtentTag = EXTENT_NUL_TERMINATED
+                            ) "Live E2E libc.farscape.toml BAREWire CARRIER_STRUCT param IDs & posix_spawn non-null/null-terminated argv/envp"
+                            checkTest st (
+                                strContains gen.ClefSource "Cc: int array // AbiField(Offset = 17, Size = 32, Align = 1, Carrier = Uint8, Count = 32)" &&
+                                strContains gen.ClefSource "Name: int array // AbiField(Offset = 19, Size = 256, Align = 1, Carrier = Sint8, Count = 256)" &&
+                                strContains gen.ClefSource "Sd: SigSet // AbiField(Offset = 8, Size = 128, Align = 8, Carrier = Struct(\"SigSet\"))" &&
+                                strContains gen.ClefSource "Sp: SchedParam // AbiField(Offset = 264, Size = 4, Align = 4, Carrier = Struct(\"SchedParam\"))" &&
+                                strContains gen.ClefSource "require (__pipedes.Length >= 2)" &&
+                                strContains gen.ClefSource "require (match __oset with | Some arr -> arr.Length >= 1 | None -> true)" &&
+                                strContains gen.ClefSource "require (match __stat_loc with | Some arr -> arr.Length >= 1 | None -> true)" &&
+                                strContains gen.ClefSource "([<NullTerminated>] __argv: inref<option<CHandle<unit>> array>)" &&
+                                strContains gen.ClefSource "([<NullTerminated>] __envp: inref<option<CHandle<unit>> array>)" &&
+                                strContains gen.ClefSource "__termios_p: outref<Termios array>" &&
+                                strContains gen.ClefSource "__termios_p: inref<ReadOnlyView<Termios>>" &&
+                                strContains gen.ClefSource "__set: outref<SigSet array>" &&
+                                strContains gen.ClefSource "__set: byref<SigSet array>" &&
+                                strContains gen.ClefSource "__set: option<inref<ReadOnlyView<SigSet>>>" &&
+                                strContains gen.ClefSource "__oset: option<outref<SigSet array>>" &&
+                                strContains gen.ClefSource "__mask: inref<ReadOnlyView<SigSet>>" &&
+                                strContains gen.ClefSource "/// @farscape-abi AbiStruct(Size = 60, Align = 4)" &&
+                                strContains gen.ClefSource "type Termios : struct(layout = Sequential) = {" &&
+                                not (strContains gen.ClefSource "type CHandle<'T>") &&
+                                strContains gen.ClefSource "/// @farscape-meta OwnedReturn(\"c_closedir\")" &&
+                                strContains gen.ClefSource "/// @farscape-meta BorrowedFrom(\"__dirp\", InvalidatedBy = \"readdir;closedir\")" &&
+                                strContains gen.ClefSource "_attr: byref<PosixSpawnAttr array>" &&
+                                strContains gen.ClefSource "__file_actions: option<inref<ReadOnlyView<PosixSpawnFileActions>>>"
+                            ) "Live E2E libc.farscape.toml emits array/nested-struct fields, pipe min_length=2, RFC 0008 inref/outref/byref, OwnedReturn, and BorrowedFrom"
                         else
                             checkTest st (gen.FunctionCount = 8 && gen.Store.CallbackCount = 3 && strContains gen.ClefSource "CHandle<XmlParser>") "Live E2E expat.farscape.toml (8 externs, 3 callbacks, XmlParser)"
         li <- li + 1
@@ -562,28 +653,28 @@ let main (argv: string array) : int =
     // 6e. Invalid AbiStruct / AbiUnion layouts rejected by BAREWire.Hardware AND BoundaryStore
     let abi64 = sysvAmd64 ()
     let misF : MeasuredField array = Array.zeroCreate 1
-    misF.[0] <- { CName = "a"; ClefName = "A"; Offset = 2; Size = 4; Align = 4; Repr = ReprI32 }
+    misF.[0] <- makeScalarField "a" "A" 2 4 4 ReprI32
     let misS : MeasuredStruct = { CName = "struct bad_align"; ClefName = "BadAlign"; Size = 8; Align = 4; IsUnion = false; Fields = misF }
     checkTest st (expectErrContains (validateMeasuredStruct abi64 misS) "BAREWire.Hardware") "Adversarial: misaligned AbiStruct rejected"
 
     let ovF : MeasuredField array = Array.zeroCreate 2
-    ovF.[0] <- { CName = "a"; ClefName = "A"; Offset = 0; Size = 8; Align = 8; Repr = ReprI64 }
-    ovF.[1] <- { CName = "b"; ClefName = "B"; Offset = 4; Size = 8; Align = 8; Repr = ReprI64 }
+    ovF.[0] <- makeScalarField "a" "A" 0 8 8 ReprI64
+    ovF.[1] <- makeScalarField "b" "B" 4 8 8 ReprI64
     let ovS : MeasuredStruct = { CName = "struct bad_overlap"; ClefName = "BadOverlap"; Size = 16; Align = 8; IsUnion = false; Fields = ovF }
     checkTest st (expectErrContains (validateMeasuredStruct abi64 ovS) "BAREWire.Hardware") "Adversarial: overlapping AbiStruct fields rejected"
 
     let badSzF : MeasuredField array = Array.zeroCreate 1
-    badSzF.[0] <- { CName = "a"; ClefName = "A"; Offset = 0; Size = 8; Align = 8; Repr = ReprU64 }
+    badSzF.[0] <- makeScalarField "a" "A" 0 8 8 ReprU64
     let badSzS : MeasuredStruct = { CName = "struct bad_size"; ClefName = "BadSize"; Size = 10; Align = 8; IsUnion = false; Fields = badSzF }
     checkTest st (expectErrContains (validateMeasuredStruct abi64 badSzS) "BAREWire.Hardware") "Adversarial: unaligned AbiStruct total size rejected"
 
     let badUOffF : MeasuredField array = Array.zeroCreate 1
-    badUOffF.[0] <- { CName = "a"; ClefName = "A"; Offset = 4; Size = 4; Align = 4; Repr = ReprI32 }
+    badUOffF.[0] <- makeScalarField "a" "A" 4 4 4 ReprI32
     let badUOff : MeasuredStruct = { CName = "union bad_off"; ClefName = "BadUnionOff"; Size = 8; Align = 8; IsUnion = true; Fields = badUOffF }
     checkTest st (expectErrContains (validateMeasuredStruct abi64 badUOff) "BAREWire.Hardware") "Adversarial: AbiUnion with non-zero member offset rejected"
 
     let badUSzF : MeasuredField array = Array.zeroCreate 1
-    badUSzF.[0] <- { CName = "d"; ClefName = "D"; Offset = 0; Size = 8; Align = 8; Repr = ReprF64 }
+    badUSzF.[0] <- makeScalarField "d" "D" 0 8 8 ReprF64
     let badUSz : MeasuredStruct = { CName = "union bad_sz"; ClefName = "BadUnionSz"; Size = 4; Align = 4; IsUnion = true; Fields = badUSzF }
     checkTest st (expectErrContains (validateMeasuredStruct abi64 badUSz) "BAREWire.Hardware") "Adversarial: undersized AbiUnion rejected"
 
@@ -604,6 +695,310 @@ let main (argv: string array) : int =
         Invalidators = Array.zeroCreate 0; InvalidatorCount = 0
     }
     checkTest st (expectErrContains (validateBoundaryStore badStore) "CCS8207") "Adversarial: validateBoundaryStore rejects misaligned struct with CCS8207"
+
+    // 6f. Live Clang exact-reason negative control: variadic `ioctl` (<sys/ioctl.h>) refused fail-closed (#68 / #236)
+    let ioctlToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.Ioctl\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_POSIX_C_SOURCE=200809L\", \"_GNU_SOURCE\"]\n" +
+        "headers = [\"sys/ioctl.h\"]\n" +
+        "functions = [\"ioctl\"]\n"
+    match parseOverlayString ioctlToml "ioctl_variadic_negative" with
+    | Error e -> checkTest st false $"Live ioctl negative overlay parse failed: {e}"
+    | Ok ioctlOv ->
+        match ingestFunctionsLive ioctlOv with
+        | Error e -> checkTest st false $"Live ioctl clang AST ingest failed: {e}"
+        | Ok ioctlDecls ->
+            let ioIdx = findCDecl ioctlDecls "ioctl"
+            checkTest st (ioIdx >= 0 && ioctlDecls.[ioIdx].IsVariadic) "Live Clang negative: <sys/ioctl.h> ioctl ingested as variadic"
+            checkTest st (expectErrContains (buildAndEmit ioctlOv ioctlDecls (Array.zeroCreate 0)) "Variadic C function") "Live Clang negative: ioctl refused fail-closed with 'Variadic C function'"
+
+    // 6g. Fault-injection negative control: perturbed measured Termios field offsets rejected with BAREWire.Hardware ABI-offset diagnostic (#236)
+    let perturbedTermFields : MeasuredField array = Array.zeroCreate 8
+    perturbedTermFields.[0] <- makeScalarField "c_iflag" "Iflag" 0 4 4 ReprU32
+    perturbedTermFields.[1] <- makeScalarField "c_oflag" "Oflag" 4 4 4 ReprU32
+    perturbedTermFields.[2] <- makeScalarField "c_cflag" "Cflag" 8 4 4 ReprU32
+    perturbedTermFields.[3] <- makeScalarField "c_lflag" "Lflag" 12 4 4 ReprU32
+    perturbedTermFields.[4] <- makeScalarField "c_line" "Line" 16 1 1 ReprU8
+    perturbedTermFields.[5] <- { CName = "c_cc"; ClefName = "Cc"; Offset = 17; Size = 32; Align = 1; Repr = ReprU8; IsArray = true; NestedStructName = ""; NestedStructId = -1 }
+    // Fault injection: shift c_ispeed from measured offset 52 to 56 (valid 4B align, wrong ABI offset -> FindingOffsetMismatch = 7 & overlap with c_ospeed)
+    perturbedTermFields.[6] <- makeScalarField "c_ispeed" "Ispeed" 56 4 4 ReprU32
+    perturbedTermFields.[7] <- makeScalarField "c_ospeed" "Ospeed" 56 4 4 ReprU32
+    let perturbedTerm : MeasuredStruct = { CName = "struct termios"; ClefName = "Termios"; Size = 60; Align = 4; IsUnion = false; Fields = perturbedTermFields }
+    let perturbedTermArr : MeasuredStruct array = Array.zeroCreate 1
+    perturbedTermArr.[0] <- perturbedTerm
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 perturbedTerm) "BAREWire.Hardware") "Fault-injection: perturbed Termios c_ispeed offset rejected by validateMeasuredStruct"
+    checkTest st (expectErrContains (buildAndEmit ovMixed (Array.zeroCreate 0) perturbedTermArr) "BAREWire.Hardware") "Fault-injection: perturbed Termios c_ispeed offset rejected by buildAndEmit"
+
+    let offsetMismatchTermFields : MeasuredField array = Array.zeroCreate 8
+    offsetMismatchTermFields.[0] <- makeScalarField "c_iflag" "Iflag" 0 4 4 ReprU32
+    offsetMismatchTermFields.[1] <- makeScalarField "c_oflag" "Oflag" 4 4 4 ReprU32
+    offsetMismatchTermFields.[2] <- makeScalarField "c_cflag" "Cflag" 8 4 4 ReprU32
+    // Fault injection: shift c_lflag from 12 to 16 (aligned, non-overlapping with c_cflag, pure FindingOffsetMismatch = 7)
+    offsetMismatchTermFields.[3] <- makeScalarField "c_lflag" "Lflag" 16 4 4 ReprU32
+    offsetMismatchTermFields.[4] <- makeScalarField "c_line" "Line" 20 1 1 ReprU8
+    offsetMismatchTermFields.[5] <- { CName = "c_cc"; ClefName = "Cc"; Offset = 21; Size = 32; Align = 1; Repr = ReprU8; IsArray = true; NestedStructName = ""; NestedStructId = -1 }
+    offsetMismatchTermFields.[6] <- makeScalarField "c_ispeed" "Ispeed" 56 4 4 ReprU32
+    offsetMismatchTermFields.[7] <- makeScalarField "c_ospeed" "Ospeed" 60 4 4 ReprU32
+    let offsetMismatchTerm : MeasuredStruct = { CName = "struct termios"; ClefName = "Termios"; Size = 64; Align = 4; IsUnion = false; Fields = offsetMismatchTermFields }
+    checkTest st (expectErrContains (validateMeasuredStruct abi64 offsetMismatchTerm) "finding=7") "Fault-injection: perturbed Termios c_lflag offset rejected with FindingOffsetMismatch (finding=7)"
+
+    // 6h. Soundness controls: feature macros before <stdio.h>, fail-closed unmapped nested struct, fail-closed min_length & field kind
+    let gnuUcredToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.GnuMacro\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_GNU_SOURCE\"]\n" +
+        "headers = [\"sys/socket.h\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"struct ucred\"\n" +
+        "clef_name = \"UCred\"\n" +
+        "fields = [\"pid:Pid\", \"uid:Uid\", \"gid:Gid\"]\n"
+    match parseOverlayString gnuUcredToml "gnu_macro_probe" with
+    | Error e -> checkTest st false $"GNU macro probe overlay parse failed: {e}"
+    | Ok gnuOv ->
+        match probeAndValidateStructsLive gnuOv with
+        | Error e -> checkTest st false $"Live _GNU_SOURCE struct ucred probe failed (defines must precede <stdio.h>): {e}"
+        | Ok ms -> checkTest st (ms.Length = 1 && ms.[0].Size = 12 && ms.[0].Align = 4) "Live probe defines precede <stdio.h> (_GNU_SOURCE exposes struct ucred 12B/4B)"
+
+    let unmappedNestedToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.UnmappedNested\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_POSIX_C_SOURCE=200809L\", \"_GNU_SOURCE\"]\n" +
+        "headers = [\"spawn.h\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"posix_spawnattr_t\"\n" +
+        "clef_name = \"PosixSpawnAttr\"\n" +
+        "fields = [\"__flags:Flags\", \"__pgrp:Pgrp\", \"__sd:Sd\", \"__ss:Ss\", \"__sp:Sp\", \"__policy:Policy\", \"__cgroup:Cgroup\", \"__pad:Pad\"]\n"
+    match parseOverlayString unmappedNestedToml "unmapped_nested" with
+    | Error e -> checkTest st false $"Unmapped nested struct overlay parse failed: {e}"
+    | Ok unOv ->
+        checkTest st (expectErrContains (probeAndValidateStructsLive unOv) "Unmapped nested C struct field") "Adversarial: unmapped nested C struct field rejected fail-closed (zero silent fallback)"
+
+    checkTest st (expectErrContains (tryInferFieldRepr "s.x" 16 8 0 "other" "") "Unsupported C struct field kind") "Adversarial: unknown C struct field kind rejected fail-closed"
+    checkTest st (expectErrContains (tryInferFieldRepr "s.x" 4 4 0 "sint" "SchedParam") "expected 'struct'") "Adversarial: nested struct annotation on scalar field rejected fail-closed"
+    match tryInferFieldRepr "s.buf" 8 8 1 "array_uint" "" with
+    | Ok (r, isArr) -> checkTest st (r = ReprU8 && isArr) "Over-aligned unsigned char[8] preserves 1-byte ReprU8 element width independently of field alignment"
+    | Error e -> checkTest st false $"Over-aligned array repr inference failed: {e}"
+
+    let overAlignedFields : MeasuredField array = Array.zeroCreate 2
+    overAlignedFields.[0] <- makeScalarField "hdr" "Hdr" 0 8 8 ReprU64
+    overAlignedFields.[1] <- { CName = "buf"; ClefName = "Buf"; Offset = 8; Size = 8; Align = 8; Repr = ReprU8; IsArray = true; NestedStructName = ""; NestedStructId = -1 }
+    let overAlignedStruct : MeasuredStruct = { CName = "struct over_aligned"; ClefName = "OverAligned"; Size = 16; Align = 8; IsUnion = false; Fields = overAlignedFields }
+    let overAlignedArr : MeasuredStruct array = Array.zeroCreate 1
+    overAlignedArr.[0] <- overAlignedStruct
+    match buildAndEmit ovMixed (Array.zeroCreate 0) overAlignedArr with
+    | Ok gen -> checkTest st (strContains gen.ClefSource "Buf: int array // AbiField(Offset = 8, Size = 8, Align = 8, Carrier = Uint8, Count = 8)") "Over-aligned byte array emits Carrier = Uint8, Count = 8"
+    | Error e -> checkTest st false $"Over-aligned byte array buildAndEmit failed: {e}"
+
+    let wrongNestedToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.WrongNested\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_POSIX_C_SOURCE=200809L\", \"_GNU_SOURCE\"]\n" +
+        "headers = [\"sys/signalfd.h\", \"spawn.h\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"struct signalfd_siginfo\"\n" +
+        "clef_name = \"SignalFdSigInfo\"\n" +
+        "fields = [\"ssi_signo:Signo\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"posix_spawnattr_t\"\n" +
+        "clef_name = \"PosixSpawnAttr\"\n" +
+        "fields = [\"__sd:Sd:SignalFdSigInfo\"]\n"
+    match parseOverlayString wrongNestedToml "wrong_nested_type" with
+    | Error e -> checkTest st false $"Wrong nested type overlay parse failed: {e}"
+    | Ok wnOv ->
+        checkTest st (expectErrContains (probeAndValidateStructsLive wnOv) "Farscape nested struct C-type mismatch") "Adversarial: same-size/align wrong nested struct (SignalFdSigInfo for sigset_t) rejected with exact Clang _Static_assert diagnostic"
+
+    // Exact nested StructId preserved even when ClefName collides with another struct's stripped C tag
+    let collidingTagToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.CollidingTag\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_POSIX_C_SOURCE=200809L\", \"_GNU_SOURCE\"]\n" +
+        "headers = [\"sys/signalfd.h\", \"signal.h\", \"spawn.h\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"struct signalfd_siginfo\"\n" +
+        "clef_name = \"SignalFdSigInfo\"\n" +
+        "fields = [\"ssi_signo:Signo\", \"ssi_errno:Errno\", \"ssi_code:Code\", \"ssi_pid:Pid\", \"ssi_uid:Uid\", \"ssi_fd:Fd\", \"ssi_tid:Tid\", \"ssi_band:Band\", \"ssi_overrun:Overrun\", \"ssi_trapno:Trapno\", \"ssi_status:Status\", \"ssi_int:IntVal\", \"ssi_ptr:PtrVal\", \"ssi_utime:Utime\", \"ssi_stime:Stime\", \"ssi_addr:Addr\", \"ssi_addr_lsb:AddrLsb\", \"__pad2:Pad2\", \"ssi_syscall:Syscall\", \"ssi_call_addr:CallAddr\", \"ssi_arch:Arch\", \"__pad:Pad\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"sigset_t\"\n" +
+        "clef_name = \"signalfd_siginfo\"\n" +
+        "fields = [\"__val:Val\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"struct sched_param\"\n" +
+        "clef_name = \"SchedParam\"\n" +
+        "fields = [\"sched_priority:SchedPriority\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"posix_spawnattr_t\"\n" +
+        "clef_name = \"PosixSpawnAttr\"\n" +
+        "fields = [\"__flags:Flags\", \"__pgrp:Pgrp\", \"__sd:Sd:signalfd_siginfo\", \"__ss:Ss:signalfd_siginfo\", \"__sp:Sp:SchedParam\", \"__policy:Policy\", \"__cgroup:Cgroup\", \"__pad:Pad\"]\n"
+    match parseOverlayString collidingTagToml "colliding_tag" with
+    | Error e -> checkTest st false $"Colliding tag overlay parse failed: {e}"
+    | Ok ctOv ->
+        match probeAndValidateStructsLive ctOv with
+        | Error e -> checkTest st false $"Colliding tag struct probe failed: {e}"
+        | Ok ctMs ->
+            checkTest st (ctMs.Length = 4 && ctMs.[3].Fields.[2].NestedStructId = 1 && ctMs.[3].Fields.[3].NestedStructId = 1) "HeaderIngest populates Clang-validated NestedStructId = 1 directly on MeasuredField before emission"
+            match buildAndEmit ctOv (Array.zeroCreate 0) ctMs with
+            | Error e -> checkTest st false $"Colliding tag buildAndEmit failed: {e}"
+            | Ok ctGen ->
+                let saS = ctGen.Store.Structs.[3]
+                let sdF = ctGen.Store.Fields.[saS.FieldStart + 2]
+                checkTest st (sdF.CarrierTag = CARRIER_STRUCT && sdF.WidthOrAux = 1) "Nested StructId preserves Clang-validated ID 1 (sigset_t) even when ClefName collides with stripped C tag of ID 0"
+
+    let ambiguousNestedToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.AmbigNested\"\n" +
+        "name = \"c\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "defines = [\"_POSIX_C_SOURCE=200809L\", \"_GNU_SOURCE\"]\n" +
+        "headers = [\"signal.h\", \"spawn.h\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"sigset_t\"\n" +
+        "clef_name = \"DupSig\"\n" +
+        "fields = [\"__val:Val\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"sigset_t\"\n" +
+        "clef_name = \"DupSig\"\n" +
+        "fields = [\"__val:Val\"]\n" +
+        "[[structs]]\n" +
+        "c_name = \"posix_spawnattr_t\"\n" +
+        "clef_name = \"PosixSpawnAttr\"\n" +
+        "fields = [\"__sd:Sd:DupSig\"]\n"
+    match parseOverlayString ambiguousNestedToml "ambiguous_nested" with
+    | Error e -> checkTest st false $"Ambiguous nested overlay parse failed: {e}"
+    | Ok ambOv ->
+        checkTest st (expectErrContains (probeAndValidateStructsLive ambOv) "ambiguous") "Adversarial: genuinely ambiguous exact nested struct name rejected fail-closed"
+
+    let quotedMinToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.QuotedMin\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions.pipe.params.__pipedes]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "min_length = \"2\"\n"
+    checkTest st (expectErrContains (parseOverlayString quotedMinToml "quoted_min") "must be an integer") "Adversarial: quoted min_length rejected fail-closed by TOML parser"
+
+    let negMinToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.NegMin\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions.pipe.params.__pipedes]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "min_length = -1\n"
+    checkTest st (expectErrContains (parseOverlayString negMinToml "neg_min") "must be >= 1") "Adversarial: explicit min_length = -1 rejected fail-closed by TOML parser"
+
+    let inlinePipeOkToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.InlineParams\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions.pipe]\n" +
+        "params = { __pipedes = { by_ref = \"WriteOnly\", abi = \"Sint32\", clef_type = \"int array\", min_length = 2 } }\n"
+    match parseOverlayString inlinePipeOkToml "inline_pipe_ok" with
+    | Error e -> checkTest st false $"Inline params table parse failed: {e}"
+    | Ok ipOv ->
+        let pipeDecl = scanCDeclarationsString "int pipe(int *__pipedes);\n" (Array.zeroCreate 0)
+        match buildAndEmit ipOv pipeDecl (Array.zeroCreate 0) with
+        | Ok ipGen -> checkTest st (strContains ipGen.ClefSource "__pipedes: outref<int array>" && strContains ipGen.ClefSource "require (__pipedes.Length >= 2)") "Inline params = { ... } table preserves by_ref and min_length = 2 contract"
+        | Error e -> checkTest st false $"Inline params buildAndEmit failed: {e}"
+
+    let inlinePipeNegToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.InlineParamsNeg\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions.pipe]\n" +
+        "params = { __pipedes = { by_ref = \"WriteOnly\", abi = \"Sint32\", clef_type = \"int array\", min_length = -1 } }\n"
+    checkTest st (expectErrContains (parseOverlayString inlinePipeNegToml "inline_pipe_neg") "must be >= 1") "Adversarial: inline params = { ... } with min_length = -1 rejected fail-closed"
+
+    let inlineFnOkToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.InlineFnOk\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions]\n" +
+        "pipe = { params = { __pipedes = { by_ref = \"WriteOnly\", abi = \"Sint32\", clef_type = \"int array\", min_length = 2 } } }\n"
+    match parseOverlayString inlineFnOkToml "inline_fn_ok" with
+    | Error e -> checkTest st false $"Inline function table parse failed: {e}"
+    | Ok ifOv ->
+        let pipeDecl2 = scanCDeclarationsString "int pipe(int *__pipedes);\n" (Array.zeroCreate 0)
+        match buildAndEmit ifOv pipeDecl2 (Array.zeroCreate 0) with
+        | Ok ifGen -> checkTest st (strContains ifGen.ClefSource "__pipedes: outref<int array>" && strContains ifGen.ClefSource "require (__pipedes.Length >= 2)") "Inline [functions] pipe = { params = ... } preserves by_ref and min_length = 2 contract"
+        | Error e -> checkTest st false $"Inline function table buildAndEmit failed: {e}"
+
+    let inlineFnNegToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.InlineFnNeg\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions]\n" +
+        "pipe = { params = { __pipedes = { by_ref = \"WriteOnly\", abi = \"Sint32\", clef_type = \"int array\", min_length = -1 } } }\n"
+    checkTest st (expectErrContains (parseOverlayString inlineFnNegToml "inline_fn_neg") "must be >= 1") "Adversarial: inline [functions] pipe = { params = ... } with min_length = -1 rejected fail-closed"
+
+    let inlineFnScalarToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.InlineFnScalar\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"pipe\"]\n" +
+        "[functions]\n" +
+        "pipe = { params = { __pipedes = 7 } }\n"
+    checkTest st (expectErrContains (parseOverlayString inlineFnScalarToml "inline_fn_scalar") "must be a table") "Adversarial: inline [functions] scalar parameter entry rejected fail-closed"
+
+    // Nullable ByRef with non-option clef_type override still wraps in option<outref<...>> so require guard matches type
+    let pNullOverride : ParamOverlay array = Array.zeroCreate 1
+    pNullOverride.[0] <- { makeEmptyParamOv "buf" with ByRefAccess = "WriteOnly"; AbiOverride = "Sint32"; Nullable = true; MinLength = 1; ClefTypeOverride = "int array" }
+    let fnNullOverride : FunctionOverlay array = Array.zeroCreate 1
+    fnNullOverride.[0] <- makeEmptyFnOv "adv_mutate_buf" pNullOverride
+    match buildAndEmit (makeSimpleOverlay "Adv" "adv" fMutBuf (Array.zeroCreate 0) (Array.zeroCreate 0) fnNullOverride) scannedDecls (Array.zeroCreate 0) with
+    | Ok gen -> checkTest st (strContains gen.ClefSource "buf: option<outref<int array>>" && strContains gen.ClefSource "require (match buf with | Some arr -> arr.Length >= 1 | None -> true)") "Nullable ByRef with plain array clef_type wraps as option<outref<int array>> matching its require guard"
+    | Error e -> checkTest st false $"Nullable ByRef plain override buildAndEmit failed: {e}"
+
+    let pMinZero : ParamOverlay array = Array.zeroCreate 1
+    pMinZero.[0] <- { makeEmptyParamOv "x" with MinLength = 0 }
+    let fnMinZero : FunctionOverlay array = Array.zeroCreate 1
+    fnMinZero.[0] <- makeEmptyFnOv "adv_take_scalar" pMinZero
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnMinZero) scannedDecls (Array.zeroCreate 0)) "Invalid min_length") "Adversarial: explicit min_length = 0 on scalar rejected fail-closed"
+
+    let pMinOnScalar : ParamOverlay array = Array.zeroCreate 1
+    pMinOnScalar.[0] <- { makeEmptyParamOv "x" with MinLength = 2 }
+    let fnMinOnScalar : FunctionOverlay array = Array.zeroCreate 1
+    fnMinOnScalar.[0] <- makeEmptyFnOv "adv_take_scalar" pMinOnScalar
+    checkTest st (expectErrContains (buildAndEmit (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) fnMinOnScalar) scannedDecls (Array.zeroCreate 0)) "min_length requires") "Adversarial: min_length on non-ByRef scalar parameter rejected"
+
+    let nineHdr = "int adv_nine(int *p0, int *p1, int *p2, int *p3, int *p4, int *p5, int *p6, int *p7, int *p8);\n"
+    let nineDecls = scanCDeclarationsString nineHdr (Array.zeroCreate 0)
+    let nineFns : string array = Array.zeroCreate 1
+    nineFns.[0] <- "adv_nine"
+    let ninePs : ParamOverlay array = Array.zeroCreate 9
+    let mutable ni = 0
+    while ni < 9 do
+        ninePs.[ni] <- { makeEmptyParamOv $"p{ni}" with ByRefAccess = "WriteOnly"; AbiOverride = "Sint32"; MinLength = ni + 1; ClefTypeOverride = "int array" }
+        ni <- ni + 1
+    let nineFnOvs : FunctionOverlay array = Array.zeroCreate 1
+    nineFnOvs.[0] <- makeEmptyFnOv "adv_nine" ninePs
+    match buildAndEmit (makeSimpleOverlay "Adv" "adv" nineFns (Array.zeroCreate 0) (Array.zeroCreate 0) nineFnOvs) nineDecls (Array.zeroCreate 0) with
+    | Ok gen -> checkTest st (strContains gen.ClefSource "require (p0.Length >= 1)" && strContains gen.ClefSource "require (p8.Length >= 9)") "9+ min_length contracts on one function are all preserved without truncation"
+    | Error e -> checkTest st false $"9-param min_length buildAndEmit failed: {e}"
+
+    checkTest st (isOuterOptionType "option<ReadOnlyView<SigSet>>" && not (isOuterOptionType "option<CHandle<unit>> array")) "isOuterOptionType distinguishes nullable option from non-null array of options"
 
     Console.writeln $"Farscape.C.Tests: passed={st.[0]}, failed={st.[1]}"
     if st.[1] = 0 then 0 else 1

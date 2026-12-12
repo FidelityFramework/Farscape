@@ -16,6 +16,7 @@ type ParamOverlay = {
     AbiOverride: string
     ByRefAccess: string          // "" | "ReadOnly" | "WriteOnly" | "ReadWrite"
     CountedBy: string
+    MinLength: int
     NullTerminated: bool
     Nullable: bool
     CallbackSpec: string
@@ -48,6 +49,7 @@ type FunctionOverlay = {
 type StructFieldMapping = {
     CName: string
     ClefName: string
+    NestedStructName: string
 }
 
 type StructProbeSpec = {
@@ -129,10 +131,23 @@ let readTomlOptString (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (k
     if nid >= 0 && tomlKind nodes nid = TOML_STRING then tomlAsString nodes textPool nid
     else ""
 
+let isTomlTableKind (k: int) : bool =
+    k = TOML_TABLE || k = TOML_INLINE_TABLE
+
 let readTomlOptBool (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) (defaultVal: bool) : bool =
     let nid = tomlTableFindStr nodes textPool tblId key
     if nid >= 0 && tomlKind nodes nid = TOML_BOOL then tomlAsBool nodes nid <> 0
     else defaultVal
+
+let tryReadTomlMinLength (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) : Result<int, string> =
+    let nid = tomlTableFindStr nodes textPool tblId "min_length"
+    if nid < 0 then Ok (-1)
+    elif tomlKind nodes nid <> TOML_INT then
+        Error "Malformed TOML: 'min_length' must be an integer"
+    else
+        let v = tomlAsInt nodes nid
+        if v < 1 then Error $"Malformed TOML: 'min_length' must be >= 1 (got {v})"
+        else Ok v
 
 let parseFixedSlotSpec (spec: string) : Result<FixedSlotOverlay, string> =
     let bs = fdStrToBytes spec
@@ -164,28 +179,45 @@ let parseFixedSlotSpec (spec: string) : Result<FixedSlotOverlay, string> =
 let parseStructFieldSpec (spec: string) : StructFieldMapping =
     let bs = fdStrToBytes spec
     let n = spec.Length
-    let mutable col = -1
+    let mutable col1 = -1
+    let mutable col2 = -1
     let mutable i = 0
-    while i < n && col < 0 do
-        if bs.[i] = 58 then col <- i
+    while i < n do
+        if bs.[i] = 58 then
+            if col1 < 0 then col1 <- i
+            elif col2 < 0 then col2 <- i
         i <- i + 1
-    if col > 0 && col < n - 1 then
-        { CName = trimAscii (fdSliceToStr bs 0 col); ClefName = trimAscii (fdSliceToStr bs (col + 1) (n - col - 1)) }
+    if col1 > 0 && col2 > col1 + 1 && col2 < n - 1 then
+        {
+            CName = trimAscii (fdSliceToStr bs 0 col1)
+            ClefName = trimAscii (fdSliceToStr bs (col1 + 1) (col2 - col1 - 1))
+            NestedStructName = trimAscii (fdSliceToStr bs (col2 + 1) (n - col2 - 1))
+        }
+    elif col1 > 0 && col1 < n - 1 then
+        {
+            CName = trimAscii (fdSliceToStr bs 0 col1)
+            ClefName = trimAscii (fdSliceToStr bs (col1 + 1) (n - col1 - 1))
+            NestedStructName = ""
+        }
     else
         let t = trimAscii spec
-        { CName = t; ClefName = t }
+        { CName = t; ClefName = t; NestedStructName = "" }
 
-let parseParamTable (nodes: TomlNodeSoA) (textPool: int array) (pName: string) (pTblId: int) : ParamOverlay =
-    {
-        ParamName = pName
-        AbiOverride = readTomlOptString nodes textPool pTblId "abi"
-        ByRefAccess = readTomlOptString nodes textPool pTblId "by_ref"
-        CountedBy = readTomlOptString nodes textPool pTblId "counted_by"
-        NullTerminated = readTomlOptBool nodes textPool pTblId "null_terminated" false
-        Nullable = readTomlOptBool nodes textPool pTblId "nullable" false
-        CallbackSpec = readTomlOptString nodes textPool pTblId "callback"
-        ClefTypeOverride = readTomlOptString nodes textPool pTblId "clef_type"
-    }
+let parseParamTable (nodes: TomlNodeSoA) (textPool: int array) (pName: string) (pTblId: int) : Result<ParamOverlay, string> =
+    match tryReadTomlMinLength nodes textPool pTblId with
+    | Error e -> Error e
+    | Ok minLen ->
+        Ok {
+            ParamName = pName
+            AbiOverride = readTomlOptString nodes textPool pTblId "abi"
+            ByRefAccess = readTomlOptString nodes textPool pTblId "by_ref"
+            CountedBy = readTomlOptString nodes textPool pTblId "counted_by"
+            MinLength = minLen
+            NullTerminated = readTomlOptBool nodes textPool pTblId "null_terminated" false
+            Nullable = readTomlOptBool nodes textPool pTblId "nullable" false
+            CallbackSpec = readTomlOptString nodes textPool pTblId "callback"
+            ClefTypeOverride = readTomlOptString nodes textPool pTblId "clef_type"
+        }
 
 let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string) (fnTblId: int) : Result<FunctionOverlay, string> =
     let mutable err = ""
@@ -203,20 +235,29 @@ let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string
     else
         let paramsTblId = tomlTableFindStr nodes textPool fnTblId "params"
         let pArr =
-            if paramsTblId >= 0 && tomlKind nodes paramsTblId = TOML_TABLE then
+            if paramsTblId >= 0 && (tomlKind nodes paramsTblId = TOML_TABLE || tomlKind nodes paramsTblId = TOML_INLINE_TABLE) then
                 let pCnt = tomlChildCount nodes paramsTblId
                 let tmp : ParamOverlay array = Array.zeroCreate (if pCnt > 0 then pCnt else 0)
                 let mutable cur = tomlFirstChild nodes paramsTblId
                 let mutable pi = 0
                 let mutable guard = 0
-                while cur >= 0 && pi < pCnt && guard < 65536 do
+                while cur >= 0 && pi < pCnt && guard < 65536 && err.Length = 0 do
                     if tomlKind nodes cur = TOML_TABLE || tomlKind nodes cur = TOML_INLINE_TABLE then
                         let pName = tomlEntryKey nodes textPool cur
-                        tmp.[pi] <- parseParamTable nodes textPool pName cur
-                        pi <- pi + 1
+                        match parseParamTable nodes textPool pName cur with
+                        | Ok po ->
+                            tmp.[pi] <- po
+                            pi <- pi + 1
+                        | Error e -> err <- e
+                    else
+                        let badNm = tomlEntryKey nodes textPool cur
+                        err <- $"Malformed TOML: parameter entry '{badNm}' under '[functions.{cName}.params]' must be a table"
                     cur <- tomlNextSibling nodes cur
                     guard <- guard + 1
-                if pi = pCnt then tmp
+                if err.Length > 0 then
+                    let emptyParams : ParamOverlay array = Array.zeroCreate 0
+                    emptyParams
+                elif pi = pCnt then tmp
                 else
                     let exact : ParamOverlay array = Array.zeroCreate pi
                     let mutable j = 0
@@ -224,23 +265,29 @@ let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string
                         exact.[j] <- tmp.[j]
                         j <- j + 1
                     exact
+            elif paramsTblId >= 0 then
+                err <- $"Malformed TOML: 'params' under '[functions.{cName}]' must be a table"
+                let emptyParamsBad : ParamOverlay array = Array.zeroCreate 0
+                emptyParamsBad
             else Array.zeroCreate 0
-        Ok {
-            CName = cName
-            ClefName = readTomlOptString nodes textPool fnTblId "clef_name"
-            RetAbiOverride = readTomlOptString nodes textPool fnTblId "ret_abi"
-            RetClefTypeOverride = readTomlOptString nodes textPool fnTblId "ret_clef_type"
-            RetNullTerminated = readTomlOptBool nodes textPool fnTblId "ret_null_terminated" false
-            RetNullable = readTomlOptBool nodes textPool fnTblId "ret_nullable" false
-            OwnedReturnRelease = readTomlOptString nodes textPool fnTblId "owned_return"
-            BorrowedFromOwner = readTomlOptString nodes textPool fnTblId "borrowed_from"
-            CompanionFn = readTomlOptString nodes textPool fnTblId "companion"
-            CompanionArgs = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "companion_args")
-            InvalidatedBy = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "invalidated_by")
-            DuringCall = readTomlOptBool nodes textPool fnTblId "during_call" false
-            FixedSlots = fixedArr
-            Params = pArr
-        }
+        if err.Length > 0 then Error err
+        else
+            Ok {
+                CName = cName
+                ClefName = readTomlOptString nodes textPool fnTblId "clef_name"
+                RetAbiOverride = readTomlOptString nodes textPool fnTblId "ret_abi"
+                RetClefTypeOverride = readTomlOptString nodes textPool fnTblId "ret_clef_type"
+                RetNullTerminated = readTomlOptBool nodes textPool fnTblId "ret_null_terminated" false
+                RetNullable = readTomlOptBool nodes textPool fnTblId "ret_nullable" false
+                OwnedReturnRelease = readTomlOptString nodes textPool fnTblId "owned_return"
+                BorrowedFromOwner = readTomlOptString nodes textPool fnTblId "borrowed_from"
+                CompanionFn = readTomlOptString nodes textPool fnTblId "companion"
+                CompanionArgs = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "companion_args")
+                InvalidatedBy = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool fnTblId "invalidated_by")
+                DuringCall = readTomlOptBool nodes textPool fnTblId "during_call" false
+                FixedSlots = fixedArr
+                Params = pArr
+            }
 
 /// Parse a `.farscape.toml` overlay from raw bytes using `Fidelity.Data.Toml` (`SpanScanner` arena).
 let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<FarscapeOverlay, string> =
@@ -265,7 +312,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
     else
         let rootId = meta.[4]
         let libId = tomlTableFindStr nodes textPool rootId "library"
-        if libId < 0 || tomlKind nodes libId <> TOML_TABLE then
+        if libId < 0 || not (isTomlTableKind (tomlKind nodes libId)) then
             Error $"Overlay '{label}' must specify [library] module, name, and headers"
         else
             let moduleName = readTomlOptString nodes textPool libId "module"
@@ -285,7 +332,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                 // [handles]
                 let handlesId = tomlTableFindStr nodes textPool rootId "handles"
                 let handles =
-                    if handlesId >= 0 && tomlKind nodes handlesId = TOML_TABLE then
+                    if handlesId >= 0 && isTomlTableKind (tomlKind nodes handlesId) then
                         let hCnt = tomlChildCount nodes handlesId
                         let tmp : HandleMapping array = Array.zeroCreate (if hCnt > 0 then hCnt else 0)
                         let mutable cur = tomlFirstChild nodes handlesId
@@ -312,7 +359,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                 // [hypotheses]
                 let hypsId = tomlTableFindStr nodes textPool rootId "hypotheses"
                 let hypotheses =
-                    if hypsId >= 0 && tomlKind nodes hypsId = TOML_TABLE then
+                    if hypsId >= 0 && isTomlTableKind (tomlKind nodes hypsId) then
                         let hyCnt = tomlChildCount nodes hypsId
                         let tmp : HypothesisSpec array = Array.zeroCreate (if hyCnt > 0 then hyCnt else 0)
                         let mutable cur = tomlFirstChild nodes hypsId
@@ -347,7 +394,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                         let mutable si = 0
                         let mutable guard = 0
                         while cur >= 0 && si < sCnt && guard < 65536 do
-                            if tomlKind nodes cur = TOML_TABLE then
+                            if isTomlTableKind (tomlKind nodes cur) then
                                 let rawFields = readTomlStringArray nodes textPool (tomlTableFindStr nodes textPool cur "fields")
                                 let fArr : StructFieldMapping array = Array.zeroCreate rawFields.Length
                                 let mutable fi = 0
@@ -379,20 +426,23 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                 let mutable fnErr = ""
                 let fnsId = tomlTableFindStr nodes textPool rootId "functions"
                 let fnArr =
-                    if fnsId >= 0 && tomlKind nodes fnsId = TOML_TABLE then
+                    if fnsId >= 0 && isTomlTableKind (tomlKind nodes fnsId) then
                         let fCnt = tomlChildCount nodes fnsId
                         let tmp : FunctionOverlay array = Array.zeroCreate (if fCnt > 0 then fCnt else 0)
                         let mutable cur = tomlFirstChild nodes fnsId
                         let mutable fi = 0
                         let mutable guard = 0
                         while cur >= 0 && fi < fCnt && guard < 65536 && fnErr.Length = 0 do
-                            if tomlKind nodes cur = TOML_TABLE then
+                            if isTomlTableKind (tomlKind nodes cur) then
                                 let fnName = tomlEntryKey nodes textPool cur
                                 match parseFunctionTable nodes textPool fnName cur with
                                 | Ok fo ->
                                     tmp.[fi] <- fo
                                     fi <- fi + 1
                                 | Error e -> fnErr <- e
+                            else
+                                let badFn = tomlEntryKey nodes textPool cur
+                                fnErr <- $"Malformed TOML: function entry '{badFn}' under '[functions]' must be a table"
                             cur <- tomlNextSibling nodes cur
                             guard <- guard + 1
                         if fnErr.Length > 0 then
@@ -406,6 +456,10 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                                 exact.[j] <- tmp.[j]
                                 j <- j + 1
                             exact
+                    elif fnsId >= 0 then
+                        fnErr <- "Malformed TOML: 'functions' must be a table"
+                        let emptyFnsBad : FunctionOverlay array = Array.zeroCreate 0
+                        emptyFnsBad
                     else
                         let emptyFns : FunctionOverlay array = Array.zeroCreate 0
                         emptyFns

@@ -2,8 +2,65 @@
 module = "Farscape.Generated.Libc"
 name = "c"
 target = "x86_64-unknown-linux-gnu"
-headers = ["stdlib.h", "string.h", "time.h"]
-functions = ["abs", "strlen", "memcmp", "memmove", "getenv", "qsort", "strdup", "free", "div", "ldiv"]
+# Pinned POSIX.1-2008 + Linux GNU feature macros without _FILE_OFFSET_BITS=64:
+# on x86_64-unknown-linux-gnu glibc, __USE_FILE_OFFSET64 is absent and
+# `readdir@@GLIBC_2.2.5` aliases the identical `readdir64@@GLIBC_2.2.5` entry point,
+# so every emitted [<FidelityExtern("c", ...)>] binds directly to its exact ELF symbol.
+# Excluded by contract:
+# - `ioctl` (<sys/ioctl.h:42>): variadic C function, refused fail-closed per Farscape #68.
+# - `environ` (`extern char **environ`): C global data symbol, out of scope for Farscape.C function overlays.
+defines = ["_POSIX_C_SOURCE=200809L", "_GNU_SOURCE"]
+headers = [
+  "stdlib.h",
+  "string.h",
+  "time.h",
+  "termios.h",
+  "signal.h",
+  "sys/signalfd.h",
+  "sys/stat.h",
+  "dirent.h",
+  "unistd.h",
+  "sys/wait.h",
+  "spawn.h"
+]
+functions = [
+  "abs",
+  "strlen",
+  "memcmp",
+  "memmove",
+  "getenv",
+  "qsort",
+  "strdup",
+  "free",
+  "div",
+  "ldiv",
+  "tcgetattr",
+  "tcsetattr",
+  "sigemptyset",
+  "sigaddset",
+  "sigprocmask",
+  "signalfd",
+  "kill",
+  "raise",
+  "mkdir",
+  "opendir",
+  "readdir",
+  "closedir",
+  "pipe",
+  "waitpid",
+  "posix_spawn",
+  "posix_spawn_file_actions_init",
+  "posix_spawn_file_actions_destroy",
+  "posix_spawn_file_actions_adddup2",
+  "posix_spawn_file_actions_addclose",
+  "posix_spawnattr_init",
+  "posix_spawnattr_destroy",
+  "posix_spawnattr_setflags",
+  "posix_spawnattr_setsigmask"
+]
+
+[handles]
+DIR = "DirStream"
 
 [[structs]]
 c_name = "struct timespec"
@@ -19,6 +76,93 @@ fields = ["quot:Quot", "rem:Rem"]
 c_name = "ldiv_t"
 clef_name = "LDivT"
 fields = ["quot:Quot", "rem:Rem"]
+
+[[structs]]
+c_name = "struct termios"
+clef_name = "Termios"
+fields = [
+  "c_iflag:Iflag",
+  "c_oflag:Oflag",
+  "c_cflag:Cflag",
+  "c_lflag:Lflag",
+  "c_line:Line",
+  "c_cc:Cc",
+  "c_ispeed:Ispeed",
+  "c_ospeed:Ospeed"
+]
+
+[[structs]]
+c_name = "struct signalfd_siginfo"
+clef_name = "SignalFdSigInfo"
+fields = [
+  "ssi_signo:Signo",
+  "ssi_errno:Errno",
+  "ssi_code:Code",
+  "ssi_pid:Pid",
+  "ssi_uid:Uid",
+  "ssi_fd:Fd",
+  "ssi_tid:Tid",
+  "ssi_band:Band",
+  "ssi_overrun:Overrun",
+  "ssi_trapno:Trapno",
+  "ssi_status:Status",
+  "ssi_int:IntVal",
+  "ssi_ptr:PtrVal",
+  "ssi_utime:Utime",
+  "ssi_stime:Stime",
+  "ssi_addr:Addr",
+  "ssi_addr_lsb:AddrLsb",
+  "__pad2:Pad2",
+  "ssi_syscall:Syscall",
+  "ssi_call_addr:CallAddr",
+  "ssi_arch:Arch",
+  "__pad:Pad"
+]
+
+[[structs]]
+c_name = "sigset_t"
+clef_name = "SigSet"
+fields = ["__val:Val"]
+
+[[structs]]
+c_name = "posix_spawn_file_actions_t"
+clef_name = "PosixSpawnFileActions"
+fields = [
+  "__allocated:Allocated",
+  "__used:Used",
+  "__actions:Actions",
+  "__pad:Pad"
+]
+
+[[structs]]
+c_name = "struct sched_param"
+clef_name = "SchedParam"
+fields = ["sched_priority:SchedPriority"]
+
+[[structs]]
+c_name = "posix_spawnattr_t"
+clef_name = "PosixSpawnAttr"
+fields = [
+  "__flags:Flags",
+  "__pgrp:Pgrp",
+  "__sd:Sd:SigSet",
+  "__ss:Ss:SigSet",
+  "__sp:Sp:SchedParam",
+  "__policy:Policy",
+  "__cgroup:Cgroup",
+  "__pad:Pad"
+]
+
+[[structs]]
+c_name = "struct dirent"
+clef_name = "Dirent"
+fields = [
+  "d_ino:Ino",
+  "d_off:Off",
+  "d_reclen:Reclen",
+  "d_type:Type",
+  "d_name:Name"
+]
 
 [functions.abs]
 clef_name = "c_abs"
@@ -91,3 +235,214 @@ clef_name = "c_div"
 
 [functions.ldiv]
 clef_name = "c_ldiv"
+
+[functions.tcgetattr]
+clef_name = "c_tcgetattr"
+
+[functions.tcgetattr.params.__termios_p]
+by_ref = "WriteOnly"
+abi = "Struct(\"Termios\")"
+min_length = 1
+clef_type = "Termios array"
+
+[functions.tcsetattr]
+clef_name = "c_tcsetattr"
+
+[functions.tcsetattr.params.__termios_p]
+by_ref = "ReadOnly"
+abi = "Struct(\"Termios\")"
+clef_type = "ReadOnlyView<Termios>"
+
+[functions.sigemptyset]
+clef_name = "c_sigemptyset"
+
+[functions.sigemptyset.params.__set]
+by_ref = "WriteOnly"
+abi = "Struct(\"SigSet\")"
+min_length = 1
+clef_type = "SigSet array"
+
+[functions.sigaddset]
+clef_name = "c_sigaddset"
+
+[functions.sigaddset.params.__set]
+by_ref = "ReadWrite"
+abi = "Struct(\"SigSet\")"
+min_length = 1
+clef_type = "SigSet array"
+
+[functions.sigprocmask]
+clef_name = "c_sigprocmask"
+
+[functions.sigprocmask.params.__set]
+by_ref = "ReadOnly"
+abi = "Struct(\"SigSet\")"
+nullable = true
+clef_type = "option<ReadOnlyView<SigSet>>"
+
+[functions.sigprocmask.params.__oset]
+by_ref = "WriteOnly"
+abi = "Struct(\"SigSet\")"
+min_length = 1
+nullable = true
+clef_type = "option<SigSet array>"
+
+[functions.signalfd]
+clef_name = "c_signalfd"
+
+[functions.signalfd.params.__mask]
+by_ref = "ReadOnly"
+abi = "Struct(\"SigSet\")"
+clef_type = "ReadOnlyView<SigSet>"
+
+[functions.kill]
+clef_name = "c_kill"
+
+[functions.raise]
+clef_name = "c_raise"
+
+[functions.mkdir]
+clef_name = "c_mkdir"
+
+[functions.opendir]
+clef_name = "c_opendir"
+owned_return = "c_closedir"
+ret_nullable = true
+ret_clef_type = "option<CHandle<DirStream>>"
+
+[functions.readdir]
+clef_name = "c_readdir"
+borrowed_from = "__dirp"
+invalidated_by = ["readdir", "closedir"]
+ret_nullable = true
+ret_clef_type = "option<ReadOnlyView<Dirent>>"
+
+[functions.closedir]
+clef_name = "c_closedir"
+
+[functions.pipe]
+clef_name = "c_pipe"
+
+[functions.pipe.params.__pipedes]
+by_ref = "WriteOnly"
+abi = "Sint32"
+min_length = 2
+clef_type = "int array"
+
+[functions.waitpid]
+clef_name = "c_waitpid"
+
+[functions.waitpid.params.__stat_loc]
+by_ref = "WriteOnly"
+abi = "Sint32"
+min_length = 1
+nullable = true
+clef_type = "option<int array>"
+
+[functions.posix_spawn]
+clef_name = "c_posix_spawn"
+
+[functions.posix_spawn.params.__pid]
+by_ref = "WriteOnly"
+abi = "Sint32"
+min_length = 1
+clef_type = "int array"
+
+[functions.posix_spawn.params.__file_actions]
+by_ref = "ReadOnly"
+abi = "Struct(\"PosixSpawnFileActions\")"
+nullable = true
+clef_type = "option<ReadOnlyView<PosixSpawnFileActions>>"
+
+[functions.posix_spawn.params.__attrp]
+by_ref = "ReadOnly"
+abi = "Struct(\"PosixSpawnAttr\")"
+nullable = true
+clef_type = "option<ReadOnlyView<PosixSpawnAttr>>"
+
+[functions.posix_spawn.params.__argv]
+by_ref = "ReadOnly"
+null_terminated = true
+clef_type = "option<CHandle<unit>> array"
+
+[functions.posix_spawn.params.__envp]
+by_ref = "ReadOnly"
+null_terminated = true
+clef_type = "option<CHandle<unit>> array"
+
+[functions.posix_spawn_file_actions_init]
+clef_name = "c_posix_spawn_file_actions_init"
+
+[functions.posix_spawn_file_actions_init.params.__file_actions]
+by_ref = "WriteOnly"
+abi = "Struct(\"PosixSpawnFileActions\")"
+min_length = 1
+clef_type = "PosixSpawnFileActions array"
+
+[functions.posix_spawn_file_actions_destroy]
+clef_name = "c_posix_spawn_file_actions_destroy"
+
+[functions.posix_spawn_file_actions_destroy.params.__file_actions]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnFileActions\")"
+min_length = 1
+clef_type = "PosixSpawnFileActions array"
+
+[functions.posix_spawn_file_actions_adddup2]
+clef_name = "c_posix_spawn_file_actions_adddup2"
+
+[functions.posix_spawn_file_actions_adddup2.params.__file_actions]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnFileActions\")"
+min_length = 1
+clef_type = "PosixSpawnFileActions array"
+
+[functions.posix_spawn_file_actions_addclose]
+clef_name = "c_posix_spawn_file_actions_addclose"
+
+[functions.posix_spawn_file_actions_addclose.params.__file_actions]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnFileActions\")"
+min_length = 1
+clef_type = "PosixSpawnFileActions array"
+
+[functions.posix_spawnattr_init]
+clef_name = "c_posix_spawnattr_init"
+
+[functions.posix_spawnattr_init.params.__attr]
+by_ref = "WriteOnly"
+abi = "Struct(\"PosixSpawnAttr\")"
+min_length = 1
+clef_type = "PosixSpawnAttr array"
+
+[functions.posix_spawnattr_destroy]
+clef_name = "c_posix_spawnattr_destroy"
+
+[functions.posix_spawnattr_destroy.params.__attr]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnAttr\")"
+min_length = 1
+clef_type = "PosixSpawnAttr array"
+
+[functions.posix_spawnattr_setflags]
+clef_name = "c_posix_spawnattr_setflags"
+
+[functions.posix_spawnattr_setflags.params._attr]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnAttr\")"
+min_length = 1
+clef_type = "PosixSpawnAttr array"
+
+[functions.posix_spawnattr_setsigmask]
+clef_name = "c_posix_spawnattr_setsigmask"
+
+[functions.posix_spawnattr_setsigmask.params.__attr]
+by_ref = "ReadWrite"
+abi = "Struct(\"PosixSpawnAttr\")"
+min_length = 1
+clef_type = "PosixSpawnAttr array"
+
+[functions.posix_spawnattr_setsigmask.params.__sigmask]
+by_ref = "ReadOnly"
+abi = "Struct(\"SigSet\")"
+clef_type = "ReadOnlyView<SigSet>"
