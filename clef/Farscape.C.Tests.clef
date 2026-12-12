@@ -45,6 +45,7 @@ let makeSimpleOverlay (modName: string) (lib: string) (fns: string array) (handl
         OpenModules = Array.zeroCreate 0
         EmitHandles = true
         IncludeFunctions = fns
+        IncludeConstants = Array.zeroCreate 0
         OpaqueHandles = handles
         Structs = structs
         Functions = fnOvs
@@ -54,6 +55,8 @@ let makeSimpleOverlay (modName: string) (lib: string) (fns: string array) (handl
 let makeEmptyFnOv (cName: string) (pOvs: ParamOverlay array) : FunctionOverlay =
     {
         CName = cName
+        CSymbol = ""
+        LibraryOverride = ""
         ClefName = ""
         RetAbiOverride = ""
         RetClefTypeOverride = ""
@@ -76,6 +79,7 @@ let makeEmptyParamOv (pName: string) : ParamOverlay =
         ByRefAccess = ""
         CountedBy = ""
         MinLength = -1
+        RequireEqConst = ""
         NullTerminated = false
         Nullable = false
         CallbackSpec = ""
@@ -127,25 +131,26 @@ let main (argv: string array) : int =
     checkTest st (os1 = 1 && os2 = 1 && os3 = 2 && os4 = 3 && osNone = 2 && osNoneRel = 3) "ownedStep automaton enforces single-release discipline"
 
     // -----------------------------------------------------------------------
-    // 2. Parse & Validate ALL 14 Real Overlays via Vectorized Fidelity.Data.Toml
+    // 2. Parse & Validate ALL 15 Real Overlays via Vectorized Fidelity.Data.Toml
     // -----------------------------------------------------------------------
-    let all14 : string array = Array.zeroCreate 14
-    all14.[0] <- "bzlib.farscape.toml"
-    all14.[1] <- "expat.farscape.toml"
-    all14.[2] <- "libc.farscape.toml"
-    all14.[3] <- "math.farscape.toml"
-    all14.[4] <- "pcre2.farscape.toml"
-    all14.[5] <- "pthread.farscape.toml"
-    all14.[6] <- "sqlite3.farscape.toml"
-    all14.[7] <- "sqlite3_connection.farscape.toml"
-    all14.[8] <- "sqlite3_function.farscape.toml"
-    all14.[9] <- "sqlite3_library.farscape.toml"
-    all14.[10] <- "sqlite3_statement.farscape.toml"
-    all14.[11] <- "time_struct.farscape.toml"
-    all14.[12] <- "wayland_core.farscape.toml"
-    all14.[13] <- "zlib.farscape.toml"
+    let all15 : string array = Array.zeroCreate 15
+    all15.[0] <- "bzlib.farscape.toml"
+    all15.[1] <- "expat.farscape.toml"
+    all15.[2] <- "libc.farscape.toml"
+    all15.[3] <- "math.farscape.toml"
+    all15.[4] <- "pcre2.farscape.toml"
+    all15.[5] <- "pthread.farscape.toml"
+    all15.[6] <- "sqlite3.farscape.toml"
+    all15.[7] <- "sqlite3_connection.farscape.toml"
+    all15.[8] <- "sqlite3_function.farscape.toml"
+    all15.[9] <- "sqlite3_library.farscape.toml"
+    all15.[10] <- "sqlite3_statement.farscape.toml"
+    all15.[11] <- "time_struct.farscape.toml"
+    all15.[12] <- "wayland_core.farscape.toml"
+    all15.[13] <- "zlib.farscape.toml"
+    all15.[14] <- "libssl.farscape.toml"
 
-    let expectedFnCounts : int array = Array.zeroCreate 14
+    let expectedFnCounts : int array = Array.zeroCreate 15
     expectedFnCounts.[0] <- 3
     expectedFnCounts.[1] <- 8
     expectedFnCounts.[2] <- 33
@@ -160,16 +165,17 @@ let main (argv: string array) : int =
     expectedFnCounts.[11] <- 4
     expectedFnCounts.[12] <- 6
     expectedFnCounts.[13] <- 6
+    expectedFnCounts.[14] <- 25
 
     let mutable oi = 0
-    while oi < 14 do
-        let path = $"{overlaysDir}/{all14.[oi]}"
+    while oi < 15 do
+        let path = $"{overlaysDir}/{all15.[oi]}"
         match parseOverlayFile path with
         | Error e ->
-            checkTest st false $"TOML parse {all14.[oi]}: {e}"
+            checkTest st false $"TOML parse {all15.[oi]}: {e}"
         | Ok ov ->
             let okBasic = ov.ModuleName.Length > 0 && ov.Library.Length > 0 && ov.Headers.Length >= 1 && ov.IncludeFunctions.Length = expectedFnCounts.[oi]
-            checkTest st okBasic $"TOML parse & validate real overlay {all14.[oi]}"
+            checkTest st okBasic $"TOML parse & validate real overlay {all15.[oi]}"
             if oi = 2 then
                 // libc.farscape.toml has 10 [[structs]], 1 handle (DIR -> DirStream), and 2 defines
                 checkTest st (ov.Structs.Length = 10 && ov.Structs.[0].ClefName = "TimeSpec" && ov.Structs.[3].ClefName = "Termios" && ov.Structs.[4].ClefName = "SignalFdSigInfo" && ov.OpaqueHandles.Length = 1 && ov.Defines.Length = 2) "libc overlay parsed 10 [[structs]], 1 handle, and 2 defines"
@@ -187,6 +193,10 @@ let main (argv: string array) : int =
             elif oi = 12 then
                 // wayland_core.farscape.toml has emit_handles = false & open_modules
                 checkTest st (not ov.EmitHandles && ov.OpenModules.Length = 1 && ov.OpenModules.[0] = "Fidelity.Wayland.Types") "wayland_core overlay parsed emit_handles=false & open_modules"
+            elif oi = 14 then
+                // libssl.farscape.toml has 3 handles, 18 constants, and SSL_ctrl_str alias
+                let ctrlStrIdx = findFnOverlay ov.Functions "SSL_ctrl_str"
+                checkTest st (ov.OpaqueHandles.Length = 3 && ov.IncludeConstants.Length = 18 && ctrlStrIdx >= 0 && ov.Functions.[ctrlStrIdx].CSymbol = "SSL_ctrl") "libssl overlay parsed 3 handles, 18 constants, and SSL_ctrl_str alias"
         oi <- oi + 1
 
     // -----------------------------------------------------------------------
@@ -351,13 +361,14 @@ let main (argv: string array) : int =
         checkTest st (expectErrContains (verifyBoundaryStoreBare trailing gen.Store) "") "BAREWire verifier rejects trailing bytes in interchange stream"
 
     // -----------------------------------------------------------------------
-    // 5. Live End-to-End Clang + Struct ABI Probe Verification
+    // 5. Live End-to-End Clang + Struct ABI & Constant Probe Verification
     // -----------------------------------------------------------------------
-    let liveOverlays : string array = Array.zeroCreate 4
+    let liveOverlays : string array = Array.zeroCreate 5
     liveOverlays.[0] <- "math.farscape.toml"
     liveOverlays.[1] <- "time_struct.farscape.toml"
     liveOverlays.[2] <- "libc.farscape.toml"
     liveOverlays.[3] <- "expat.farscape.toml"
+    liveOverlays.[4] <- "libssl.farscape.toml"
 
     let mutable li = 0
     while li < liveOverlays.Length do
@@ -371,106 +382,141 @@ let main (argv: string array) : int =
                 match probeAndValidateStructsLive ov with
                 | Error e -> checkTest st false $"Live E2E struct probe {liveOverlays.[li]}: {e}"
                 | Ok measured ->
-                    match buildAndEmit ov decls measured with
-                    | Error e -> checkTest st false $"Live E2E buildAndEmit {liveOverlays.[li]}: {e}"
-                    | Ok gen ->
-                        if li = 0 then
-                            checkTest st (gen.FunctionCount = 9 && strContains gen.ClefSource "Ret = Float64") "Live E2E math.farscape.toml (9 Float64 externs)"
-                        elif li = 1 then
-                            let tmS = gen.Store.Structs.[1]
-                            let zoneF = gen.Store.Fields.[tmS.FieldStart + tmS.FieldCount - 1]
-                            checkTest st (gen.StructCount = 2 && gen.FunctionCount = 4 && zoneF.Name = "Zone" && zoneF.CarrierTag = CARRIER_OPAQUE_HANDLE && zoneF.Offset = 48) "Live E2E time_struct.farscape.toml (BrokenDownTime.Zone@48 OpaqueHandle)"
-                        elif li = 2 then
-                            let termS = gen.Store.Structs.[3]
-                            let termLflag = gen.Store.Fields.[termS.FieldStart + 3]
-                            let termCc = gen.Store.Fields.[termS.FieldStart + 5]
-                            let termIspeed = gen.Store.Fields.[termS.FieldStart + 6]
-                            let termOspeed = gen.Store.Fields.[termS.FieldStart + 7]
-                            let sigInfoS = gen.Store.Structs.[4]
-                            let ssiSigno = gen.Store.Fields.[sigInfoS.FieldStart + 0]
-                            let ssiPid = gen.Store.Fields.[sigInfoS.FieldStart + 3]
-                            let ssiStatus = gen.Store.Fields.[sigInfoS.FieldStart + 10]
-                            let ssiAddr = gen.Store.Fields.[sigInfoS.FieldStart + 15]
-                            let ssiPad = gen.Store.Fields.[sigInfoS.FieldStart + 21]
-                            let sigSetS = gen.Store.Structs.[5]
-                            let spawnFaS = gen.Store.Structs.[6]
-                            let schedParamS = gen.Store.Structs.[7]
-                            let spawnAttrS = gen.Store.Structs.[8]
-                            let saSd = gen.Store.Fields.[spawnAttrS.FieldStart + 2]
-                            let saSs = gen.Store.Fields.[spawnAttrS.FieldStart + 3]
-                            let saSp = gen.Store.Fields.[spawnAttrS.FieldStart + 4]
-                            let direntS = gen.Store.Structs.[9]
-                            let direntName = gen.Store.Fields.[direntS.FieldStart + 4]
-                            // Verify BAREWire param metadata for tcgetattr (idx 10), posix_spawn (idx 24)
-                            let tcgetEx = gen.Store.Externs.[10]
-                            let tcgetP1 = gen.Store.Params.[tcgetEx.ParamStart + 1]
-                            let spawnEx = gen.Store.Externs.[24]
-                            let spawnFaP = gen.Store.Params.[spawnEx.ParamStart + 2]
-                            let spawnAttrP = gen.Store.Params.[spawnEx.ParamStart + 3]
-                            let spawnArgvP = gen.Store.Params.[spawnEx.ParamStart + 4]
-                            let spawnEnvpP = gen.Store.Params.[spawnEx.ParamStart + 5]
-                            checkTest st (gen.StructCount = 10 && gen.FunctionCount = 33 && strContains gen.ClefSource "Ret = Struct(\"DivT\")" && strContains gen.ClefSource "require (__n >= 0)") "Live E2E libc.farscape.toml (10 structs, 33 externs, Struct(\"DivT\"), require)"
-                            checkTest st (
-                                termS.Name = "Termios" && termS.Size = 60 && termS.Align = 4 && termS.FieldCount = 8 &&
-                                termLflag.Name = "Lflag" && termLflag.Offset = 12 && termLflag.Size = 4 &&
-                                termCc.Name = "Cc" && termCc.Offset = 17 && termCc.Size = 32 &&
-                                termIspeed.Name = "Ispeed" && termIspeed.Offset = 52 && termIspeed.Size = 4 &&
-                                termOspeed.Name = "Ospeed" && termOspeed.Offset = 56 && termOspeed.Size = 4
-                            ) "Live E2E libc.farscape.toml measured Termios layout (60B, align 4, lflag@12, cc@17, ispeed@52, ospeed@56)"
-                            checkTest st (
-                                sigInfoS.Name = "SignalFdSigInfo" && sigInfoS.Size = 128 && sigInfoS.Align = 8 && sigInfoS.FieldCount = 22 &&
-                                ssiSigno.Name = "Signo" && ssiSigno.Offset = 0 && ssiSigno.Size = 4 &&
-                                ssiPid.Name = "Pid" && ssiPid.Offset = 12 && ssiPid.Size = 4 &&
-                                ssiStatus.Name = "Status" && ssiStatus.Offset = 40 && ssiStatus.Size = 4 &&
-                                ssiAddr.Name = "Addr" && ssiAddr.Offset = 72 && ssiAddr.Size = 8 &&
-                                ssiPad.Name = "Pad" && ssiPad.Offset = 100 && ssiPad.Size = 28
-                            ) "Live E2E libc.farscape.toml measured SignalFdSigInfo layout (128B, align 8, signo@0, pid@12, status@40, addr@72)"
-                            checkTest st (
-                                sigSetS.Name = "SigSet" && sigSetS.Size = 128 && sigSetS.Align = 8 &&
-                                spawnFaS.Name = "PosixSpawnFileActions" && spawnFaS.Size = 80 && spawnFaS.Align = 8 &&
-                                schedParamS.Name = "SchedParam" && schedParamS.Size = 4 && schedParamS.Align = 4 &&
-                                spawnAttrS.Name = "PosixSpawnAttr" && spawnAttrS.Size = 336 && spawnAttrS.Align = 8 &&
-                                saSd.CarrierTag = CARRIER_STRUCT && saSd.WidthOrAux = 5 &&
-                                saSs.CarrierTag = CARRIER_STRUCT && saSs.WidthOrAux = 5 &&
-                                saSp.CarrierTag = CARRIER_STRUCT && saSp.WidthOrAux = 7 &&
-                                direntS.Name = "Dirent" && direntS.Size = 280 && direntS.Align = 8 &&
-                                direntName.Name = "Name" && direntName.Offset = 19 && direntName.Size = 256
-                            ) "Live E2E libc.farscape.toml measured SigSet/PosixSpawn*/SchedParam/Dirent layouts & nested CARRIER_STRUCT IDs"
-                            checkTest st (
-                                tcgetEx.CName = "tcgetattr" && tcgetP1.CarrierTag = CARRIER_STRUCT && tcgetP1.WidthOrAux = 3 &&
-                                spawnEx.CName = "posix_spawn" &&
-                                spawnFaP.CarrierTag = CARRIER_STRUCT && spawnFaP.WidthOrAux = 6 && spawnFaP.NullabilityTag = NULL_NULLABLE &&
-                                spawnAttrP.CarrierTag = CARRIER_STRUCT && spawnAttrP.WidthOrAux = 8 && spawnAttrP.NullabilityTag = NULL_NULLABLE &&
-                                spawnArgvP.NullabilityTag = NULL_NON_NULL && spawnArgvP.ExtentTag = EXTENT_NUL_TERMINATED &&
-                                spawnEnvpP.NullabilityTag = NULL_NON_NULL && spawnEnvpP.ExtentTag = EXTENT_NUL_TERMINATED
-                            ) "Live E2E libc.farscape.toml BAREWire CARRIER_STRUCT param IDs & posix_spawn non-null/null-terminated argv/envp"
-                            checkTest st (
-                                strContains gen.ClefSource "Cc: int array // AbiField(Offset = 17, Size = 32, Align = 1, Carrier = Uint8, Count = 32)" &&
-                                strContains gen.ClefSource "Name: int array // AbiField(Offset = 19, Size = 256, Align = 1, Carrier = Sint8, Count = 256)" &&
-                                strContains gen.ClefSource "Sd: SigSet // AbiField(Offset = 8, Size = 128, Align = 8, Carrier = Struct(\"SigSet\"))" &&
-                                strContains gen.ClefSource "Sp: SchedParam // AbiField(Offset = 264, Size = 4, Align = 4, Carrier = Struct(\"SchedParam\"))" &&
-                                strContains gen.ClefSource "require (__pipedes.Length >= 2)" &&
-                                strContains gen.ClefSource "require (match __oset with | Some arr -> arr.Length >= 1 | None -> true)" &&
-                                strContains gen.ClefSource "require (match __stat_loc with | Some arr -> arr.Length >= 1 | None -> true)" &&
-                                strContains gen.ClefSource "([<NullTerminated>] __argv: inref<option<CHandle<unit>> array>)" &&
-                                strContains gen.ClefSource "([<NullTerminated>] __envp: inref<option<CHandle<unit>> array>)" &&
-                                strContains gen.ClefSource "__termios_p: outref<Termios array>" &&
-                                strContains gen.ClefSource "__termios_p: inref<ReadOnlyView<Termios>>" &&
-                                strContains gen.ClefSource "__set: outref<SigSet array>" &&
-                                strContains gen.ClefSource "__set: byref<SigSet array>" &&
-                                strContains gen.ClefSource "__set: option<inref<ReadOnlyView<SigSet>>>" &&
-                                strContains gen.ClefSource "__oset: option<outref<SigSet array>>" &&
-                                strContains gen.ClefSource "__mask: inref<ReadOnlyView<SigSet>>" &&
-                                strContains gen.ClefSource "/// @farscape-abi AbiStruct(Size = 60, Align = 4)" &&
-                                strContains gen.ClefSource "type Termios : struct(layout = Sequential) = {" &&
-                                not (strContains gen.ClefSource "type CHandle<'T>") &&
-                                strContains gen.ClefSource "/// @farscape-meta OwnedReturn(\"c_closedir\")" &&
-                                strContains gen.ClefSource "/// @farscape-meta BorrowedFrom(\"__dirp\", InvalidatedBy = \"readdir;closedir\")" &&
-                                strContains gen.ClefSource "_attr: byref<PosixSpawnAttr array>" &&
-                                strContains gen.ClefSource "__file_actions: option<inref<ReadOnlyView<PosixSpawnFileActions>>>"
-                            ) "Live E2E libc.farscape.toml emits array/nested-struct fields, pipe min_length=2, RFC 0008 inref/outref/byref, OwnedReturn, and BorrowedFrom"
-                        else
-                            checkTest st (gen.FunctionCount = 8 && gen.Store.CallbackCount = 3 && strContains gen.ClefSource "CHandle<XmlParser>") "Live E2E expat.farscape.toml (8 externs, 3 callbacks, XmlParser)"
+                    match probeConstantsLive ov with
+                    | Error e -> checkTest st false $"Live E2E constant probe {liveOverlays.[li]}: {e}"
+                    | Ok measuredConsts ->
+                        match buildAndEmitWithConstants ov decls measured measuredConsts with
+                        | Error e -> checkTest st false $"Live E2E buildAndEmit {liveOverlays.[li]}: {e}"
+                        | Ok gen ->
+                            if li = 0 then
+                                checkTest st (gen.FunctionCount = 9 && strContains gen.ClefSource "Ret = Float64") "Live E2E math.farscape.toml (9 Float64 externs)"
+                            elif li = 1 then
+                                let tmS = gen.Store.Structs.[1]
+                                let zoneF = gen.Store.Fields.[tmS.FieldStart + tmS.FieldCount - 1]
+                                checkTest st (gen.StructCount = 2 && gen.FunctionCount = 4 && zoneF.Name = "Zone" && zoneF.CarrierTag = CARRIER_OPAQUE_HANDLE && zoneF.Offset = 48) "Live E2E time_struct.farscape.toml (BrokenDownTime.Zone@48 OpaqueHandle)"
+                            elif li = 2 then
+                                let termS = gen.Store.Structs.[3]
+                                let termLflag = gen.Store.Fields.[termS.FieldStart + 3]
+                                let termCc = gen.Store.Fields.[termS.FieldStart + 5]
+                                let termIspeed = gen.Store.Fields.[termS.FieldStart + 6]
+                                let termOspeed = gen.Store.Fields.[termS.FieldStart + 7]
+                                let sigInfoS = gen.Store.Structs.[4]
+                                let ssiSigno = gen.Store.Fields.[sigInfoS.FieldStart + 0]
+                                let ssiPid = gen.Store.Fields.[sigInfoS.FieldStart + 3]
+                                let ssiStatus = gen.Store.Fields.[sigInfoS.FieldStart + 10]
+                                let ssiAddr = gen.Store.Fields.[sigInfoS.FieldStart + 15]
+                                let ssiPad = gen.Store.Fields.[sigInfoS.FieldStart + 21]
+                                let sigSetS = gen.Store.Structs.[5]
+                                let spawnFaS = gen.Store.Structs.[6]
+                                let schedParamS = gen.Store.Structs.[7]
+                                let spawnAttrS = gen.Store.Structs.[8]
+                                let saSd = gen.Store.Fields.[spawnAttrS.FieldStart + 2]
+                                let saSs = gen.Store.Fields.[spawnAttrS.FieldStart + 3]
+                                let saSp = gen.Store.Fields.[spawnAttrS.FieldStart + 4]
+                                let direntS = gen.Store.Structs.[9]
+                                let direntName = gen.Store.Fields.[direntS.FieldStart + 4]
+                                // Verify BAREWire param metadata for tcgetattr (idx 10), posix_spawn (idx 24)
+                                let tcgetEx = gen.Store.Externs.[10]
+                                let tcgetP1 = gen.Store.Params.[tcgetEx.ParamStart + 1]
+                                let spawnEx = gen.Store.Externs.[24]
+                                let spawnFaP = gen.Store.Params.[spawnEx.ParamStart + 2]
+                                let spawnAttrP = gen.Store.Params.[spawnEx.ParamStart + 3]
+                                let spawnArgvP = gen.Store.Params.[spawnEx.ParamStart + 4]
+                                let spawnEnvpP = gen.Store.Params.[spawnEx.ParamStart + 5]
+                                checkTest st (gen.StructCount = 10 && gen.FunctionCount = 33 && strContains gen.ClefSource "Ret = Struct(\"DivT\")" && strContains gen.ClefSource "require (__n >= 0)") "Live E2E libc.farscape.toml (10 structs, 33 externs, Struct(\"DivT\"), require)"
+                                checkTest st (
+                                    termS.Name = "Termios" && termS.Size = 60 && termS.Align = 4 && termS.FieldCount = 8 &&
+                                    termLflag.Name = "Lflag" && termLflag.Offset = 12 && termLflag.Size = 4 &&
+                                    termCc.Name = "Cc" && termCc.Offset = 17 && termCc.Size = 32 &&
+                                    termIspeed.Name = "Ispeed" && termIspeed.Offset = 52 && termIspeed.Size = 4 &&
+                                    termOspeed.Name = "Ospeed" && termOspeed.Offset = 56 && termOspeed.Size = 4
+                                ) "Live E2E libc.farscape.toml measured Termios layout (60B, align 4, lflag@12, cc@17, ispeed@52, ospeed@56)"
+                                checkTest st (
+                                    sigInfoS.Name = "SignalFdSigInfo" && sigInfoS.Size = 128 && sigInfoS.Align = 8 && sigInfoS.FieldCount = 22 &&
+                                    ssiSigno.Name = "Signo" && ssiSigno.Offset = 0 && ssiSigno.Size = 4 &&
+                                    ssiPid.Name = "Pid" && ssiPid.Offset = 12 && ssiPid.Size = 4 &&
+                                    ssiStatus.Name = "Status" && ssiStatus.Offset = 40 && ssiStatus.Size = 4 &&
+                                    ssiAddr.Name = "Addr" && ssiAddr.Offset = 72 && ssiAddr.Size = 8 &&
+                                    ssiPad.Name = "Pad" && ssiPad.Offset = 100 && ssiPad.Size = 28
+                                ) "Live E2E libc.farscape.toml measured SignalFdSigInfo layout (128B, align 8, signo@0, pid@12, status@40, addr@72)"
+                                checkTest st (
+                                    sigSetS.Name = "SigSet" && sigSetS.Size = 128 && sigSetS.Align = 8 &&
+                                    spawnFaS.Name = "PosixSpawnFileActions" && spawnFaS.Size = 80 && spawnFaS.Align = 8 &&
+                                    schedParamS.Name = "SchedParam" && schedParamS.Size = 4 && schedParamS.Align = 4 &&
+                                    spawnAttrS.Name = "PosixSpawnAttr" && spawnAttrS.Size = 336 && spawnAttrS.Align = 8 &&
+                                    saSd.CarrierTag = CARRIER_STRUCT && saSd.WidthOrAux = 5 &&
+                                    saSs.CarrierTag = CARRIER_STRUCT && saSs.WidthOrAux = 5 &&
+                                    saSp.CarrierTag = CARRIER_STRUCT && saSp.WidthOrAux = 7 &&
+                                    direntS.Name = "Dirent" && direntS.Size = 280 && direntS.Align = 8 &&
+                                    direntName.Name = "Name" && direntName.Offset = 19 && direntName.Size = 256
+                                ) "Live E2E libc.farscape.toml measured SigSet/PosixSpawn*/SchedParam/Dirent layouts & nested CARRIER_STRUCT IDs"
+                                checkTest st (
+                                    tcgetEx.CName = "tcgetattr" && tcgetP1.CarrierTag = CARRIER_STRUCT && tcgetP1.WidthOrAux = 3 &&
+                                    spawnEx.CName = "posix_spawn" &&
+                                    spawnFaP.CarrierTag = CARRIER_STRUCT && spawnFaP.WidthOrAux = 6 && spawnFaP.NullabilityTag = NULL_NULLABLE &&
+                                    spawnAttrP.CarrierTag = CARRIER_STRUCT && spawnAttrP.WidthOrAux = 8 && spawnAttrP.NullabilityTag = NULL_NULLABLE &&
+                                    spawnArgvP.NullabilityTag = NULL_NON_NULL && spawnArgvP.ExtentTag = EXTENT_NUL_TERMINATED &&
+                                    spawnEnvpP.NullabilityTag = NULL_NON_NULL && spawnEnvpP.ExtentTag = EXTENT_NUL_TERMINATED
+                                ) "Live E2E libc.farscape.toml BAREWire CARRIER_STRUCT param IDs & posix_spawn non-null/null-terminated argv/envp"
+                                checkTest st (
+                                    strContains gen.ClefSource "Cc: int array // AbiField(Offset = 17, Size = 32, Align = 1, Carrier = Uint8, Count = 32)" &&
+                                    strContains gen.ClefSource "Name: int array // AbiField(Offset = 19, Size = 256, Align = 1, Carrier = Sint8, Count = 256)" &&
+                                    strContains gen.ClefSource "Sd: SigSet // AbiField(Offset = 8, Size = 128, Align = 8, Carrier = Struct(\"SigSet\"))" &&
+                                    strContains gen.ClefSource "Sp: SchedParam // AbiField(Offset = 264, Size = 4, Align = 4, Carrier = Struct(\"SchedParam\"))" &&
+                                    strContains gen.ClefSource "require (__pipedes.Length >= 2)" &&
+                                    strContains gen.ClefSource "require (match __oset with | Some arr -> arr.Length >= 1 | None -> true)" &&
+                                    strContains gen.ClefSource "require (match __stat_loc with | Some arr -> arr.Length >= 1 | None -> true)" &&
+                                    strContains gen.ClefSource "([<NullTerminated>] __argv: inref<option<CHandle<unit>> array>)" &&
+                                    strContains gen.ClefSource "([<NullTerminated>] __envp: inref<option<CHandle<unit>> array>)" &&
+                                    strContains gen.ClefSource "__termios_p: outref<Termios array>" &&
+                                    strContains gen.ClefSource "__termios_p: inref<ReadOnlyView<Termios>>" &&
+                                    strContains gen.ClefSource "__set: outref<SigSet array>" &&
+                                    strContains gen.ClefSource "__set: byref<SigSet array>" &&
+                                    strContains gen.ClefSource "__set: option<inref<ReadOnlyView<SigSet>>>" &&
+                                    strContains gen.ClefSource "__oset: option<outref<SigSet array>>" &&
+                                    strContains gen.ClefSource "__mask: inref<ReadOnlyView<SigSet>>" &&
+                                    strContains gen.ClefSource "/// @farscape-abi AbiStruct(Size = 60, Align = 4)" &&
+                                    strContains gen.ClefSource "type Termios : struct(layout = Sequential) = {" &&
+                                    not (strContains gen.ClefSource "type CHandle<'T>") &&
+                                    strContains gen.ClefSource "/// @farscape-meta OwnedReturn(\"c_closedir\")" &&
+                                    strContains gen.ClefSource "/// @farscape-meta BorrowedFrom(\"__dirp\", InvalidatedBy = \"readdir;closedir\")" &&
+                                    strContains gen.ClefSource "_attr: byref<PosixSpawnAttr array>" &&
+                                    strContains gen.ClefSource "__file_actions: option<inref<ReadOnlyView<PosixSpawnFileActions>>>"
+                                ) "Live E2E libc.farscape.toml emits array/nested-struct fields, pipe min_length=2, RFC 0008 inref/outref/byref, OwnedReturn, and BorrowedFrom"
+                            elif li = 3 then
+                                checkTest st (gen.FunctionCount = 8 && gen.Store.CallbackCount = 3 && strContains gen.ClefSource "CHandle<XmlParser>") "Live E2E expat.farscape.toml (8 externs, 3 callbacks, XmlParser)"
+                            else
+                                checkTest st (gen.FunctionCount = 25 && gen.StructCount = 0 && gen.Store.CallbackCount = 1 && measuredConsts.Length = 18) "Live E2E libssl.farscape.toml (25 externs, 1 callback, 18 constants)"
+                                checkTest st (
+                                    strContains gen.ClefSource "type SslMethod = | SslMethod" &&
+                                    strContains gen.ClefSource "type SslCtx = | SslCtx" &&
+                                    strContains gen.ClefSource "type Ssl = | Ssl" &&
+                                    strContains gen.ClefSource "let literal SSL_CTRL_SET_TLSEXT_HOSTNAME = 55" &&
+                                    strContains gen.ClefSource "let literal SSL_CTRL_SET_MIN_PROTO_VERSION = 123" &&
+                                    strContains gen.ClefSource "let literal SSL_CTRL_MODE = 33" &&
+                                    strContains gen.ClefSource "let literal SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER = 2" &&
+                                    strContains gen.ClefSource "let literal SSL_VERIFY_PEER = 1" &&
+                                    strContains gen.ClefSource "let literal X509_V_OK = 0" &&
+                                    strContains gen.ClefSource "let literal SSL_ERROR_WANT_READ = 2" &&
+                                    strContains gen.ClefSource "let literal SSL_ERROR_WANT_WRITE = 3"
+                                ) "Live E2E libssl.farscape.toml emits distinct handles and header-provenanced TLS constants"
+                                checkTest st (
+                                    strContains gen.ClefSource "/// @farscape-meta OwnedReturn(\"SSL_CTX_free\")" &&
+                                    strContains gen.ClefSource "/// @farscape-meta OwnedReturn(\"SSL_free\")" &&
+                                    strContains gen.ClefSource "callback: option<FnPtr<int -> CHandle<unit> -> int>>" &&
+                                    not (strContains gen.ClefSource "option<option<") &&
+                                    strContains gen.ClefSource "[<FidelityExtern(\"ssl\", \"SSL_ctrl\", Ret = Sint64)>]\nval SSL_ctrl (" &&
+                                    strContains gen.ClefSource "[<FidelityExtern(\"ssl\", \"SSL_ctrl\", Ret = Sint64)>]\nval SSL_ctrl_str (" &&
+                                    strContains gen.ClefSource "require (cmd = SSL_CTRL_SET_TLSEXT_HOSTNAME)" &&
+                                    strContains gen.ClefSource "require (larg = TLSEXT_NAMETYPE_host_name)" &&
+                                    strContains gen.ClefSource "buf: outref<int array>) ([<Abi(Sint32)>] num: int) : int" &&
+                                    strContains gen.ClefSource "buf: inref<int array>) ([<Abi(Sint32)>] num: int) : int" &&
+                                    strContains gen.ClefSource "require (num <= buf.Length)" &&
+                                    strContains gen.ClefSource "require (len <= buf.Length)" &&
+                                    strContains gen.ClefSource "[<FidelityExtern(\"ssl\", \"SSL_get_verify_result\", Ret = Sint64)>]" &&
+                                    strContains gen.ClefSource "[<FidelityExtern(\"crypto\", \"ERR_get_error\", Ret = Uint64)>]" &&
+                                    strContains gen.ClefSource "[<FidelityExtern(\"crypto\", \"ERR_error_string_n\")>]"
+                                ) "Live E2E libssl.farscape.toml emits single-option nullable callback, SNI-guarded SSL_ctrl_str, crypto library provenance, exact widths, and OwnedReturn"
         li <- li + 1
 
     // -----------------------------------------------------------------------
@@ -998,7 +1044,319 @@ let main (argv: string array) : int =
     | Ok gen -> checkTest st (strContains gen.ClefSource "require (p0.Length >= 1)" && strContains gen.ClefSource "require (p8.Length >= 9)") "9+ min_length contracts on one function are all preserved without truncation"
     | Error e -> checkTest st false $"9-param min_length buildAndEmit failed: {e}"
 
-    checkTest st (isOuterOptionType "option<ReadOnlyView<SigSet>>" && not (isOuterOptionType "option<CHandle<unit>> array")) "isOuterOptionType distinguishes nullable option from non-null array of options"
+    checkTest st (isOuterOptionType "option<ReadOnlyView<SigSet>>" && isOuterOptionType "option<FnPtr<int -> CHandle<unit> -> int>>" && not (isOuterOptionType "option<CHandle<unit>> array")) "isOuterOptionType distinguishes nullable option (including FnPtr arrows) from non-null array of options"
+
+    // 6i. OpenSSL 4.1.1 variadic negative control & invalid constant identifier refusal (#237)
+    let errAddVarToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.OpensslVariadic\"\n" +
+        "name = \"ssl\"\n" +
+        "target = \"x86_64-unknown-linux-gnu\"\n" +
+        "headers = [\"openssl/err.h\"]\n" +
+        "functions = [\"ERR_add_error_data\"]\n"
+    match parseOverlayString errAddVarToml "openssl_err_add_variadic" with
+    | Error e -> checkTest st false $"Live ERR_add_error_data negative overlay parse failed: {e}"
+    | Ok errOv ->
+        match ingestFunctionsLive errOv with
+        | Error e -> checkTest st false $"Live ERR_add_error_data clang AST ingest failed: {e}"
+        | Ok errDecls ->
+            let eaIdx = findCDecl errDecls "ERR_add_error_data"
+            checkTest st (eaIdx >= 0 && errDecls.[eaIdx].IsVariadic) "Live Clang negative: <openssl/err.h> ERR_add_error_data ingested as variadic"
+            checkTest st (expectErrContains (buildAndEmit errOv errDecls (Array.zeroCreate 0)) "Variadic C function") "Live Clang negative: ERR_add_error_data refused fail-closed with 'Variadic C function'"
+
+    let badConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadConst\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/ssl.h\"]\n" +
+        "constants = [\"1BAD;exit(0)\"]\n"
+    match parseOverlayString badConstToml "bad_const_ident" with
+    | Error e -> checkTest st false $"Bad constant overlay parse failed: {e}"
+    | Ok bcOv ->
+        checkTest st (expectErrContains (probeConstantsLive bcOv) "Invalid C constant identifier") "Adversarial: non-identifier constant name rejected fail-closed before Clang invocation"
+
+    let nonStrConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.NonStrConst\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/ssl.h\"]\n" +
+        "constants = [123]\n"
+    checkTest st (expectErrContains (parseOverlayString nonStrConstToml "non_str_const") "must be strings") "Adversarial: non-string entry in [library].constants rejected fail-closed"
+
+    let nonArrConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.NonArrConst\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/ssl.h\"]\n" +
+        "constants = \"X509_V_OK\"\n"
+    checkTest st (expectErrContains (parseOverlayString nonArrConstToml "non_arr_const") "must be an array") "Adversarial: scalar [library].constants rejected fail-closed"
+
+    let nonStrCSymToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.NonStrCSym\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/ssl.h\"]\n" +
+        "functions = [\"SSL_ctrl_str\"]\n" +
+        "[functions.SSL_ctrl_str]\n" +
+        "c_symbol = 42\n"
+    checkTest st (expectErrContains (parseOverlayString nonStrCSymToml "non_str_csym") "must be a string") "Adversarial: non-string c_symbol rejected fail-closed"
+
+    let dupConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.DupConst\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/x509_vfy.h\"]\n" +
+        "constants = [\"X509_V_OK\", \"X509_V_OK\"]\n"
+    match parseOverlayString dupConstToml "dup_const" with
+    | Error e -> checkTest st false $"Dup constant overlay parse failed: {e}"
+    | Ok dcOv ->
+        checkTest st (expectErrContains (probeConstantsLive dcOv) "Duplicate C constant") "Adversarial: duplicate constant in [library].constants rejected fail-closed"
+
+    let strMacroConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.StrMacroConst\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/opensslv.h\"]\n" +
+        "constants = [\"OPENSSL_VERSION_STR\"]\n"
+    match parseOverlayString strMacroConstToml "str_macro_const" with
+    | Error e -> checkTest st false $"String macro constant overlay parse failed: {e}"
+    | Ok smOv ->
+        checkTest st (expectErrContains (probeConstantsLive smOv) "Farscape constant must be integer") "Adversarial: non-integer C string macro (OPENSSL_VERSION_STR) rejected fail-closed with exact _Generic diagnostic"
+
+    let badOwnedToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadOwned\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/ssl.h\"]\n" +
+        "functions = [\"SSL_CTX_new\"]\n" +
+        "[functions.SSL_CTX_new]\n" +
+        "owned_return = 123\n"
+    checkTest st (expectErrContains (parseOverlayString badOwnedToml "bad_owned_toml") "must be a string") "Adversarial: non-string owned_return rejected fail-closed by TOML parser"
+
+    let badLibOvToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadLibOv\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"openssl/err.h\"]\n" +
+        "functions = [\"ERR_get_error\"]\n" +
+        "[functions.ERR_get_error]\n" +
+        "library = 99\n"
+    checkTest st (expectErrContains (parseOverlayString badLibOvToml "bad_lib_ov") "must be a string") "Adversarial: non-string per-function library override rejected fail-closed"
+
+    let missingConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.MissingConst\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "constants = [\"X509_V_OK\"]\n" +
+        "functions = [\"adv_take_scalar\"]\n"
+    match parseOverlayString missingConstToml "missing_const" with
+    | Error e -> checkTest st false $"Missing const overlay parse failed: {e}"
+    | Ok mcOv ->
+        checkTest st (expectErrContains (buildAndEmit mcOv scannedDecls (Array.zeroCreate 0)) "Missing measured constant") "Adversarial: buildAndEmit rejects overlay with unmeasured [library].constants"
+
+    let unreqConst : MeasuredConstant array = Array.zeroCreate 1
+    unreqConst.[0] <- { Name = "EXTRA_CONST"; Value = 7 }
+    checkTest st (expectErrContains (buildAndEmitWithConstants (makeSimpleOverlay "Adv" "adv" fScalar (Array.zeroCreate 0) (Array.zeroCreate 0) (Array.zeroCreate 0)) scannedDecls (Array.zeroCreate 0) unreqConst) "Unrequested measured constant") "Adversarial: unrequested measured constant rejected fail-closed"
+
+    let badCbHdr = "void test_set_verify(void *ctx, int mode, int (*callback)(int, void *));\n"
+    let badCbDecls = scanCDeclarationsString badCbHdr (Array.zeroCreate 0)
+    let badCbToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadCb\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"test_set_verify\"]\n" +
+        "[functions.test_set_verify.params.callback]\n" +
+        "callback = \"Sint64, OpaqueHandle, Ret = Sint32\"\n" +
+        "nullable = true\n"
+    match parseOverlayString badCbToml "bad_cb_sig" with
+    | Error e -> checkTest st false $"Bad callback overlay parse failed: {e}"
+    | Ok bcbOv ->
+        checkTest st (expectErrContains (buildAndEmit bcbOv badCbDecls (Array.zeroCreate 0)) "callback param 0") "Adversarial: mismatched C callback parameter width (Sint64 vs int) rejected fail-closed"
+
+    let badCbSignParamToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadCbSignP\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"test_set_verify\"]\n" +
+        "[functions.test_set_verify.params.callback]\n" +
+        "callback = \"Uint32, OpaqueHandle, Ret = Sint32\"\n" +
+        "nullable = true\n"
+    match parseOverlayString badCbSignParamToml "bad_cb_sign_param" with
+    | Error e -> checkTest st false $"Bad callback sign param overlay parse failed: {e}"
+    | Ok bcspOv ->
+        checkTest st (expectErrContains (buildAndEmit bcspOv badCbDecls (Array.zeroCreate 0)) "callback param 0") "Adversarial: mismatched C callback parameter signedness (Uint32 vs int) rejected fail-closed"
+
+    let badCbSignRetToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadCbSignR\"\n" +
+        "name = \"ssl\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"test_set_verify\"]\n" +
+        "[functions.test_set_verify.params.callback]\n" +
+        "callback = \"Sint32, OpaqueHandle, Ret = Uint32\"\n" +
+        "nullable = true\n"
+    match parseOverlayString badCbSignRetToml "bad_cb_sign_ret" with
+    | Error e -> checkTest st false $"Bad callback sign ret overlay parse failed: {e}"
+    | Ok bcsrOv ->
+        checkTest st (expectErrContains (buildAndEmit bcsrOv badCbDecls (Array.zeroCreate 0)) "callback return") "Adversarial: mismatched C callback return signedness (Uint32 vs int) rejected fail-closed"
+
+    let unmatchedParamToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.UnmatchedParam\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "constants = [\"X509_V_OK\"]\n" +
+        "functions = [\"adv_take_scalar\"]\n" +
+        "[functions.adv_take_scalar.params.typo_param]\n" +
+        "require_eq = \"X509_V_OK\"\n"
+    match parseOverlayString unmatchedParamToml "unmatched_param" with
+    | Error e -> checkTest st false $"Unmatched param overlay parse failed: {e}"
+    | Ok upOv ->
+        let oneConst : MeasuredConstant array = Array.zeroCreate 1
+        oneConst.[0] <- { Name = "X509_V_OK"; Value = 0 }
+        checkTest st (expectErrContains (buildAndEmitWithConstants upOv scannedDecls (Array.zeroCreate 0) oneConst) "does not match any parameter") "Adversarial: unmatched overlay parameter entry (typo) rejected fail-closed"
+
+    let dupParamTargetHdr = "int dup_param_fn(int *type);\n"
+    let dupParamTargetDecls = scanCDeclarationsString dupParamTargetHdr (Array.zeroCreate 0)
+    let dupParamTargetToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.DupParamTarget\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"dup_param_fn\"]\n" +
+        "[functions.dup_param_fn.params.type]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "[functions.dup_param_fn.params.type_]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "min_length = 4\n"
+    match parseOverlayString dupParamTargetToml "dup_param_target" with
+    | Error e -> checkTest st false $"Dup param target overlay parse failed: {e}"
+    | Ok dptOv ->
+        checkTest st (expectErrContains (buildAndEmit dptOv dupParamTargetDecls (Array.zeroCreate 0)) "Duplicate overlay parameter entries") "Adversarial: duplicate overlay param tables (type + type_) targeting one C param rejected fail-closed"
+
+    let collideSanHdr = "int audit_f(int *type_, int *type);\n"
+    let collideSanDecls = scanCDeclarationsString collideSanHdr (Array.zeroCreate 0)
+    let collideSanToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.CollideSan\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"audit_f\"]\n" +
+        "[functions.audit_f.params.type_]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "min_length = 2\n" +
+        "[functions.audit_f.params.type]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "min_length = 4\n"
+    match parseOverlayString collideSanToml "collide_san_params" with
+    | Error e -> checkTest st false $"Collide san overlay parse failed: {e}"
+    | Ok csOv ->
+        checkTest st (expectErrContains (buildAndEmit csOv collideSanDecls (Array.zeroCreate 0)) "colliding sanitized Clef parameter name") "Adversarial: colliding sanitized C params (type_, type) rejected fail-closed"
+
+    let collideFixedHdr = "int audit_fixed(int type, int type_, const unsigned char *buf);\n"
+    let collideFixedDecls = scanCDeclarationsString collideFixedHdr (Array.zeroCreate 0)
+    let collideFixedToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.CollideFixed\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"audit_fixed\"]\n" +
+        "[functions.audit_fixed]\n" +
+        "fixed = [\"0:Sint32:2\"]\n" +
+        "[functions.audit_fixed.params.buf]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"type_\"\n" +
+        "abi = \"Uint8\"\n" +
+        "clef_type = \"int array\"\n"
+    match parseOverlayString collideFixedToml "collide_fixed_count" with
+    | Error e -> checkTest st false $"Collide fixed overlay parse failed: {e}"
+    | Ok cfOv ->
+        checkTest st (expectErrContains (buildAndEmit cfOv collideFixedDecls (Array.zeroCreate 0)) "colliding sanitized Clef parameter name") "Adversarial: fixed-slot sanitized param collision (type + type_) rejected fail-closed before counted_by resolution"
+
+    let sanCountAttrHdr = "int san_cnt_fn(const unsigned char *buf, int type);\n"
+    let sanCountAttrDecls = scanCDeclarationsString sanCountAttrHdr (Array.zeroCreate 0)
+    let sanCountAttrToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.SanCountAttr\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"san_cnt_fn\"]\n" +
+        "[functions.san_cnt_fn.params.buf]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"type\"\n" +
+        "abi = \"Uint8\"\n" +
+        "clef_type = \"int array\"\n"
+    match parseOverlayString sanCountAttrToml "san_count_attr" with
+    | Error e -> checkTest st false $"Sanitized CountedBy attr overlay parse failed: {e}"
+    | Ok scaOv ->
+        match buildAndEmit scaOv sanCountAttrDecls (Array.zeroCreate 0) with
+        | Ok gen -> checkTest st (strContains gen.ClefSource "CountedBy(\"type_\")" && strContains gen.ClefSource "require (type_ >= 0)" && strContains gen.ClefSource "require (type_ <= buf.Length)") "CountedBy emits sanitized target name and spatial upper-bound require (type_ <= buf.Length)"
+        | Error e -> checkTest st false $"Sanitized CountedBy attr buildAndEmit failed: {e}"
+
+    let dupReqConstToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.DupReqConst\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "constants = [\"X509_V_OK\", \"X509_V_OK\"]\n" +
+        "functions = [\"adv_take_scalar\"]\n"
+    match parseOverlayString dupReqConstToml "dup_req_const" with
+    | Error e -> checkTest st false $"Dup req const overlay parse failed: {e}"
+    | Ok drcOv ->
+        let oneConst2 : MeasuredConstant array = Array.zeroCreate 1
+        oneConst2.[0] <- { Name = "X509_V_OK"; Value = 0 }
+        checkTest st (expectErrContains (buildAndEmitWithConstants drcOv scannedDecls (Array.zeroCreate 0) oneConst2) "Duplicate requested C constant") "Adversarial: duplicate requested constant [A, A] rejected fail-closed by buildAndEmitWithConstants"
+
+    let ambigAliasHdr = "void *my_new(void);\nvoid my_free(void *p);\n"
+    let ambigAliasDecls = scanCDeclarationsString ambigAliasHdr (Array.zeroCreate 0)
+    let ambigAliasToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.AmbigAlias\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"test.h\"]\n" +
+        "functions = [\"my_new\", \"my_free_a\", \"my_free_b\"]\n" +
+        "[functions.my_new]\n" +
+        "owned_return = \"my_free\"\n" +
+        "[functions.my_free_a]\n" +
+        "c_symbol = \"my_free\"\n" +
+        "clef_name = \"my_free_a\"\n" +
+        "[functions.my_free_b]\n" +
+        "c_symbol = \"my_free\"\n" +
+        "clef_name = \"my_free_b\"\n"
+    match parseOverlayString ambigAliasToml "ambig_alias" with
+    | Error e -> checkTest st false $"Ambiguous alias overlay parse failed: {e}"
+    | Ok aaOv ->
+        checkTest st (expectErrContains (buildAndEmit aaOv ambigAliasDecls (Array.zeroCreate 0)) "Ambiguous extern reference") "Adversarial: owned_return targeting ambiguous aliased C symbol rejected fail-closed"
+
+    let badReqEqToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.BadReqEq\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"adv_take_scalar\"]\n" +
+        "[functions.adv_take_scalar.params.x]\n" +
+        "require_eq = \"UNDECLARED_CONST\"\n"
+    match parseOverlayString badReqEqToml "bad_req_eq" with
+    | Error e -> checkTest st false $"Bad require_eq overlay parse failed: {e}"
+    | Ok breOv ->
+        checkTest st (expectErrContains (buildAndEmit breOv scannedDecls (Array.zeroCreate 0)) "was not measured") "Adversarial: require_eq referencing undeclared constant rejected fail-closed"
+
+    let dupClefNameToml =
+        "[library]\n" +
+        "module = \"Farscape.Test.DupClefName\"\n" +
+        "name = \"c\"\n" +
+        "headers = [\"unistd.h\"]\n" +
+        "functions = [\"adv_take_scalar\", \"adv_alias\"]\n" +
+        "[functions.adv_alias]\n" +
+        "c_symbol = \"adv_take_scalar\"\n" +
+        "clef_name = \"adv_take_scalar\"\n"
+    match parseOverlayString dupClefNameToml "dup_clef_name" with
+    | Error e -> checkTest st false $"Dup clef_name overlay parse failed: {e}"
+    | Ok dcnOv ->
+        checkTest st (expectErrContains (buildAndEmit dcnOv scannedDecls (Array.zeroCreate 0)) "Duplicate emitted Clef function name") "Adversarial: duplicate emitted Clef function name via c_symbol alias rejected fail-closed"
 
     Console.writeln $"Farscape.C.Tests: passed={st.[0]}, failed={st.[1]}"
     if st.[1] = 0 then 0 else 1

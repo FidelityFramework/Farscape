@@ -91,24 +91,37 @@ let main (argv: string array) : int =
                         Console.ewriteln $"ABI struct probe error: {e}"
                         1
                     | Ok measuredStructs ->
-                        match buildAndEmit ov cDecls measuredStructs with
-                        | Error e ->
-                            Console.ewriteln $"Contract build/lint error: {e}"
-                            1
-                        | Ok gen ->
-                            ensureParentDir outPath
-                            let outBytes = fdStrToBytes gen.ClefSource
-                            if writeFileBytes outPath outBytes gen.ClefSource.Length <> 0 then
-                                Console.ewriteln $"Failed to write output file: '{outPath}'"
-                                1
-                            else
-                                let mutable bareOk = true
-                                if bareOutPath.Length > 0 then
-                                    ensureParentDir bareOutPath
-                                    if writeFileBytes bareOutPath gen.BareInterchangeBytes gen.BareInterchangeBytes.Length <> 0 then
-                                        Console.ewriteln $"Failed to write BAREWire interchange file: '{bareOutPath}'"
-                                        bareOk <- false
-                                if not bareOk then 1
+                        let constsRes : Result<MeasuredConstant array, string> =
+                            if headerPath.Length > 0 then
+                                if ov.IncludeConstants.Length > 0 then
+                                    Error "Offline --header mode cannot probe [library].constants without live headers"
                                 else
-                                    Console.writeln $"Farscape OK: {overlayPath} -> {outPath} ({gen.FunctionCount} externs, {gen.StructCount} structs, {gen.BareInterchangeBytes.Length} BARE interchange bytes, lint=PASS)"
-                                    0
+                                    Ok (Array.zeroCreate 0)
+                            else
+                                probeConstantsLive ov
+                        match constsRes with
+                        | Error e ->
+                            Console.ewriteln $"C constant probe error: {e}"
+                            1
+                        | Ok measuredConsts ->
+                            match buildAndEmitWithConstants ov cDecls measuredStructs measuredConsts with
+                            | Error e ->
+                                Console.ewriteln $"Contract build/lint error: {e}"
+                                1
+                            | Ok gen ->
+                                ensureParentDir outPath
+                                let outBytes = fdStrToBytes gen.ClefSource
+                                if writeFileBytes outPath outBytes gen.ClefSource.Length <> 0 then
+                                    Console.ewriteln $"Failed to write output file: '{outPath}'"
+                                    1
+                                else
+                                    let mutable bareOk = true
+                                    if bareOutPath.Length > 0 then
+                                        ensureParentDir bareOutPath
+                                        if writeFileBytes bareOutPath gen.BareInterchangeBytes gen.BareInterchangeBytes.Length <> 0 then
+                                            Console.ewriteln $"Failed to write BAREWire interchange file: '{bareOutPath}'"
+                                            bareOk <- false
+                                    if not bareOk then 1
+                                    else
+                                        Console.writeln $"Farscape OK: {overlayPath} -> {outPath} ({gen.FunctionCount} externs, {gen.StructCount} structs, {measuredConsts.Length} constants, {gen.BareInterchangeBytes.Length} BARE interchange bytes, lint=PASS)"
+                                        0

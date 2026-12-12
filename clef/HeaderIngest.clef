@@ -51,6 +51,11 @@ type MeasuredStruct = {
     Fields: MeasuredField array
 }
 
+type MeasuredConstant = {
+    Name: string
+    Value: int
+}
+
 // ---------------------------------------------------------------------------
 // ABI Profile Selection, Representation Inference & BAREWire Hardware Validation
 // ---------------------------------------------------------------------------
@@ -1130,7 +1135,16 @@ let formatIncludeFlags (isWin: bool) (dirs: string array) : string =
             i <- i + 1
         fdSliceToStr out 0 pos.[0]
 
-let collectWantedFunctions (overlay: FarscapeOverlay) : string array =
+let resolveOverlayCSymbol (overlay: FarscapeOverlay) (entryKey: string) : string =
+    let mutable found = ""
+    let mutable i = 0
+    while i < overlay.Functions.Length && found.Length = 0 do
+        if overlay.Functions.[i].CName = entryKey && overlay.Functions.[i].CSymbol.Length > 0 then
+            found <- overlay.Functions.[i].CSymbol
+        i <- i + 1
+    if found.Length > 0 then found else entryKey
+
+let collectOverlayEntryKeys (overlay: FarscapeOverlay) : string array =
     let total = overlay.IncludeFunctions.Length + overlay.Functions.Length
     let tmp : string array = Array.zeroCreate total
     let mutable cnt = 0
@@ -1158,6 +1172,29 @@ let collectWantedFunctions (overlay: FarscapeOverlay) : string array =
             tmp.[cnt] <- nm
             cnt <- cnt + 1
         j <- j + 1
+    let exact : string array = Array.zeroCreate cnt
+    let mutable m = 0
+    while m < cnt do
+        exact.[m] <- tmp.[m]
+        m <- m + 1
+    exact
+
+let collectWantedFunctions (overlay: FarscapeOverlay) : string array =
+    let keys = collectOverlayEntryKeys overlay
+    let tmp : string array = Array.zeroCreate keys.Length
+    let mutable cnt = 0
+    let mutable i = 0
+    while i < keys.Length do
+        let cSym = resolveOverlayCSymbol overlay keys.[i]
+        let mutable dup = false
+        let mutable k = 0
+        while k < cnt && not dup do
+            if tmp.[k] = cSym then dup <- true
+            k <- k + 1
+        if not dup then
+            tmp.[cnt] <- cSym
+            cnt <- cnt + 1
+        i <- i + 1
     let exact : string array = Array.zeroCreate cnt
     let mutable m = 0
     while m < cnt do
@@ -1444,3 +1481,147 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                 i <- i + 1
             if vErr.Length > 0 then Error vErr
             else Ok measured
+
+let isValidCConstIdent (name: string) : bool =
+    let n = name.Length
+    if n <= 0 then false
+    else
+        let bs = fdStrToBytes name
+        let c0 = bs.[0]
+        let startOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 = 95
+        if not startOk then false
+        else
+            let mutable ok = true
+            let mutable i = 1
+            while i < n && ok do
+                let c = bs.[i]
+                if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+/// Run live C integer macro/enum constant probe via `clang` so emitted `let literal` constants are header-provenanced.
+let probeConstantsLive (overlay: FarscapeOverlay) : Result<MeasuredConstant array, string> =
+    if overlay.IncludeConstants.Length = 0 then Ok (Array.zeroCreate 0)
+    else
+        let mutable cErr = ""
+        let mutable ci0 = 0
+        while ci0 < overlay.IncludeConstants.Length && cErr.Length = 0 do
+            let nm = trimAscii overlay.IncludeConstants.[ci0]
+            if not (isValidCConstIdent nm) then
+                cErr <- $"Invalid C constant identifier '{overlay.IncludeConstants.[ci0]}' in overlay [library].constants"
+            else
+                let mutable dupIdx = 0
+                while dupIdx < ci0 && cErr.Length = 0 do
+                    if trimAscii overlay.IncludeConstants.[dupIdx] = nm then
+                        cErr <- $"Duplicate C constant '{nm}' in overlay [library].constants"
+                    dupIdx <- dupIdx + 1
+            ci0 <- ci0 + 1
+        if cErr.Length > 0 then Error cErr
+        else
+            let sb : int array = Array.zeroCreate (16384 + overlay.IncludeConstants.Length * 192)
+            let pos : int array = Array.zeroCreate 1
+            buildOverlayDefines overlay sb pos
+            fdEmitStr sb pos "#include <stddef.h>\n#include <stdio.h>\n#include <stdint.h>\n#include <limits.h>\n"
+            buildOverlayHeaders overlay sb pos
+            fdEmitStr sb pos "#define FARSCAPE_ASSERT_INT(x) _Static_assert(_Generic((x), _Bool: 1, char: 1, signed char: 1, unsigned char: 1, short: 1, unsigned short: 1, int: 1, unsigned int: 1, long: 1, unsigned long: 1, long long: 1, unsigned long long: 1), \"Farscape constant must be integer\"); _Static_assert((x) >= 0 ? (unsigned long long)(x) <= (unsigned long long)LLONG_MAX : 1, \"Farscape constant exceeds int64\")\n"
+            fdEmitStr sb pos "int main(void) {\n"
+            let mutable ci = 0
+            while ci < overlay.IncludeConstants.Length do
+                let nm = trimAscii overlay.IncludeConstants.[ci]
+                fdEmitStr sb pos "  FARSCAPE_ASSERT_INT("
+                fdEmitStr sb pos nm
+                fdEmitStr sb pos ");\n"
+                fdEmitStr sb pos $"  static const long long _farscape_c_{ci} = ("
+                fdEmitStr sb pos nm
+                fdEmitStr sb pos ");\n"
+                fdEmitStr sb pos "  printf(\"CONST|"
+                fdEmitStr sb pos nm
+                fdEmitStr sb pos $"|%lld\\n\", _farscape_c_{ci});\n"
+                ci <- ci + 1
+            fdEmitStr sb pos "  return 0;\n}\n"
+
+            let incFlags = formatIncludeFlags (hiIsWindows ()) overlay.IncludeDirs
+            let triple = trimAscii overlay.TargetTriple
+            let mutable tripleOk = true
+            let tbs = fdStrToBytes triple
+            let mutable ti = 0
+            while ti < triple.Length && tripleOk do
+                let tc = tbs.[ti]
+                if not ((tc >= 65 && tc <= 90) || (tc >= 97 && tc <= 122) || (tc >= 48 && tc <= 57) || tc = 45 || tc = 95 || tc = 46) then
+                    tripleOk <- false
+                ti <- ti + 1
+            if triple.Length > 0 && not tripleOk then
+                Error $"Invalid target triple '{overlay.TargetTriple}' in overlay [library].target"
+            else
+            let targetFlag = if triple.Length > 0 then $" --target={triple}" else ""
+            let bashCmd = $"tmp=$(mktemp -d) && cat > \"$tmp/cprobe.c\" && (clang -O0{targetFlag}{incFlags} \"$tmp/cprobe.c\" -o \"$tmp/cprobe\" 2>&1 && \"$tmp/cprobe\"); rc=$?; rm -rf \"$tmp\"; exit $rc"
+            match runClangBash bashCmd sb pos.[0] "cprobe" with
+            | Error e -> Error $"Offline C constant probe failed: {e}"
+            | Ok res ->
+                let outBytes = res.Bytes
+                let outLen = res.Len
+                let cap = if overlay.IncludeConstants.Length > 0 then overlay.IncludeConstants.Length * 2 else 16
+                let cNames : string array = Array.zeroCreate cap
+                let cVals : int array = Array.zeroCreate cap
+                let mutable cCnt = 0
+                let mutable parseDupErr = ""
+                let numOut : int array = Array.zeroCreate 1
+                let mutable p = 0
+                while p < outLen && parseDupErr.Length = 0 do
+                    let ls = p
+                    while p < outLen && outBytes.[p] <> 10 do p <- p + 1
+                    let le = if p > ls && outBytes.[p - 1] = 13 then p - 1 else p
+                    if p < outLen then p <- p + 1
+                    if le > ls then
+                        let pStarts : int array = Array.zeroCreate 4
+                        let pLens : int array = Array.zeroCreate 4
+                        let mutable pc = 0
+                        let mutable cs = ls
+                        let mutable k = ls
+                        while k <= le do
+                            if k = le || outBytes.[k] = 124 then
+                                if pc < 4 then
+                                    pStarts.[pc] <- cs
+                                    pLens.[pc] <- k - cs
+                                    pc <- pc + 1
+                                cs <- k + 1
+                            k <- k + 1
+                        if pc >= 1 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "CONST" then
+                            if pc <> 3 then
+                                parseDupErr <- "Malformed C constant probe row (expected 3 pipe-separated fields)"
+                            elif fdTryParseInt64Slice outBytes pStarts.[2] pLens.[2] numOut = 0 then
+                                parseDupErr <- "Malformed integer in C constant probe output"
+                            else
+                                let nmOut = fdSliceToStr outBytes pStarts.[1] pLens.[1]
+                                let mutable dk = 0
+                                while dk < cCnt && parseDupErr.Length = 0 do
+                                    if cNames.[dk] = nmOut then
+                                        parseDupErr <- $"Duplicate probe output for C constant '{nmOut}'"
+                                    dk <- dk + 1
+                                if parseDupErr.Length = 0 then
+                                    if cCnt >= overlay.IncludeConstants.Length then
+                                        parseDupErr <- $"Unexpected extra probe output row for C constant '{nmOut}'"
+                                    else
+                                        cNames.[cCnt] <- nmOut
+                                        cVals.[cCnt] <- numOut.[0]
+                                        cCnt <- cCnt + 1
+                if parseDupErr.Length > 0 then Error parseDupErr
+                else
+                let measured : MeasuredConstant array = Array.zeroCreate overlay.IncludeConstants.Length
+                let mutable mErr = ""
+                let mutable i = 0
+                while i < overlay.IncludeConstants.Length && mErr.Length = 0 do
+                    let wantNm = trimAscii overlay.IncludeConstants.[i]
+                    let mutable hit = -1
+                    let mutable k = 0
+                    while k < cCnt && hit < 0 do
+                        if cNames.[k] = wantNm then hit <- k
+                        k <- k + 1
+                    if hit < 0 then
+                        mErr <- $"Missing probe output for C constant '{wantNm}'"
+                    else
+                        measured.[i] <- { Name = wantNm; Value = cVals.[hit] }
+                    i <- i + 1
+                if mErr.Length > 0 then Error mErr
+                else Ok measured

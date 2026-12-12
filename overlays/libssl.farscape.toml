@@ -1,0 +1,136 @@
+[library]
+module = "Farscape.Generated.Libssl"
+name = "ssl"
+target = "x86_64-unknown-linux-gnu"
+# Non-variadic OpenSSL 4.1.1 TLS client + loopback-server overlay for Option A2 transport (Farscape #237).
+# Callers link both `libssl` and `libcrypto` via `[link] libraries = ["ssl", "crypto"]`:
+# - SSL_* / TLS_* symbols resolve in libssl.so.4
+# - ERR_get_error / ERR_error_string_n resolve in libcrypto.so.4
+# Excluded by contract:
+# - `ERR_add_error_data` (<openssl/err.h:426>): variadic C function, refused fail-closed per Farscape #68.
+# - `SSL_set1_host`: OSSL_DEPRECATEDIN_4_0; replaced by non-deprecated `SSL_set1_dnsname` (<openssl/ssl.h:2010>).
+headers = [
+  "openssl/ssl.h",
+  "openssl/tls1.h",
+  "openssl/err.h",
+  "openssl/x509_vfy.h"
+]
+constants = [
+  "SSL_CTRL_SET_TLSEXT_HOSTNAME",
+  "TLSEXT_NAMETYPE_host_name",
+  "SSL_CTRL_SET_MIN_PROTO_VERSION",
+  "TLS1_2_VERSION",
+  "TLS1_3_VERSION",
+  "SSL_CTRL_MODE",
+  "SSL_MODE_ENABLE_PARTIAL_WRITE",
+  "SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER",
+  "SSL_VERIFY_NONE",
+  "SSL_VERIFY_PEER",
+  "SSL_FILETYPE_PEM",
+  "X509_V_OK",
+  "SSL_ERROR_NONE",
+  "SSL_ERROR_SSL",
+  "SSL_ERROR_WANT_READ",
+  "SSL_ERROR_WANT_WRITE",
+  "SSL_ERROR_SYSCALL",
+  "SSL_ERROR_ZERO_RETURN"
+]
+functions = [
+  "TLS_client_method",
+  "TLS_server_method",
+  "SSL_CTX_new",
+  "SSL_CTX_free",
+  "SSL_CTX_set_default_verify_paths",
+  "SSL_CTX_load_verify_locations",
+  "SSL_CTX_use_certificate_file",
+  "SSL_CTX_use_PrivateKey_file",
+  "SSL_CTX_set_verify",
+  "SSL_CTX_ctrl",
+  "SSL_new",
+  "SSL_free",
+  "SSL_set_fd",
+  "SSL_set1_dnsname",
+  "SSL_ctrl",
+  "SSL_ctrl_str",
+  "SSL_connect",
+  "SSL_accept",
+  "SSL_read",
+  "SSL_write",
+  "SSL_shutdown",
+  "SSL_get_error",
+  "SSL_get_verify_result",
+  "ERR_get_error",
+  "ERR_error_string_n"
+]
+
+[handles]
+SSL_METHOD = "SslMethod"
+SSL_CTX = "SslCtx"
+SSL = "Ssl"
+
+[functions.SSL_CTX_new]
+owned_return = "SSL_CTX_free"
+ret_nullable = true
+ret_clef_type = "option<CHandle<SslCtx>>"
+
+[functions.SSL_CTX_load_verify_locations.params.CApath]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.SSL_CTX_set_verify.params.callback]
+callback = "Sint32, OpaqueHandle, Ret = Sint32"
+nullable = true
+clef_type = "option<FnPtr<int -> CHandle<unit> -> int>>"
+
+[functions.SSL_CTX_ctrl.params.parg]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+[functions.SSL_new]
+owned_return = "SSL_free"
+ret_nullable = true
+ret_clef_type = "option<CHandle<Ssl>>"
+
+[functions.SSL_ctrl.params.parg]
+nullable = true
+clef_type = "option<CHandle<unit>>"
+
+# Typed SNI binding for `SSL_ctrl` (`SSL_CTRL_SET_TLSEXT_HOSTNAME`, `TLSEXT_NAMETYPE_host_name`).
+# `require_eq` statically enforces both SNI selectors so `parg: string` can never be misused on output-pointer commands.
+[functions.SSL_ctrl_str]
+c_symbol = "SSL_ctrl"
+clef_name = "SSL_ctrl_str"
+
+[functions.SSL_ctrl_str.params.cmd]
+require_eq = "SSL_CTRL_SET_TLSEXT_HOSTNAME"
+
+[functions.SSL_ctrl_str.params.larg]
+require_eq = "TLSEXT_NAMETYPE_host_name"
+
+[functions.SSL_ctrl_str.params.parg]
+null_terminated = true
+clef_type = "string"
+
+[functions.SSL_read.params.buf]
+by_ref = "WriteOnly"
+counted_by = "num"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.SSL_write.params.buf]
+by_ref = "ReadOnly"
+counted_by = "num"
+abi = "Uint8"
+clef_type = "int array"
+
+[functions.ERR_get_error]
+library = "crypto"
+
+[functions.ERR_error_string_n]
+library = "crypto"
+
+[functions.ERR_error_string_n.params.buf]
+by_ref = "WriteOnly"
+counted_by = "len"
+abi = "Uint8"
+clef_type = "int array"

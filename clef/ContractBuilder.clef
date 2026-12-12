@@ -429,11 +429,18 @@ let isOuterOptionType (ty: string) : bool =
         let mutable closeAt = -1
         let mutable i = 6
         while i < n && closeAt < 0 do
-            if bs.[i] = 60 then depth <- depth + 1
+            if bs.[i] = 45 && i + 1 < n && bs.[i + 1] = 62 then
+                // Skip function-type arrow `->` so its `>` does not close a generic `<...>` bracket
+                i <- i + 2
+            elif bs.[i] = 60 then
+                depth <- depth + 1
+                i <- i + 1
             elif bs.[i] = 62 then
                 depth <- depth - 1
                 if depth = 0 then closeAt <- i
-            i <- i + 1
+                i <- i + 1
+            else
+                i <- i + 1
         closeAt = n - 1
 
 let resolveExactNestedStructId (measuredStructs: MeasuredStruct array) (mf: MeasuredField) : Result<int, string> =
@@ -502,19 +509,109 @@ let findParamOverlay (ps: ParamOverlay array) (rawName: string) (sanitized: stri
     found
 
 let findNameSlot (names1: string array) (names2: string array) (cnt: int) (target: string) : int =
+    // Prefer exact Clef binding name match (unique by construction).
     let mutable i = 0
-    let mutable found = -1
-    while i < cnt && found < 0 do
-        if names1.[i] = target || names2.[i] = target then found <- i
+    let mutable clefHit = -1
+    while i < cnt && clefHit < 0 do
+        if names2.[i] = target then clefHit <- i
         i <- i + 1
-    found
+    if clefHit >= 0 then clefHit
+    else
+        // Fall back to C symbol match only when unambiguous (multiple aliases share C symbol -> -2).
+        let mutable j = 0
+        let mutable cHit = -1
+        let mutable cCount = 0
+        while j < cnt do
+            if names1.[j] = target then
+                cHit <- j
+                cCount <- cCount + 1
+            j <- j + 1
+        if cCount = 1 then cHit
+        elif cCount > 1 then -2
+        else -1
+
+/// Cross-check a parsed overlay callback descriptor against the desugared C function-pointer type
+/// `ret (*)(p0, p1, ...)` so mismatched return/param widths, counts, or variadic callbacks fail closed.
+let validateCallbackAgainstCType
+    (ctxLabel: string)
+    (cDesugared: string)
+    (handles: HandleMapping array)
+    (sKeys: string array) (sIds: int array) (sClefNames: string array) (sCount: int)
+    (cbRetC: int) (cbRetW: int)
+    (bCbParamC: int array) (bCbParamA: int array) (cbPStart: int) (cbPCnt: int) : Result<unit, string> =
+    let cleaned = cleanCType cDesugared
+    let bs = fdStrToBytes cleaned
+    let n = cleaned.Length
+    // Locate top-level "(*)"
+    let mutable starAt = -1
+    let mutable i = 0
+    while i + 2 < n && starAt < 0 do
+        if bs.[i] = 40 && bs.[i + 1] = 42 && bs.[i + 2] = 41 then starAt <- i
+        i <- i + 1
+    if starAt < 0 then
+        Error $"Callback signature mismatch in {ctxLabel}: C type '{cleaned}' is not a direct function pointer"
+    else
+        let cRetStr = trimAscii (fdSliceToStr bs 0 starAt)
+        let mutable openP = starAt + 3
+        while openP < n && fdIsWs bs.[openP] do openP <- openP + 1
+        let mutable closeP = n - 1
+        while closeP > openP && fdIsWs bs.[closeP] do closeP <- closeP - 1
+        if openP >= n || bs.[openP] <> 40 || closeP <= openP || bs.[closeP] <> 41 then
+            Error $"Callback signature mismatch in {ctxLabel}: malformed C function-pointer parameter list in '{cleaned}'"
+        else
+            let paramBody = trimAscii (fdSliceToStr bs (openP + 1) (closeP - openP - 1))
+            match classifyCType cRetStr cRetStr handles sKeys sIds sClefNames sCount with
+            | Error e -> Error $"Callback signature mismatch in {ctxLabel} return '{cRetStr}': {e}"
+            | Ok infRet ->
+                if infRet.CarrierTag <> cbRetC || infRet.WidthOrAux <> cbRetW then
+                    Error $"Callback signature mismatch in {ctxLabel} callback return '{cRetStr}': exact ABI carrier/signedness and width mismatch"
+                else
+                    if paramBody.Length = 0 || paramBody = "void" then
+                        if cbPCnt <> 0 then
+                            Error $"Callback signature mismatch in {ctxLabel}: C callback takes 0 parameters but overlay declares {cbPCnt}"
+                        else Ok ()
+                    else
+                        let pbs = fdStrToBytes paramBody
+                        let pn = paramBody.Length
+                        let mutable pIdx = 0
+                        let mutable segStart = 0
+                        let mutable depth = 0
+                        let mutable k = 0
+                        let mutable err = ""
+                        while k <= pn && err.Length = 0 do
+                            let atEnd = (k = pn)
+                            if not atEnd then
+                                if pbs.[k] = 40 then depth <- depth + 1
+                                elif pbs.[k] = 41 && depth > 0 then depth <- depth - 1
+                            if atEnd || (depth = 0 && pbs.[k] = 44) then
+                                let pStr = trimAscii (fdSliceToStr pbs segStart (k - segStart))
+                                if pStr = "..." then
+                                    err <- $"Callback signature mismatch in {ctxLabel}: variadic C callback is not supported"
+                                elif pStr.Length > 0 then
+                                    if pIdx >= cbPCnt then
+                                        err <- $"Callback signature mismatch in {ctxLabel}: C callback has more than {cbPCnt} parameters"
+                                    else
+                                        match classifyCType pStr pStr handles sKeys sIds sClefNames sCount with
+                                        | Error e -> err <- $"Callback signature mismatch in {ctxLabel} param {pIdx} ('{pStr}'): {e}"
+                                        | Ok infP ->
+                                            if infP.CarrierTag <> bCbParamC.[cbPStart + pIdx] || infP.WidthOrAux <> bCbParamA.[cbPStart + pIdx] then
+                                                err <- $"Callback signature mismatch in {ctxLabel} callback param {pIdx} ('{pStr}'): exact ABI carrier/signedness and width mismatch"
+                                            else
+                                                pIdx <- pIdx + 1
+                                segStart <- k + 1
+                            k <- k + 1
+                        if err.Length > 0 then Error err
+                        elif pIdx <> cbPCnt then
+                            Error $"Callback signature mismatch in {ctxLabel}: C callback has {pIdx} parameters but overlay declares {cbPCnt}"
+                        else Ok ()
 
 /// Synthesize contracts, validate `BoundaryStore`, round-trip BAREWire binary interchange descriptor,
-/// emit pure-NTU `.clef` bindings, and enforce fail-closed `FAR001`/`FAR002` output linting!
-let buildAndEmit
+/// emit pure-NTU `.clef` bindings (including header-provenanced constants), and enforce fail-closed `FAR001`/`FAR002` output linting!
+let buildAndEmitWithConstants
     (overlay: FarscapeOverlay)
     (cDecls: CFunctionDecl array)
-    (measuredStructs: MeasuredStruct array) : Result<GeneratedOutput, string> =
+    (measuredStructs: MeasuredStruct array)
+    (measuredConstants: MeasuredConstant array) : Result<GeneratedOutput, string> =
     let abi = abiProfileOfTriple overlay.TargetTriple
 
     // Hypotheses
@@ -618,8 +715,8 @@ let buildAndEmit
     let bCbParamA : int array = Array.zeroCreate cbParamCap
     let mutable bCbParamCount = 0
 
-    // Externs SoA
-    let fnOrder = collectWantedFunctions overlay
+    // Externs SoA (one entry per overlay entry key; aliases via `c_symbol` share the underlying C symbol)
+    let fnOrder = collectOverlayEntryKeys overlay
     let extCap = if fnOrder.Length > 0 then fnOrder.Length else 1
     let bExterns : BoundaryExtern array = Array.zeroCreate extCap
     let mutable bExtCount = 0
@@ -640,9 +737,53 @@ let buildAndEmit
     let bInvs : BoundaryEdgeTarget array = Array.zeroCreate invCap
     let mutable bInvCount = 0
 
-    // Emit body declarations into a secondary buffer first so we know whether CHandle/FnPtr/ReadOnlyView are needed in the prelude
-    let bodyBuf : int array = Array.zeroCreate (16384 + fnOrder.Length * 1024 + measuredStructs.Length * 512)
+    // Emit body declarations into a secondary buffer first
+    let bodyBuf : int array = Array.zeroCreate (16384 + fnOrder.Length * 1024 + measuredStructs.Length * 512 + measuredConstants.Length * 96)
     let bodyPos : int array = Array.zeroCreate 1
+
+    // Validate and reconcile header-provenanced C constants 1-to-1 with overlay [library].constants
+    let mutable reqCi = 0
+    while reqCi < overlay.IncludeConstants.Length && buildErr.Length = 0 do
+        let wantConst = trimAscii overlay.IncludeConstants.[reqCi]
+        let mutable dupReq = 0
+        while dupReq < reqCi && buildErr.Length = 0 do
+            if trimAscii overlay.IncludeConstants.[dupReq] = wantConst then
+                buildErr <- $"Duplicate requested C constant '{wantConst}' in overlay [library].constants"
+            dupReq <- dupReq + 1
+        if buildErr.Length = 0 then
+            let mutable foundMc = false
+            let mutable mck = 0
+            while mck < measuredConstants.Length && not foundMc do
+                if measuredConstants.[mck].Name = wantConst then foundMc <- true
+                mck <- mck + 1
+            if not foundMc then
+                buildErr <- $"Missing measured constant '{wantConst}' requested by overlay [library].constants"
+        reqCi <- reqCi + 1
+    if measuredConstants.Length > 0 && buildErr.Length = 0 then
+        let mutable mci = 0
+        while mci < measuredConstants.Length && buildErr.Length = 0 do
+            let mc = measuredConstants.[mci]
+            if not (isValidCConstIdent mc.Name) then
+                buildErr <- $"Invalid C constant identifier '{mc.Name}'"
+            else
+                let mutable inReq = false
+                let mutable rk = 0
+                while rk < overlay.IncludeConstants.Length && not inReq do
+                    if trimAscii overlay.IncludeConstants.[rk] = mc.Name then inReq <- true
+                    rk <- rk + 1
+                if not inReq then
+                    buildErr <- $"Unrequested measured constant '{mc.Name}' not declared in overlay [library].constants"
+                else
+                    let mutable dupC = 0
+                    while dupC < mci && buildErr.Length = 0 do
+                        if measuredConstants.[dupC].Name = mc.Name then
+                            buildErr <- $"Duplicate C constant '{mc.Name}'"
+                        dupC <- dupC + 1
+                    if buildErr.Length = 0 then
+                        fdEmitStr bodyBuf bodyPos $"let literal {mc.Name} = {mc.Value}\n"
+            mci <- mci + 1
+        if buildErr.Length = 0 then
+            fdEmitByte bodyBuf bodyPos 10
 
     // Emit ABI structs/unions using RFC 0008 layout modifiers (`struct(layout = Sequential)`)
     let mutable smi = 0
@@ -674,25 +815,52 @@ let buildAndEmit
 
     // Pass 1: synthesize each extern
     let extHasOv : int array = Array.zeroCreate extCap
+    let emittedClefNames : string array = Array.zeroCreate extCap
     let mutable fnIdx = 0
     while fnIdx < fnOrder.Length && buildErr.Length = 0 do
-        let cName = fnOrder.[fnIdx]
-        let dIdx = findCDecl cDecls cName
-        if dIdx < 0 then
+        let entryKey = fnOrder.[fnIdx]
+        let ovIdx = findFnOverlay overlay.Functions entryKey
+        let hasOv = ovIdx >= 0
+        let cName =
+            if hasOv && overlay.Functions.[ovIdx].CSymbol.Length > 0 then overlay.Functions.[ovIdx].CSymbol
+            else entryKey
+        let dIdx =
+            if hasOv && overlay.Functions.[ovIdx].CSymbol.Length > 0 && not (isValidCConstIdent cName) then
+                buildErr <- $"Invalid C symbol '{cName}' declared for overlay entry '{entryKey}'"
+                -2
+            else
+                findCDecl cDecls cName
+        if dIdx = -2 then ()
+        elif dIdx < 0 then
             buildErr <- $"Function '{cName}' declared in overlay was not found in ingested C declarations"
         else
             let decl = cDecls.[dIdx]
             if decl.IsVariadic then
                 buildErr <- $"Variadic C function '{cName}' is not supported by Farscape's fixed-ABI boundary contract"
             else
-                let ovIdx = findFnOverlay overlay.Functions cName
-                let hasOv = ovIdx >= 0
                 let clefName =
                     if hasOv && overlay.Functions.[ovIdx].ClefName.Length > 0 then overlay.Functions.[ovIdx].ClefName
-                    else cName
-
-                match classifyCType decl.ReturnDesugaredType decl.ReturnQualType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount with
-                | Error e -> buildErr <- $"Function '{cName}' return type error: {e}"
+                    else entryKey
+                let mutable dupErr = ""
+                let mutable dupFn = 0
+                while dupFn < bExtCount && dupErr.Length = 0 do
+                    if emittedClefNames.[dupFn] = clefName then
+                        dupErr <- $"Duplicate emitted Clef function name '{clefName}' (overlay entry '{entryKey}')"
+                    dupFn <- dupFn + 1
+                let mutable dupConst = 0
+                while dupConst < measuredConstants.Length && dupErr.Length = 0 do
+                    if measuredConstants.[dupConst].Name = clefName then
+                        dupErr <- $"Emitted Clef function name '{clefName}' collides with constant '{clefName}'"
+                    dupConst <- dupConst + 1
+                let classifyRes : Result<ClassifiedType, string> =
+                    if dupErr.Length > 0 then Error dupErr
+                    else
+                        emittedClefNames.[bExtCount] <- clefName
+                        classifyCType decl.ReturnDesugaredType decl.ReturnQualType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount
+                match classifyRes with
+                | Error e ->
+                    if dupErr.Length > 0 then buildErr <- e
+                    else buildErr <- $"Function '{cName}' return type error: {e}"
                 | Ok infRet ->
                     let infRetC = infRet.CarrierTag
                     let infRetW = infRet.WidthOrAux
@@ -734,8 +902,49 @@ let buildAndEmit
                                 fixedIdxForSlot.[fs.CSlot] <- fsi
                             fsi <- fsi + 1
 
+                    // Validate sanitized Clef parameter name uniqueness & resolve overlay param tables ONCE (canonical map)
+                    let matchedOvForSlot : int array = Array.zeroCreate (if pLen > 0 then pLen else 1)
+                    let mutable msi = 0
+                    while msi < matchedOvForSlot.Length do matchedOvForSlot.[msi] <- -1; msi <- msi + 1
+                    let mutable piChk = 0
+                    while piChk < pLen && buildErr.Length = 0 do
+                        let sanA = sanitizeClefIdent decl.Params.[piChk].Name
+                        let mutable pjChk = 0
+                        while pjChk < piChk && buildErr.Length = 0 do
+                            if sanitizeClefIdent decl.Params.[pjChk].Name = sanA then
+                                buildErr <- $"C function '{cName}' has colliding sanitized Clef parameter name '{sanA}'"
+                            pjChk <- pjChk + 1
+                        piChk <- piChk + 1
+                    if hasOv && buildErr.Length = 0 then
+                        let ovP = overlay.Functions.[ovIdx].Params
+                        let mutable opi = 0
+                        while opi < ovP.Length && buildErr.Length = 0 do
+                            let wantP = ovP.[opi].ParamName
+                            // Prefer exact raw C name match, then sanitized Clef name match
+                            let mutable matchedSlot = -1
+                            let mutable pj = 0
+                            while pj < pLen && matchedSlot < 0 do
+                                if decl.Params.[pj].Name = wantP then matchedSlot <- pj
+                                pj <- pj + 1
+                            if matchedSlot < 0 then
+                                let mutable pj2 = 0
+                                while pj2 < pLen && matchedSlot < 0 do
+                                    if sanitizeClefIdent decl.Params.[pj2].Name = wantP then matchedSlot <- pj2
+                                    pj2 <- pj2 + 1
+                            if matchedSlot < 0 then
+                                buildErr <- $"Overlay parameter '{wantP}' declared for '{entryKey}' does not match any parameter of C function '{cName}'"
+                            elif fixedIdxForSlot.[matchedSlot] >= 0 then
+                                buildErr <- $"Overlay parameter '{wantP}' declared for '{entryKey}' cannot override fixed C slot {matchedSlot} of '{cName}'"
+                            elif matchedOvForSlot.[matchedSlot] >= 0 then
+                                let prevNm = ovP.[matchedOvForSlot.[matchedSlot]].ParamName
+                                buildErr <- $"Duplicate overlay parameter entries '{prevNm}' and '{wantP}' both target C parameter '{decl.Params.[matchedSlot].Name}' of '{cName}'"
+                            else
+                                matchedOvForSlot.[matchedSlot] <- opi
+                            opi <- opi + 1
+
                     let pStart = bParamCount
                     let paramStrs : string array = Array.zeroCreate (if pLen > 0 then pLen else 1)
+                    let paramHasLen : bool array = Array.zeroCreate (if pLen > 0 then pLen else 1)
                     let mutable clefOrd = 0
                     let mutable pi = 0
                     while pi < pLen && buildErr.Length = 0 do
@@ -778,9 +987,7 @@ let buildAndEmit
                                         }
                                         bParamCount <- bParamCount + 1
                             else
-                                let poIdx =
-                                    if hasOv then findParamOverlay overlay.Functions.[ovIdx].Params cp.Name pName
-                                    else -1
+                                let poIdx = matchedOvForSlot.[pi]
                                 let mutable pC = infPC
                                 let mutable pW = infPW
                                 let mutable pAbiAttr = infPAbiAttr
@@ -821,7 +1028,20 @@ let buildAndEmit
                                         attrParts.[attrCnt] <- "NullTerminated"
                                         attrCnt <- attrCnt + 1
                                     if buildErr.Length = 0 && po.CountedBy.Length > 0 then
-                                        attrParts.[attrCnt] <- $"CountedBy(\"{po.CountedBy}\")"
+                                        let cbRaw = po.CountedBy
+                                        let mutable cbAttrNm = cbRaw
+                                        let mutable cbk = 0
+                                        let mutable cbHit = -1
+                                        while cbk < pLen && cbHit < 0 do
+                                            if decl.Params.[cbk].Name = cbRaw then cbHit <- cbk
+                                            cbk <- cbk + 1
+                                        if cbHit < 0 then
+                                            let mutable cbk2 = 0
+                                            while cbk2 < pLen && cbHit < 0 do
+                                                if sanitizeClefIdent decl.Params.[cbk2].Name = cbRaw then cbHit <- cbk2
+                                                cbk2 <- cbk2 + 1
+                                        if cbHit >= 0 then cbAttrNm <- sanitizeClefIdent decl.Params.[cbHit].Name
+                                        attrParts.[attrCnt] <- $"CountedBy(\"{cbAttrNm}\")"
                                         attrCnt <- attrCnt + 1
                                     if buildErr.Length = 0 && po.CallbackSpec.Length > 0 then
                                         if infPC <> CARRIER_FN_ENTRY then
@@ -860,20 +1080,23 @@ let buildAndEmit
                                                     cs <- j + 1
                                                 j <- j + 1
                                             if buildErr.Length = 0 then
-                                                let sigId = bCbCount
-                                                if bCbCount < cbCap then
-                                                    bCallbacks.[bCbCount] <- {
-                                                        ParamStart = cbPStart
-                                                        ParamCount = cbPCnt
-                                                        RetCarrierTag = cbRetC
-                                                        RetWidthOrAux = cbRetA
-                                                    }
-                                                    bCbCount <- bCbCount + 1
-                                                pC <- CARRIER_FN_ENTRY
-                                                pW <- sigId
-                                                pAbiAttr <- ""
-                                                attrParts.[attrCnt] <- $"Callback({po.CallbackSpec})"
-                                                attrCnt <- attrCnt + 1
+                                                match validateCallbackAgainstCType $"'{cName}' param '{cp.Name}'" cp.DesugaredType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount cbRetC cbRetA bCbParamC bCbParamA cbPStart cbPCnt with
+                                                | Error e -> buildErr <- e
+                                                | Ok () ->
+                                                    let sigId = bCbCount
+                                                    if bCbCount < cbCap then
+                                                        bCallbacks.[bCbCount] <- {
+                                                            ParamStart = cbPStart
+                                                            ParamCount = cbPCnt
+                                                            RetCarrierTag = cbRetC
+                                                            RetWidthOrAux = cbRetA
+                                                        }
+                                                        bCbCount <- bCbCount + 1
+                                                    pC <- CARRIER_FN_ENTRY
+                                                    pW <- sigId
+                                                    pAbiAttr <- ""
+                                                    attrParts.[attrCnt] <- $"Callback({po.CallbackSpec})"
+                                                    attrCnt <- attrCnt + 1
                                     if buildErr.Length = 0 && po.MinLength <> -1 then
                                         if po.MinLength <= 0 then
                                             buildErr <- $"Invalid min_length ({po.MinLength}) in '{cName}' param '{cp.Name}' (must be >= 1)"
@@ -932,26 +1155,53 @@ let buildAndEmit
                                             pClefTy <- $"option<{refType}<{innerTy}>>"
                                         else
                                             pClefTy <- $"{refType}<{pClefTy}>"
+                                    if strContains pClefTy "array" || pClefTy = "string" then
+                                        paramHasLen.[pi] <- true
                                     paramStrs.[clefOrd] <- $"({attrPrefix}{pName}: {pClefTy})"
                                     clefOrd <- clefOrd + 1
                         pi <- pi + 1
 
-                    // Resolve CountedByParam links & collect count / min_length contracts for `require` clauses
+                    // Resolve CountedByParam links & collect count / upper-bound / min_length / require_eq contracts for `require` clauses
                     let reqCap = if pLen > 0 then pLen else 1
                     let reqCounts : string array = Array.zeroCreate reqCap
                     let mutable reqCountN = 0
+                    let reqUbBufs : string array = Array.zeroCreate reqCap
+                    let reqUbCounts : string array = Array.zeroCreate reqCap
+                    let reqUbNullable : bool array = Array.zeroCreate reqCap
+                    let reqUbFixed : int array = Array.zeroCreate reqCap
+                    let mutable reqUbN = 0
                     let reqMinNames : string array = Array.zeroCreate reqCap
                     let reqMinLens : int array = Array.zeroCreate reqCap
                     let reqMinNullable : bool array = Array.zeroCreate reqCap
                     let mutable reqMinN = 0
+                    let reqEqNames : string array = Array.zeroCreate reqCap
+                    let reqEqConsts : string array = Array.zeroCreate reqCap
+                    let mutable reqEqN = 0
                     if buildErr.Length = 0 && hasOv then
                         let ov = overlay.Functions.[ovIdx]
                         let mutable pi2 = 0
                         while pi2 < pLen && buildErr.Length = 0 do
                             let cp = decl.Params.[pi2]
                             let pName = sanitizeClefIdent cp.Name
-                            let poIdx = findParamOverlay ov.Params cp.Name pName
-                            if poIdx >= 0 && ov.Params.[poIdx].MinLength > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                            let poIdx = matchedOvForSlot.[pi2]
+                            if poIdx >= 0 && ov.Params.[poIdx].RequireEqConst.Length > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                                let wantConst = ov.Params.[poIdx].RequireEqConst
+                                let pCarrier = bParams.[pStart + pi2].CarrierTag
+                                if pCarrier <> CARRIER_SINT && pCarrier <> CARRIER_UINT then
+                                    buildErr <- $"Function '{cName}' param '{cp.Name}' require_eq requires an integer parameter"
+                                else
+                                    let mutable foundC = false
+                                    let mutable cki = 0
+                                    while cki < measuredConstants.Length && not foundC do
+                                        if measuredConstants.[cki].Name = wantConst then foundC <- true
+                                        cki <- cki + 1
+                                    if not foundC then
+                                        buildErr <- $"Function '{cName}' param '{cp.Name}' require_eq constant '{wantConst}' was not measured from [library].constants"
+                                    else
+                                        reqEqNames.[reqEqN] <- pName
+                                        reqEqConsts.[reqEqN] <- wantConst
+                                        reqEqN <- reqEqN + 1
+                            if buildErr.Length = 0 && poIdx >= 0 && ov.Params.[poIdx].MinLength > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
                                 reqMinNames.[reqMinN] <- pName
                                 reqMinLens.[reqMinN] <- ov.Params.[poIdx].MinLength
                                 reqMinNullable.[reqMinN] <- (bParams.[pStart + pi2].NullabilityTag = NULL_NULLABLE)
@@ -961,8 +1211,13 @@ let buildAndEmit
                                 let mutable tgtSlot = -1
                                 let mutable k = 0
                                 while k < pLen && tgtSlot < 0 do
-                                    if pRawNames.[pStart + k] = tgtNm || pSanNames.[pStart + k] = tgtNm then tgtSlot <- k
+                                    if pRawNames.[pStart + k] = tgtNm then tgtSlot <- k
                                     k <- k + 1
+                                if tgtSlot < 0 then
+                                    let mutable k2 = 0
+                                    while k2 < pLen && tgtSlot < 0 do
+                                        if pSanNames.[pStart + k2] = tgtNm then tgtSlot <- k2
+                                        k2 <- k2 + 1
                                 if tgtSlot < 0 then
                                     buildErr <- $"Function '{cName}' param '{cp.Name}' CountedBy target '{tgtNm}' not found"
                                 else
@@ -977,6 +1232,14 @@ let buildAndEmit
                                     if not dup && bParams.[pStart + tgtSlot].RoleTag <> ROLE_FIXED_CONST then
                                         reqCounts.[reqCountN] <- tgtSan
                                         reqCountN <- reqCountN + 1
+                                    if paramHasLen.[pi2] && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                                        reqUbBufs.[reqUbN] <- pName
+                                        reqUbCounts.[reqUbN] <- tgtSan
+                                        reqUbNullable.[reqUbN] <- (bParams.[pStart + pi2].NullabilityTag = NULL_NULLABLE)
+                                        reqUbFixed.[reqUbN] <-
+                                            if bParams.[pStart + tgtSlot].RoleTag = ROLE_FIXED_CONST then bParams.[pStart + tgtSlot].FixedValue
+                                            else -1
+                                        reqUbN <- reqUbN + 1
                             pi2 <- pi2 + 1
 
                     if buildErr.Length = 0 then
@@ -984,9 +1247,12 @@ let buildAndEmit
                         let clefParamCount = if clefOrd = 0 then 1 else clefOrd
                         let retNullTag = if isOuterOptionType retClefTy then NULL_NULLABLE else NULL_NON_NULL
                         let retExt0 = if hasOv && overlay.Functions.[ovIdx].RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
+                        let effLib =
+                            if hasOv && overlay.Functions.[ovIdx].LibraryOverride.Length > 0 then overlay.Functions.[ovIdx].LibraryOverride
+                            else overlay.Library
                         bExterns.[extId] <- {
                             BindingNodeG = -1
-                            Library = overlay.Library
+                            Library = effLib
                             CName = cName
                             ParamStart = pStart
                             ParamCount = pLen
@@ -1012,9 +1278,9 @@ let buildAndEmit
 
                         // Emit clean pure-NTU `[<FidelityExtern>]` + bodyless `val` declaration
                         if retAbiAttr.Length > 0 then
-                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\", Ret = {retAbiAttr})>]\n"
+                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{effLib}\", \"{cName}\", Ret = {retAbiAttr})>]\n"
                         else
-                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{overlay.Library}\", \"{cName}\")>]\n"
+                            fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{effLib}\", \"{cName}\")>]\n"
 
                         if hasOv then
                             let ov = overlay.Functions.[ovIdx]
@@ -1063,12 +1329,26 @@ let buildAndEmit
                                 fdEmitStr bodyBuf bodyPos paramStrs.[k]
                                 k <- k + 1
                         fdEmitStr bodyBuf bodyPos $" : {retClefTy}\n"
-                        // Emit zero-runtime-cost `require` contracts for counted & fixed-min-length buffer parameters
+                        // Emit zero-runtime-cost `require` contracts for counted (lower + spatial upper bound), fixed-min-length, and require_eq parameters
                         if reqCountN > 0 then
                             let mutable rc = 0
                             while rc < reqCountN do
                                 fdEmitStr bodyBuf bodyPos $"    require ({reqCounts.[rc]} >= 0)\n"
                                 rc <- rc + 1
+                        if reqUbN > 0 then
+                            let mutable ru = 0
+                            while ru < reqUbN do
+                                if reqUbFixed.[ru] >= 0 then
+                                    if reqUbNullable.[ru] then
+                                        fdEmitStr bodyBuf bodyPos $"    require (match {reqUbBufs.[ru]} with | Some arr -> {reqUbFixed.[ru]} <= arr.Length | None -> true)\n"
+                                    else
+                                        fdEmitStr bodyBuf bodyPos $"    require ({reqUbFixed.[ru]} <= {reqUbBufs.[ru]}.Length)\n"
+                                else
+                                    if reqUbNullable.[ru] then
+                                        fdEmitStr bodyBuf bodyPos $"    require (match {reqUbBufs.[ru]} with | Some arr -> {reqUbCounts.[ru]} <= arr.Length | None -> true)\n"
+                                    else
+                                        fdEmitStr bodyBuf bodyPos $"    require ({reqUbCounts.[ru]} <= {reqUbBufs.[ru]}.Length)\n"
+                                ru <- ru + 1
                         if reqMinN > 0 then
                             let mutable rm = 0
                             while rm < reqMinN do
@@ -1077,6 +1357,11 @@ let buildAndEmit
                                 else
                                     fdEmitStr bodyBuf bodyPos $"    require ({reqMinNames.[rm]}.Length >= {reqMinLens.[rm]})\n"
                                 rm <- rm + 1
+                        if reqEqN > 0 then
+                            let mutable re = 0
+                            while re < reqEqN do
+                                fdEmitStr bodyBuf bodyPos $"    require ({reqEqNames.[re]} = {reqEqConsts.[re]})\n"
+                                re <- re + 1
                         fdEmitByte bodyBuf bodyPos 10
         fnIdx <- fnIdx + 1
 
@@ -1093,7 +1378,9 @@ let buildAndEmit
             let mutable compCnt = 0
             if ov.CompanionFn.Length > 0 then
                 let cid = findNameSlot bExtCName bExtClefName bExtCount ov.CompanionFn
-                if cid < 0 then
+                if cid = -2 then
+                    buildErr <- $"Ambiguous extern reference '{ov.CompanionFn}' (multiple aliases share C symbol; reference by Clef name)"
+                elif cid < 0 then
                     buildErr <- $"Companion extern '{ov.CompanionFn}' not found"
                 else
                     retExtTag <- EXTENT_COMPANION_FN
@@ -1123,7 +1410,9 @@ let buildAndEmit
 
             if buildErr.Length = 0 && ov.OwnedReturnRelease.Length > 0 then
                 let rid = findNameSlot bExtCName bExtClefName bExtCount ov.OwnedReturnRelease
-                if rid < 0 then
+                if rid = -2 then
+                    buildErr <- $"Ambiguous extern reference '{ov.OwnedReturnRelease}' (multiple aliases share C symbol; reference by Clef name)"
+                elif rid < 0 then
                     buildErr <- $"OwnedReturn release extern '{ov.OwnedReturnRelease}' not found"
                 else
                     retLifeTag <- LIFE_OWNED_RETURN
@@ -1146,7 +1435,9 @@ let buildAndEmit
                     while ii < ov.InvalidatedBy.Length && buildErr.Length = 0 do
                         let invFn = ov.InvalidatedBy.[ii]
                         let iid = findNameSlot bExtCName bExtClefName bExtCount invFn
-                        if iid < 0 then
+                        if iid = -2 then
+                            buildErr <- $"Ambiguous extern reference '{invFn}' (multiple aliases share C symbol; reference by Clef name)"
+                        elif iid < 0 then
                             buildErr <- $"Invalidator extern '{invFn}' not found"
                         else
                             if bInvCount < invCap then
@@ -1240,3 +1531,9 @@ let buildAndEmit
                             FunctionCount = store.ExternCount
                             StructCount = store.StructCount
                         }
+
+let buildAndEmit
+    (overlay: FarscapeOverlay)
+    (cDecls: CFunctionDecl array)
+    (measuredStructs: MeasuredStruct array) : Result<GeneratedOutput, string> =
+    buildAndEmitWithConstants overlay cDecls measuredStructs (Array.zeroCreate 0)
