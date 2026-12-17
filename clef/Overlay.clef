@@ -4,6 +4,7 @@ open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
+open Farscape.BoundaryTypes
 
 // =========================================================================
 // Pure-NTU Clef `.farscape.toml` Overlay Parser over Fidelity.Data.Toml
@@ -102,6 +103,12 @@ type HypothesisSpec = {
     Source: string
 }
 
+type ExternalLibrarySpec = {
+    Name: string
+    ManifestPath: string
+    Symbols: ExternalLibSymbol array
+}
+
 /// @spec-rule: rule.platform-bindings.backend-independent@0201, rule.ffi.buffer-extent@0172, rule.ffi.buffer-retention@0172, rule.platform-bindings.explicit-release-required@0201
 type FarscapeOverlay = {
     ModuleName: string
@@ -118,6 +125,7 @@ type FarscapeOverlay = {
     Structs: StructProbeSpec array
     Functions: FunctionOverlay array
     Hypotheses: HypothesisSpec array
+    ExternalLibraries: ExternalLibrarySpec array
 }
 
 let trimAscii (s: string) : string =
@@ -241,7 +249,7 @@ let isKnownFunctionKey (k: string) : bool =
     k = "return_cstr" || k = "zone_b_memory_primitive" || k = "elf_version"
 
 let isKnownRootKey (k: string) : bool =
-    k = "library" || k = "handles" || k = "hypotheses" || k = "structs" || k = "functions"
+    k = "library" || k = "handles" || k = "hypotheses" || k = "external_libraries" || k = "structs" || k = "functions"
 
 let isKnownLibraryKey (k: string) : bool =
     k = "module" || k = "name" || k = "target" || k = "headers" || k = "defines" ||
@@ -837,6 +845,41 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                         let emptyHyps : HypothesisSpec array = Array.zeroCreate 0
                         emptyHyps
 
+                // [external_libraries] (pure parse: records peer .fbare manifest paths only; zero filesystem I/O in Zone A)
+                let extLibsId = tomlTableFindStr nodes textPool rootId "external_libraries"
+                let externalLibraries =
+                    if parseErr.Length = 0 && extLibsId >= 0 then
+                        if not (isTomlTableKind (tomlKind nodes extLibsId)) then
+                            parseErr <- "Malformed TOML: 'external_libraries' must be a table"
+                            let eEmpty : ExternalLibrarySpec array = Array.zeroCreate 0
+                            eEmpty
+                        else
+                            let elCnt = tomlChildCount nodes extLibsId
+                            let tmp : ExternalLibrarySpec array = Array.zeroCreate (if elCnt > 0 then elCnt else 0)
+                            let mutable cur = tomlFirstChild nodes extLibsId
+                            let mutable k = 0
+                            let mutable guard = 0
+                            while cur >= 0 && k < elCnt && guard < 65536 && parseErr.Length = 0 do
+                                let libNm = tomlEntryKey nodes textPool cur
+                                if not (isValidExternalLibName libNm) then
+                                    parseErr <- $"Malformed TOML: invalid external library name '{libNm}' under [external_libraries]"
+                                elif tomlKind nodes cur = TOML_STRING then
+                                    let mPath = tomlAsString nodes textPool cur
+                                    if mPath.Length = 0 then
+                                        parseErr <- $"Malformed TOML: [external_libraries].'{libNm}' path must be non-empty"
+                                    else
+                                        let emptySyms : ExternalLibSymbol array = Array.zeroCreate 0
+                                        tmp.[k] <- { Name = libNm; ManifestPath = mPath; Symbols = emptySyms }
+                                        k <- k + 1
+                                else
+                                    parseErr <- $"Malformed TOML: [external_libraries].'{libNm}' must be a .fbare manifest path string"
+                                cur <- tomlNextSibling nodes cur
+                                guard <- guard + 1
+                            tmp
+                    else
+                        let emptyExtLibs : ExternalLibrarySpec array = Array.zeroCreate 0
+                        emptyExtLibs
+
                 // [[structs]]
                 let structsId = tomlTableFindStr nodes textPool rootId "structs"
                 let structs =
@@ -958,17 +1001,80 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                         Structs = structs
                         Functions = fnArr
                         Hypotheses = hypotheses
+                        ExternalLibraries = externalLibraries
                     }
 
 let parseOverlayString (tomlText: string) (label: string) : Result<FarscapeOverlay, string> =
     let bs = fdStrToBytes tomlText
     parseOverlayBytes bs tomlText.Length label
 
-/// Read and parse a `.farscape.toml` overlay file from disk via `Composer.Hosting.HostPlatform.readFileBytes`.
+/// Purely decode and attach verified peer `.fbare` manifest bytes to a declared `[external_libraries]` entry
+/// without touching the filesystem (Zone-A pure path for in-memory compilation and unit tests).
+let attachExternalLibraryBareBytes (ov: FarscapeOverlay) (libName: string) (rawBytes: int array) (dataLen: int) : Result<FarscapeOverlay, string> =
+    let mutable found = -1
+    let mutable i = 0
+    while i < ov.ExternalLibraries.Length && found < 0 do
+        if ov.ExternalLibraries.[i].Name = libName then found <- i
+        i <- i + 1
+    if found < 0 then
+        Error $"CCS8425: External library '{libName}' is not declared under [external_libraries]"
+    else
+        match decodeExternalLibSymbolsFromBare rawBytes dataLen with
+        | Error e -> Error $"CCS8425: External library '{libName}' invalid .fbare manifest: {e}"
+        | Ok syms ->
+            let updated : ExternalLibrarySpec array = Array.zeroCreate ov.ExternalLibraries.Length
+            let mutable j = 0
+            while j < ov.ExternalLibraries.Length do
+                if j = found then
+                    updated.[j] <- { ov.ExternalLibraries.[j] with Symbols = syms }
+                else
+                    updated.[j] <- ov.ExternalLibraries.[j]
+                j <- j + 1
+            Ok { ov with ExternalLibraries = updated }
+
+/// Host-side (Zone-B) resolver: loads every peer `.fbare` manifest declared under `[external_libraries]`
+/// deterministically relative to the overlay file's directory (zero CWD ambiguity) and verifies each
+/// stream via pure `decodeExternalLibSymbolsFromBare`.
+let resolveOverlayExternalLibraries (overlayPath: string) (ov: FarscapeOverlay) : Result<FarscapeOverlay, string> =
+    if ov.ExternalLibraries.Length = 0 then Ok ov
+    else
+        let pathBs = fdStrToBytes overlayPath
+        let mutable lastSlash = -1
+        let mutable li = 0
+        while li < overlayPath.Length do
+            if pathBs.[li] = 47 then lastSlash <- li
+            li <- li + 1
+        let dirPrefix = if lastSlash >= 0 then fdSliceToStr pathBs 0 (lastSlash + 1) else ""
+        let resolved : ExternalLibrarySpec array = Array.zeroCreate ov.ExternalLibraries.Length
+        let mutable err = ""
+        let mutable i = 0
+        while i < ov.ExternalLibraries.Length && err.Length = 0 do
+            let el = ov.ExternalLibraries.[i]
+            let fullPath =
+                if strStartsWith el.ManifestPath "/" || dirPrefix.Length = 0 then el.ManifestPath
+                else String.concat2 dirPrefix el.ManifestPath
+            let rSt : int array = Array.zeroCreate 64
+            let raw = readFileBytes fullPath rSt
+            if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                err <- $"CCS8425: External library '{el.Name}' manifest not found or unreadable: '{fullPath}'"
+            else
+                match decodeExternalLibSymbolsFromBare raw rSt.[(stSlotIdx StateSlot.SrcLen)] with
+                | Error e ->
+                    err <- $"CCS8425: External library '{el.Name}' invalid .fbare manifest '{fullPath}': {e}"
+                | Ok syms ->
+                    resolved.[i] <- { el with Symbols = syms }
+            i <- i + 1
+        if err.Length > 0 then Error err
+        else Ok { ov with ExternalLibraries = resolved }
+
+/// Read and parse a `.farscape.toml` overlay file from disk via `Composer.Hosting.HostPlatform.readFileBytes`,
+/// then load and verify any declared `[external_libraries]` peer `.fbare` manifests.
 let parseOverlayFile (path: string) : Result<FarscapeOverlay, string> =
     let st : int array = Array.zeroCreate 64
     let raw = readFileBytes path st
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
         Error $"Overlay file not found or unreadable: '{path}'"
     else
-        parseOverlayBytes raw st.[(stSlotIdx StateSlot.SrcLen)] path
+        match parseOverlayBytes raw st.[(stSlotIdx StateSlot.SrcLen)] path with
+        | Error e -> Error e
+        | Ok ov -> resolveOverlayExternalLibraries path ov

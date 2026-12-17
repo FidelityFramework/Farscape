@@ -51,6 +51,7 @@ let makeSimpleOverlay (modName: string) (lib: string) (fns: string array) (handl
         Structs = structs
         Functions = fnOvs
         Hypotheses = Array.zeroCreate 0
+        ExternalLibraries = Array.zeroCreate 0
     }
 
 let makeEmptyFnOv (cName: string) (pOvs: ParamOverlay array) : FunctionOverlay =
@@ -770,6 +771,7 @@ let main (argv: string array) : int =
         Params = Array.zeroCreate 0; ParamCount = 0
         CompanionArgs = Array.zeroCreate 0; CompanionArgCount = 0
         Invalidators = Array.zeroCreate 0; InvalidatorCount = 0
+        ExternalReleases = Array.zeroCreate 0; ExternalReleaseCount = 0
     }
     checkTest st (expectErrContains (validateBoundaryStore badStore) "CCS8207") "Adversarial: validateBoundaryStore rejects misaligned struct with CCS8207"
 
@@ -2372,6 +2374,199 @@ let main (argv: string array) : int =
             | Error e -> checkTest st false $"kem_encap export failed: {e}"
             | Ok kg ->
                 checkTest st (strContains kg.ClefSource "let _present_ctlen : bool = (ctlen <> 0)" && strContains kg.ClefSource "let _present_sslen : bool = (sslen <> 0)" && strContains kg.ClefSource "let _isQueryOnly = (ct = 0 || ss = 0)" && strContains kg.ClefSource "if _wbOk && not _isQueryOnly && ss <> 0 && _wLen_ss > 0 then fsMarshalWriteOut ss _m_ss _wLen_ss") "ActiveMarshal: multi-output nullable WriteOnly emits _isQueryOnly writeback suppression and nullable scalar presence flags"
+
+        // 11. Farscape#245: Cross-library owned_return release targets (.fbare v3 + pure peer .fbare verification)
+        let peerCryptoHdr =
+            "typedef struct x509_st X509;\n" +
+            "void X509_free(X509 *a);\n" +
+            "unsigned long OpenSSL_version_num(void);\n"
+        let peerCryptoHdrB = fdStrToBytes peerCryptoHdr
+        let peerCryptoToml =
+            "[library]\nmodule = \"M.PeerCrypto\"\nname = \"crypto\"\nheaders = [\"crypto.h\"]\nfunctions = [\"X509_free\", \"OpenSSL_version_num\"]\n" +
+            "[handles]\nX509 = \"X509Handle\"\n"
+        let mutable peerBareBytes : int array = Array.zeroCreate 0
+        match parseOverlayString peerCryptoToml "peer_crypto" with
+        | Error e -> checkTest st false $"Farscape#245 peer crypto overlay parse failed: {e}"
+        | Ok pcOv ->
+            let pcDecls = scanCDeclarationsBytes peerCryptoHdrB peerCryptoHdr.Length (collectWantedFunctions pcOv)
+            match buildAndEmitExport pcOv pcDecls amCfg with
+            | Error e -> checkTest st false $"Farscape#245 peer crypto export failed: {e}"
+            | Ok pcGen ->
+                peerBareBytes <- pcGen.BareInterchangeBytes
+                match decodeExternalLibSymbolsFromBare peerBareBytes peerBareBytes.Length with
+                | Error e -> checkTest st false $"Farscape#245 peer .fbare decode failed: {e}"
+                | Ok syms ->
+                    checkTest st (syms.Length = 2 && syms.[0].CName = "X509_free" && syms.[0].ParamCount = 1 && syms.[0].Param0IsHandle && syms.[1].CName = "OpenSSL_version_num" && syms.[1].ParamCount = 0 && not syms.[1].Param0IsHandle) "Farscape#245: decodeExternalLibSymbolsFromBare decodes v3 peer manifest symbols and handle arity"
+                // Malformed peer .fbare negatives: truncated, trailing byte, bad format version
+                checkTest st (expectErrContains (decodeExternalLibSymbolsFromBare peerBareBytes (peerBareBytes.Length - 2)) "truncated") "Farscape#245 negative: decodeExternalLibSymbolsFromBare rejects truncated v3 manifest"
+                let withTrailing : int array = Array.zeroCreate (peerBareBytes.Length + 1)
+                let mutable ti = 0
+                while ti < peerBareBytes.Length do
+                    withTrailing.[ti] <- peerBareBytes.[ti]
+                    ti <- ti + 1
+                withTrailing.[peerBareBytes.Length] <- 0x55
+                checkTest st (expectErrContains (decodeExternalLibSymbolsFromBare withTrailing withTrailing.Length) "trailing bytes") "Farscape#245 negative: decodeExternalLibSymbolsFromBare rejects trailing bytes"
+                let badVerBytes : int array = Array.zeroCreate peerBareBytes.Length
+                let mutable bi = 0
+                while bi < peerBareBytes.Length do
+                    badVerBytes.[bi] <- peerBareBytes.[bi]
+                    bi <- bi + 1
+                if badVerBytes.Length >= 8 then badVerBytes.[4] <- 99
+                checkTest st (expectErrContains (decodeExternalLibSymbolsFromBare badVerBytes badVerBytes.Length) "unsupported peer .fbare format version") "Farscape#245 negative: decodeExternalLibSymbolsFromBare rejects unsupported format version"
+
+        let sslPeerHdr =
+            "typedef struct ssl_st SSL;\n" +
+            "typedef struct x509_st X509;\n" +
+            "X509 *SSL_get1_peer_certificate(const SSL *s);\n"
+        let sslPeerHdrB = fdStrToBytes sslPeerHdr
+
+        // Positive: pure in-memory attachExternalLibraryBareBytes + cross-library owned_return + v3 round-trip
+        let sslPeerToml =
+            "[library]\nmodule = \"M.SslPeer\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"libcrypto.fbare\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:X509_free\"\n"
+        match parseOverlayString sslPeerToml "ssl_peer_pos" with
+        | Error e -> checkTest st false $"Farscape#245 positive peer .fbare overlay parse failed: {e}"
+        | Ok spOvRaw ->
+            // Exact-reason negative: unloaded peer manifest (pure parse without attaching peer .fbare bytes)
+            let ulmDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions spOvRaw)
+            checkTest st (expectErrContains (buildAndEmitExport spOvRaw ulmDecls amCfg) "CCS8425: External library 'libcrypto' manifest not loaded or exports no symbols") "Farscape#245 negative: unloaded peer manifest rejected fail-closed with CCS8425"
+            match attachExternalLibraryBareBytes spOvRaw "libcrypto" peerBareBytes peerBareBytes.Length with
+            | Error e -> checkTest st false $"Farscape#245 attachExternalLibraryBareBytes failed: {e}"
+            | Ok spOv ->
+                let spDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions spOv)
+                match buildAndEmitExport spOv spDecls amCfg with
+                | Error e -> checkTest st false $"Farscape#245 positive peer .fbare export failed: {e}"
+                | Ok spGen ->
+                    let ex0 = spGen.Store.Externs.[0]
+                    let er0 = spGen.Store.ExternalReleases.[0]
+                    checkTest st (ex0.RetLifetimeTag = LIFE_OWNED_RETURN_EXT && ex0.RetOwnerOrReleaseExt = 0 && ex0.RetReleaseParamOrd = 0 && spGen.Store.ExternalReleaseCount = 1 && er0.Library = "libcrypto" && er0.CName = "X509_free" && er0.ParamCount = 1) "Farscape#245 positive: cross-library owned_return resolves peer .fbare and emits LIFE_OWNED_RETURN_EXT"
+                    match verifyBoundaryStoreBare spGen.BareInterchangeBytes spGen.Store with
+                    | Ok () -> checkTest st true "Farscape#245 positive: v3 .fbare with ExternalReleases round-trip verified"
+                    | Error e -> checkTest st false $"Farscape#245 positive: v3 .fbare round-trip failed: {e}"
+                    // Fault-injection negative: verifyBoundaryStoreBare catches ExternalReleases mismatch
+                    let mismatchedExtRels : BoundaryExternalRelease array = Array.create 1 { Library = "libcrypto"; CName = "X509_OTHER"; ParamCount = 1 }
+                    let mismatchedStore : BoundaryStore = { spGen.Store with ExternalReleases = mismatchedExtRels }
+                    checkTest st (expectErrContains (verifyBoundaryStoreBare spGen.BareInterchangeBytes mismatchedStore) "BAREWire external release entry mismatch") "Farscape#245 negative: verifyBoundaryStoreBare rejects ExternalReleases symbol mismatch"
+
+        // Exact-reason negative: inline [external_libraries] string array rejected (must be verified .fbare manifest path)
+        let sslInlineToml =
+            "[library]\nmodule = \"M.SslInline\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = [\"OpenSSL_version_num\"]\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:OpenSSL_version_num\"\n"
+        checkTest st (expectErrContains (parseOverlayString sslInlineToml "ssl_inline_reject") "Malformed TOML: [external_libraries].'libcrypto' must be a .fbare manifest path string") "Farscape#245 negative: inline [external_libraries] array rejected (verified .fbare path required)"
+
+        // Exact-reason negative: unknown external library
+        let sslUnknownLibToml =
+            "[library]\nmodule = \"M.SslBadLib\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"libcrypto.fbare\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"unknownlib:X509_free\"\n"
+        match parseOverlayString sslUnknownLibToml "ssl_unknown_lib" with
+        | Error e -> checkTest st false $"Farscape#245 unknown lib overlay parse failed: {e}"
+        | Ok ulOvRaw ->
+            match attachExternalLibraryBareBytes ulOvRaw "libcrypto" peerBareBytes peerBareBytes.Length with
+            | Error e -> checkTest st false $"Farscape#245 unknown lib attach failed: {e}"
+            | Ok ulOv ->
+                let ulDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions ulOv)
+                checkTest st (expectErrContains (buildAndEmitExport ulOv ulDecls amCfg) "CCS8425: Unknown external library 'unknownlib'") "Farscape#245 negative: unknown external library rejected with exact CCS8425 reason"
+
+        // Exact-reason negative: missing symbol in declared external library
+        let sslMissingSymToml =
+            "[library]\nmodule = \"M.SslBadSym\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"libcrypto.fbare\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:X509_NO_SUCH_FREE\"\n"
+        match parseOverlayString sslMissingSymToml "ssl_missing_sym" with
+        | Error e -> checkTest st false $"Farscape#245 missing sym overlay parse failed: {e}"
+        | Ok msOvRaw ->
+            match attachExternalLibraryBareBytes msOvRaw "libcrypto" peerBareBytes peerBareBytes.Length with
+            | Error e -> checkTest st false $"Farscape#245 missing sym attach failed: {e}"
+            | Ok msOv ->
+                let msDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions msOv)
+                checkTest st (expectErrContains (buildAndEmitExport msOv msDecls amCfg) "CCS8425: External release symbol 'X509_NO_SUCH_FREE' not found in external library 'libcrypto'") "Farscape#245 negative: missing external symbol rejected with exact CCS8425 reason"
+
+        // Exact-reason negative: zero-arg non-handle external symbol
+        let sslNonHandleSymToml =
+            "[library]\nmodule = \"M.SslNonHandle\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"libcrypto.fbare\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:OpenSSL_version_num\"\n"
+        match parseOverlayString sslNonHandleSymToml "ssl_nonhandle_sym" with
+        | Error e -> checkTest st false $"Farscape#245 non-handle sym overlay parse failed: {e}"
+        | Ok nhOvRaw ->
+            match attachExternalLibraryBareBytes nhOvRaw "libcrypto" peerBareBytes peerBareBytes.Length with
+            | Error e -> checkTest st false $"Farscape#245 non-handle sym attach failed: {e}"
+            | Ok nhOv ->
+                let nhDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions nhOv)
+                checkTest st (expectErrContains (buildAndEmitExport nhOv nhDecls amCfg) "CCS8425: External release symbol 'OpenSSL_version_num' in library 'libcrypto' must accept an opaque handle at parameter 0") "Farscape#245 negative: non-handle external release target rejected with exact CCS8425 reason"
+
+        // Exact-reason negative: malformed cross-library syntax
+        let sslMalformedToml =
+            "[library]\nmodule = \"M.SslMalformed\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:a:b\"\n"
+        match parseOverlayString sslMalformedToml "ssl_malformed_rel" with
+        | Error e -> checkTest st false $"Farscape#245 malformed overlay parse failed: {e}"
+        | Ok mfOv ->
+            let mfDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions mfOv)
+            checkTest st (expectErrContains (buildAndEmitExport mfOv mfDecls amCfg) "CCS8425: Malformed cross-library owned_return") "Farscape#245 negative: malformed multi-colon owned_return rejected with CCS8425"
+
+        // Exact-reason negative: conflicting owned_return and borrowed_from on same function
+        let sslConflictToml =
+            "[library]\nmodule = \"M.SslConflict\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"libcrypto.fbare\"\n" +
+            "[functions.SSL_get1_peer_certificate]\nowned_return = \"libcrypto:X509_free\"\nborrowed_from = \"s\"\n"
+        match parseOverlayString sslConflictToml "ssl_conflict_life" with
+        | Error e -> checkTest st false $"Farscape#245 conflict overlay parse failed: {e}"
+        | Ok cfOvRaw ->
+            match attachExternalLibraryBareBytes cfOvRaw "libcrypto" peerBareBytes peerBareBytes.Length with
+            | Error e -> checkTest st false $"Farscape#245 conflict attach failed: {e}"
+            | Ok cfOv ->
+                let cfDecls = scanCDeclarationsBytes sslPeerHdrB sslPeerHdr.Length (collectWantedFunctions cfOv)
+                checkTest st (expectErrContains (buildAndEmitExport cfOv cfDecls amCfg) "CCS8425: Function 'SSL_get1_peer_certificate' cannot declare both owned_return and borrowed_from") "Farscape#245 negative: conflicting owned_return + borrowed_from rejected with CCS8425"
+
+        // Exact-reason negative: Zone-B host resolver rejects unreadable peer .fbare manifest path
+        let sslMissingManifestToml =
+            "[library]\nmodule = \"M.SslMissingManifest\"\nname = \"ssl\"\nheaders = [\"ssl.h\"]\nfunctions = [\"SSL_get1_peer_certificate\"]\n" +
+            "[handles]\nSSL = \"SslHandle\"\nX509 = \"X509Handle\"\n" +
+            "[external_libraries]\nlibcrypto = \"definitely_missing_farscape_245.fbare\"\n"
+        match parseOverlayString sslMissingManifestToml "ssl_missing_manifest" with
+        | Error e -> checkTest st false $"Farscape#245 missing manifest pure parse should succeed before Zone-B resolution: {e}"
+        | Ok mmOv ->
+            checkTest st (expectErrContains (resolveOverlayExternalLibraries "/tmp/fake_dir/ssl.farscape.toml" mmOv) "CCS8425: External library 'libcrypto' manifest not found or unreadable: '/tmp/fake_dir/definitely_missing_farscape_245.fbare'") "Farscape#245 negative: Zone-B resolveOverlayExternalLibraries resolves relative to overlay dir and rejects missing .fbare"
+
+        // Exact-reason negative: direct validateBoundaryStore preserves intra-library CCS8425 AND enforces external release bounds + ordinal
+        let badIntraEx : BoundaryExtern array = Array.create 1 {
+            BindingNodeG = 0; Library = "ssl"; CName = "f"; ParamStart = 0; ParamCount = 0; ClefParamCount = 0
+            RetCarrierTag = CARRIER_OPAQUE_HANDLE; RetWidthOrAux = 0; RetExtentTag = EXTENT_SCALAR; RetExtentAux = -1
+            RetCompanionArgStart = 0; RetCompanionArgCount = 0; RetLifetimeTag = LIFE_OWNED_RETURN
+            RetOwnerOrReleaseExt = 9; RetReleaseParamOrd = 0; RetNullabilityTag = NULL_NULLABLE; RetHypothesisId = -1
+            InvalidatorStart = 0; InvalidatorCount = 0
+        }
+        let badIntraStore : BoundaryStore = {
+            Hypotheses = Array.zeroCreate 0; HypothesisCount = 0
+            Structs = Array.zeroCreate 0; StructCount = 0
+            Fields = Array.zeroCreate 0; FieldCount = 0
+            Callbacks = Array.zeroCreate 0; CallbackCount = 0
+            CbParamCarriers = Array.zeroCreate 0; CbParamAux = Array.zeroCreate 0; CbParamCount = 0
+            Externs = badIntraEx; ExternCount = 1
+            Params = Array.zeroCreate 0; ParamCount = 0
+            CompanionArgs = Array.zeroCreate 0; CompanionArgCount = 0
+            Invalidators = Array.zeroCreate 0; InvalidatorCount = 0
+            ExternalReleases = Array.zeroCreate 0; ExternalReleaseCount = 0
+        }
+        checkTest st (expectErrContains (validateBoundaryStore badIntraStore) "CCS8425: OwnedReturn release extern out of bounds") "Farscape#245 negative: intra-library LIFE_OWNED_RETURN CCS8425 validation preserved"
+        let badExtEx : BoundaryExtern array = Array.create 1 { badIntraEx.[0] with RetLifetimeTag = LIFE_OWNED_RETURN_EXT; RetOwnerOrReleaseExt = 0 }
+        let badExtStore : BoundaryStore = { badIntraStore with Externs = badExtEx }
+        checkTest st (expectErrContains (validateBoundaryStore badExtStore) "CCS8425: OwnedReturnExt external release index out of bounds") "Farscape#245 negative: LIFE_OWNED_RETURN_EXT out-of-bounds index rejected with CCS8425"
+        let okExtRels : BoundaryExternalRelease array = Array.create 1 { Library = "libcrypto"; CName = "X509_free"; ParamCount = 1 }
+        let badOrdEx : BoundaryExtern array = Array.create 1 { badIntraEx.[0] with RetLifetimeTag = LIFE_OWNED_RETURN_EXT; RetOwnerOrReleaseExt = 0; RetReleaseParamOrd = 1 }
+        let badOrdStore : BoundaryStore = { badIntraStore with Externs = badOrdEx; ExternalReleases = okExtRels; ExternalReleaseCount = 1 }
+        checkTest st (expectErrContains (validateBoundaryStore badOrdStore) "CCS8425: OwnedReturnExt release parameter ordinal out of bounds") "Farscape#245 negative: LIFE_OWNED_RETURN_EXT out-of-bounds parameter ordinal rejected with CCS8425"
 
     Console.writeln $"Farscape.C.Tests: passed={st.[0]}, failed={st.[1]}"
     if st.[1] = 0 then 0 else 1

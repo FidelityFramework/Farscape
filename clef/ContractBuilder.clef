@@ -37,6 +37,24 @@ let isIdentChar (b: int) : bool =
 let asciiLower (b: int) : int =
     if b >= 65 && b <= 90 then b + 32 else b
 
+let containsSubstrBytes (src: int array) (srcLen: int) (needle: string) : bool =
+    let nb = fdStrToBytes needle
+    let nl = nb.Length
+    if nl <= 0 then true
+    elif srcLen < nl then false
+    else
+        let lim = srcLen - nl
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            if src.[i] = nb.[0] then
+                let mutable k = 1
+                while k < nl && src.[i + k] = nb.[k] do
+                    k <- k + 1
+                if k = nl then found <- true
+            i <- i + 1
+        found
+
 let containsSubstrCaseInsensitive (src: int array) (srcLen: int) (needle: string) : bool =
     let nl = needle.Length
     if nl <= 0 || srcLen < nl then false
@@ -155,7 +173,7 @@ let lintClefSurface (clefSource: string) : Result<unit, string> =
 
     let mutable ti = 0
     while ti < badToks.Length && err.Length = 0 do
-        if strContains clefSource badToks.[ti] then
+        if containsSubstrBytes bs n badToks.[ti] then
             err <- $"FAR001: forbidden token '{badToks.[ti]}' found in generated .clef surface"
         ti <- ti + 1
 
@@ -1378,7 +1396,10 @@ let buildAndEmitWithConstants
                         fdEmitByte bodyBuf bodyPos 10
         fnIdx <- fnIdx + 1
 
-    // Pass 2: cross-extern resolution (CompanionFn, OwnedReturn, BorrowedFrom, InvalidatedBy)
+    // Pass 2: cross-extern resolution (CompanionFn, OwnedReturn, OwnedReturnExt, BorrowedFrom, InvalidatedBy)
+    let extRelCap = if bExtCount > 0 then bExtCount + 16 else 16
+    let bExtRels : BoundaryExternalRelease array = Array.create extRelCap { Library = ""; CName = ""; ParamCount = 0 }
+    let mutable bExtRelCount = 0
     let mutable ei = 0
     while ei < bExtCount && buildErr.Length = 0 do
         let ovIdx = extHasOv.[ei]
@@ -1421,16 +1442,79 @@ let buildAndEmitWithConstants
             let invStart = bInvCount
             let mutable invCnt = 0
 
+            if buildErr.Length = 0 && ov.OwnedReturnRelease.Length > 0 && ov.BorrowedFromOwner.Length > 0 then
+                buildErr <- $"CCS8425: Function '{ov.CName}' cannot declare both owned_return and borrowed_from"
+
             if buildErr.Length = 0 && ov.OwnedReturnRelease.Length > 0 then
-                let rid = findNameSlot bExtCName bExtClefName bExtCount ov.OwnedReturnRelease
-                if rid = -2 then
-                    buildErr <- $"Ambiguous extern reference '{ov.OwnedReturnRelease}' (multiple aliases share C symbol; reference by Clef name)"
-                elif rid < 0 then
-                    buildErr <- $"OwnedReturn release extern '{ov.OwnedReturnRelease}' not found"
+                let relSpec = ov.OwnedReturnRelease
+                let relBs = fdStrToBytes relSpec
+                let mutable colonIdx = -1
+                let mutable colonCnt = 0
+                let mutable ciS = 0
+                while ciS < relSpec.Length do
+                    if relBs.[ciS] = 58 then
+                        if colonIdx < 0 then colonIdx <- ciS
+                        colonCnt <- colonCnt + 1
+                    ciS <- ciS + 1
+                if colonCnt > 0 then
+                    if colonCnt <> 1 || colonIdx <= 0 || colonIdx >= relSpec.Length - 1 then
+                        buildErr <- $"CCS8425: Malformed cross-library owned_return '{relSpec}' (expected '<library>:<symbol>')"
+                    else
+                        let extLib = fdSliceToStr relBs 0 colonIdx
+                        let extSym = fdSliceToStr relBs (colonIdx + 1) (relSpec.Length - colonIdx - 1)
+                        if not (isValidExternalLibName extLib) || not (isValidExternalSymName extSym) then
+                            buildErr <- $"CCS8425: Malformed cross-library owned_return '{relSpec}' (invalid library or symbol identifier)"
+                        else
+                            let mutable libIdx = -1
+                            let mutable li = 0
+                            while li < overlay.ExternalLibraries.Length && libIdx < 0 do
+                                if overlay.ExternalLibraries.[li].Name = extLib then libIdx <- li
+                                li <- li + 1
+                            if libIdx < 0 then
+                                buildErr <- $"CCS8425: Unknown external library '{extLib}' referenced by owned_return '{relSpec}'"
+                            else
+                                let libSpec = overlay.ExternalLibraries.[libIdx]
+                                if libSpec.Symbols.Length = 0 then
+                                    buildErr <- $"CCS8425: External library '{extLib}' manifest not loaded or exports no symbols"
+                                else
+                                    let mutable symIdx = -1
+                                    let mutable si = 0
+                                    while si < libSpec.Symbols.Length && symIdx < 0 do
+                                        if libSpec.Symbols.[si].CName = extSym then symIdx <- si
+                                        si <- si + 1
+                                    if symIdx < 0 then
+                                        buildErr <- $"CCS8425: External release symbol '{extSym}' not found in external library '{extLib}'"
+                                    else
+                                        let targetSym = libSpec.Symbols.[symIdx]
+                                        if targetSym.ParamCount <= 0 || not targetSym.Param0IsHandle then
+                                            buildErr <- $"CCS8425: External release symbol '{extSym}' in library '{extLib}' must accept an opaque handle at parameter 0"
+                                        else
+                                            let mutable extRelIdx = -1
+                                            let mutable ri = 0
+                                            while ri < bExtRelCount && extRelIdx < 0 do
+                                                if bExtRels.[ri].Library = extLib && bExtRels.[ri].CName = extSym then extRelIdx <- ri
+                                                ri <- ri + 1
+                                            if extRelIdx < 0 then
+                                                if bExtRelCount < extRelCap then
+                                                    bExtRels.[bExtRelCount] <- { Library = extLib; CName = extSym; ParamCount = targetSym.ParamCount }
+                                                    extRelIdx <- bExtRelCount
+                                                    bExtRelCount <- bExtRelCount + 1
+                                                else
+                                                    buildErr <- "CCS8425: External release table capacity exceeded"
+                                            if buildErr.Length = 0 then
+                                                retLifeTag <- LIFE_OWNED_RETURN_EXT
+                                                retOwnerOrRel <- extRelIdx
+                                                retRelOrd <- 0
                 else
-                    retLifeTag <- LIFE_OWNED_RETURN
-                    retOwnerOrRel <- rid
-                    retRelOrd <- 0
+                    let rid = findNameSlot bExtCName bExtClefName bExtCount relSpec
+                    if rid = -2 then
+                        buildErr <- $"Ambiguous extern reference '{relSpec}' (multiple aliases share C symbol; reference by Clef name)"
+                    elif rid < 0 then
+                        buildErr <- $"OwnedReturn release extern '{relSpec}' not found"
+                    else
+                        retLifeTag <- LIFE_OWNED_RETURN
+                        retOwnerOrRel <- rid
+                        retRelOrd <- 0
 
             if buildErr.Length = 0 && ov.BorrowedFromOwner.Length > 0 then
                 let ownerNm = ov.BorrowedFromOwner
@@ -1496,6 +1580,8 @@ let buildAndEmitWithConstants
             CompanionArgCount = bCompArgCount
             Invalidators = bInvs
             InvalidatorCount = bInvCount
+            ExternalReleases = bExtRels
+            ExternalReleaseCount = bExtRelCount
         }
         // Validate BoundaryStore (Rocq-aligned well-formedness & struct layout checks)
         match validateBoundaryStore store with

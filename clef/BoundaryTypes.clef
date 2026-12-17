@@ -16,7 +16,7 @@ open BAREWire.Codec
 
 // BAREWire binary interchange magic ("FPHG" LE = 0x47485046) & format version
 let literal BOUNDARY_MAGIC_U32 = 0x47485046
-let literal BOUNDARY_FORMAT_VERSION = 2
+let literal BOUNDARY_FORMAT_VERSION = 3
 
 // 1. Canonical ABI Width Tags (FarscapeBoundary.v `abi_width_tag`)
 let literal WIDTH_W8  = 0
@@ -106,12 +106,13 @@ let literal EXTENT_COUNTED_BY_PARAM = 2
 let literal EXTENT_COMPANION_FN     = 3
 
 // 6. Canonical LifetimeScope Tags (FarscapeBoundary.v `lifetime_tag`)
-let literal LIFE_UNDECLARED     = 0
-let literal LIFE_DURING_CALL    = 1
-let literal LIFE_OWNED_RETURN   = 2
-let literal LIFE_BORROWED_FROM  = 3
-let literal LIFE_RETAINED_UNTIL = 4
-let literal LIFE_PROCESS_EXIT   = 5
+let literal LIFE_UNDECLARED       = 0
+let literal LIFE_DURING_CALL      = 1
+let literal LIFE_OWNED_RETURN     = 2
+let literal LIFE_BORROWED_FROM    = 3
+let literal LIFE_RETAINED_UNTIL   = 4
+let literal LIFE_PROCESS_EXIT     = 5
+let literal LIFE_OWNED_RETURN_EXT = 6
 
 // 7. Canonical Nullability Tags (FarscapeBoundary.v `nullability_tag`)
 let literal NULL_NON_NULL = 0
@@ -245,6 +246,51 @@ type BoundaryEdgeTarget = {
     ParamOrd: int
 }
 
+type BoundaryExternalRelease = {
+    Library: string
+    CName: string
+    ParamCount: int
+}
+
+type ExternalLibSymbol = {
+    CName: string
+    ParamCount: int
+    Param0IsHandle: bool
+}
+
+let isValidExternalLibName (s: string) : bool =
+    let bs = String.toBytes s
+    let n = bs.Length
+    if n <= 0 || n > 128 then false
+    else
+        let first = bs.[0] &&& 255
+        let firstOk = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || (first >= 48 && first <= 57) || first = 95
+        let mutable ok = firstOk
+        let mutable i = 1
+        while i < n && ok do
+            let c = bs.[i] &&& 255
+            let alnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            let punct = c = 95 || c = 45 || c = 46 || c = 43
+            if not (alnum || punct) then ok <- false
+            i <- i + 1
+        ok
+
+let isValidExternalSymName (s: string) : bool =
+    let bs = String.toBytes s
+    let n = bs.Length
+    if n <= 0 || n > 256 then false
+    else
+        let first = bs.[0] &&& 255
+        let firstOk = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first = 95
+        let mutable ok = firstOk
+        let mutable i = 1
+        while i < n && ok do
+            let c = bs.[i] &&& 255
+            let okCh = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95
+            if not okCh then ok <- false
+            i <- i + 1
+        ok
+
 type BoundaryExtern = {
     BindingNodeG: int
     Library: string
@@ -287,6 +333,8 @@ type BoundaryStore = {
     CompanionArgCount: int
     Invalidators: BoundaryEdgeTarget array
     InvalidatorCount: int
+    ExternalReleases: BoundaryExternalRelease array
+    ExternalReleaseCount: int
 }
 
 // =========================================================================
@@ -354,6 +402,27 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
                 pi <- pi + 1
         ci <- ci + 1
 
+    // 2b. Validate external release targets (`FarscapeBoundary.check_external_release_wf`)
+    if err.Length = 0 && (store.ExternalReleaseCount < 0 || store.ExternalReleaseCount > store.ExternalReleases.Length) then
+        err <- "CCS8425: invalid ExternalReleaseCount"
+    let mutable eri = 0
+    while eri < store.ExternalReleaseCount && err.Length = 0 do
+        let er = store.ExternalReleases.[eri]
+        if not (isValidExternalLibName er.Library) then
+            err <- "CCS8425: invalid external release library name"
+        elif not (isValidExternalSymName er.CName) then
+            err <- "CCS8425: invalid external release symbol name"
+        elif er.ParamCount <= 0 then
+            err <- "CCS8425: external release target must accept at least one parameter"
+        else
+            let mutable erj = 0
+            while erj < eri && err.Length = 0 do
+                let prev = store.ExternalReleases.[erj]
+                if prev.Library = er.Library && prev.CName = er.CName then
+                    err <- "CCS8425: duplicate external release target"
+                erj <- erj + 1
+        eri <- eri + 1
+
     // 3. Validate extern declarations (`FarscapeBoundary.check_extern_wf`)
     let mutable ei = 0
     while ei < store.ExternCount && err.Length = 0 do
@@ -393,6 +462,13 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
                     let relEx = store.Externs.[ex.RetOwnerOrReleaseExt]
                     if ex.RetReleaseParamOrd < 0 || ex.RetReleaseParamOrd >= relEx.ParamCount then
                         err <- "CCS8425: OwnedReturn release parameter ordinal out of bounds"
+            if err.Length = 0 && ex.RetLifetimeTag = LIFE_OWNED_RETURN_EXT then
+                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= store.ExternalReleaseCount then
+                    err <- "CCS8425: OwnedReturnExt external release index out of bounds"
+                else
+                    let relExt = store.ExternalReleases.[ex.RetOwnerOrReleaseExt]
+                    if ex.RetReleaseParamOrd < 0 || ex.RetReleaseParamOrd >= relExt.ParamCount then
+                        err <- "CCS8425: OwnedReturnExt release parameter ordinal out of bounds"
             if err.Length = 0 && ex.RetLifetimeTag = LIFE_BORROWED_FROM then
                 if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= ex.ParamCount then
                     err <- "CCS8425: BorrowedFrom owner parameter ordinal out of bounds"
@@ -421,7 +497,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
 
 /// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =
-    let cap = 4096 + store.HypothesisCount * 256 + store.StructCount * 256 + store.FieldCount * 128 + store.CallbackCount * 128 + store.ExternCount * 512 + store.ParamCount * 128
+    let cap = 4096 + store.HypothesisCount * 256 + store.StructCount * 256 + store.FieldCount * 128 + store.CallbackCount * 128 + store.ExternCount * 512 + store.ParamCount * 128 + store.ExternalReleaseCount * 160
     let buf : int array = Array.zeroCreate cap
     let mutable off = 0
     // 1. Header: magic + version
@@ -519,6 +595,15 @@ let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =
             off <- writeUInt buf off inv.ParamOrd
             ii <- ii + 1
         ei <- ei + 1
+    // 6. Cross-library external release targets (format v3)
+    off <- writeUInt buf off store.ExternalReleaseCount
+    let mutable eri = 0
+    while eri < store.ExternalReleaseCount && isOk off do
+        let er = store.ExternalReleases.[eri]
+        off <- writeString buf off er.Library
+        off <- writeString buf off er.CName
+        off <- writeUInt buf off er.ParamCount
+        eri <- eri + 1
     match finishEncode buf off with
     | Ok bytes -> Ok bytes
     | Error _ -> Error "BAREWire buffer overflow while encoding BoundaryStore"
@@ -670,9 +755,180 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
                 err <- "BAREWire invalidator mismatch"
             ii <- ii + 1
         ei <- ei + 1
+    // External release targets (format v3)
+    let (erc, o7) = if err.Length = 0 then readUInt bytes off else (0, -1)
+    off <- o7
+    if err.Length = 0 && (isFault off || erc <> store.ExternalReleaseCount) then
+        err <- "BAREWire external release count mismatch"
+    let mutable eri = 0
+    while eri < store.ExternalReleaseCount && err.Length = 0 do
+        let (erLib, r1) = readString bytes off
+        let (erSym, r2) = readString bytes r1
+        let (erPc, r3) = readUInt bytes r2
+        off <- r3
+        let er = store.ExternalReleases.[eri]
+        if isFault off || erLib <> er.Library || erSym <> er.CName || erPc <> er.ParamCount then
+            err <- "BAREWire external release entry mismatch"
+        eri <- eri + 1
 
     if err.Length > 0 then Error err
     else
         match requireExact bytes off with
         | Ok _ -> Ok ()
         | Error _ -> Error "BAREWire interchange stream truncated or has trailing bytes"
+
+/// Decode exported symbol signatures from a peer `.fbare` manifest (format v2 or v3) so
+/// cross-library `owned_return = "<lib>:<sym>"` contracts can be verified strictly against
+/// the target library's actual exported symbols and handle arity.
+let decodeExternalLibSymbolsFromBare (rawBytes: int array) (dataLen: int) : Result<ExternalLibSymbol array, string> =
+    if dataLen < 8 || dataLen > rawBytes.Length then
+        Error "truncated peer .fbare manifest"
+    else
+        let bytes : int array =
+            if rawBytes.Length = dataLen then rawBytes
+            else
+                let sliced : int array = Array.zeroCreate dataLen
+                let mutable k = 0
+                while k < dataLen do
+                    sliced.[k] <- rawBytes.[k]
+                    k <- k + 1
+                sliced
+        let mutable off = 0
+        let mutable err = ""
+        let (magic, o1) = readU32 bytes off
+        off <- o1
+        if isFault off || magic <> BOUNDARY_MAGIC_U32 then
+            err <- "peer .fbare magic mismatch"
+        let (ver, o2) = if err.Length = 0 then readU32 bytes off else (0, -1)
+        off <- o2
+        if err.Length = 0 && (isFault off || (ver <> 2 && ver <> BOUNDARY_FORMAT_VERSION)) then
+            err <- "unsupported peer .fbare format version (expected 2 or 3)"
+        // Skip hypotheses
+        let (hc, o3) = if err.Length = 0 then readUInt bytes off else (0, -1)
+        off <- o3
+        let mutable hi = 0
+        while err.Length = 0 && not (isFault off) && hi < hc do
+            let (_, oa) = readString bytes off
+            let (_, ob) = readString bytes oa
+            let (_, oc) = readString bytes ob
+            off <- oc
+            hi <- hi + 1
+        // Skip structs
+        let (sc, o4) = if err.Length = 0 && not (isFault off) then readUInt bytes off else (0, -1)
+        off <- o4
+        let mutable si = 0
+        while err.Length = 0 && not (isFault off) && si < sc do
+            let (_, oa) = readString bytes off
+            let (_, ob) = readUInt bytes oa
+            let (_, oc) = readUInt bytes ob
+            let (_, od) = readBool bytes oc
+            let (_, oe) = readBool bytes od
+            let (fc, of1) = readUInt bytes oe
+            off <- of1
+            let mutable fi = 0
+            while not (isFault off) && fi < fc do
+                let (_, f1) = readString bytes off
+                let (_, f2) = readUInt bytes f1
+                let (_, f3) = readUInt bytes f2
+                let (_, f4) = readUInt bytes f3
+                let (_, f5) = readU8 bytes f4
+                let (_, f6) = readInt bytes f5
+                let (_, f7) = readU8 bytes f6
+                off <- f7
+                fi <- fi + 1
+            si <- si + 1
+        // Skip callbacks
+        let (cbc, o5) = if err.Length = 0 && not (isFault off) then readUInt bytes off else (0, -1)
+        off <- o5
+        let mutable ci = 0
+        while err.Length = 0 && not (isFault off) && ci < cbc do
+            let (pc, c1) = readUInt bytes off
+            off <- c1
+            let mutable pi = 0
+            while not (isFault off) && pi < pc do
+                let (_, p1) = readU8 bytes off
+                let (_, p2) = readInt bytes p1
+                off <- p2
+                pi <- pi + 1
+            let (_, r1) = readU8 bytes off
+            let (_, r2) = readInt bytes r1
+            off <- r2
+            ci <- ci + 1
+        // Read externs
+        let (ec, o6) = if err.Length = 0 && not (isFault off) then readUInt bytes off else (0, -1)
+        off <- o6
+        if err.Length = 0 && (isFault off || ec < 0 || ec > 65536) then
+            err <- "invalid or truncated peer .fbare extern count"
+        let outSyms : ExternalLibSymbol array = Array.create (if err.Length = 0 && ec > 0 then ec else 0) { CName = ""; ParamCount = 0; Param0IsHandle = false }
+        let mutable ei = 0
+        while err.Length = 0 && not (isFault off) && ei < ec do
+            let (_, e1) = readInt bytes off
+            let (_, e2) = readString bytes e1
+            let (cnm, e3) = readString bytes e2
+            let (_, e4) = readUInt bytes e3
+            let (pcnt, e5) = readUInt bytes e4
+            off <- e5
+            let mutable p0Handle = false
+            let mutable pi = 0
+            while not (isFault off) && pi < pcnt do
+                let (ct, p1) = readU8 bytes off
+                let (_, p2) = readInt bytes p1
+                let (_, p3) = readU8 bytes p2
+                let (_, p4) = readU8 bytes p3
+                let (_, p5) = readU8 bytes p4
+                let (_, p6) = readInt bytes p5
+                let (_, p7) = readU8 bytes p6
+                let (_, p8) = readInt bytes p7
+                let (_, p9) = readInt bytes p8
+                let (_, p10) = readInt bytes p9
+                off <- p10
+                if pi = 0 && isHandleCarrier ct then p0Handle <- true
+                pi <- pi + 1
+            let (_, r1) = readU8 bytes off
+            let (_, r2) = readInt bytes r1
+            let (_, r3) = readU8 bytes r2
+            let (_, r4) = readInt bytes r3
+            let (cac, r5) = readUInt bytes r4
+            off <- r5
+            let mutable ai = 0
+            while not (isFault off) && ai < cac do
+                let (_, caNext) = readUInt bytes off
+                off <- caNext
+                ai <- ai + 1
+            let (_, l1) = readU8 bytes off
+            let (_, l2) = readInt bytes l1
+            let (_, l3) = readInt bytes l2
+            let (_, l4) = readU8 bytes l3
+            let (_, l5) = readInt bytes l4
+            let (invc, l6) = readUInt bytes l5
+            off <- l6
+            let mutable ii = 0
+            while not (isFault off) && ii < invc do
+                let (_, i1) = readUInt bytes off
+                let (_, i2) = readUInt bytes i1
+                off <- i2
+                ii <- ii + 1
+            if isFault off then
+                err <- "truncated peer .fbare extern entry"
+            else
+                outSyms.[ei] <- { CName = cnm; ParamCount = pcnt; Param0IsHandle = p0Handle }
+            ei <- ei + 1
+        // Skip v3 ExternalReleases section if present
+        if err.Length = 0 && ver = BOUNDARY_FORMAT_VERSION then
+            let (erc, o7) = readUInt bytes off
+            off <- o7
+            if isFault off || erc < 0 || erc > 65536 then
+                err <- "invalid peer .fbare external release count"
+            let mutable eri = 0
+            while err.Length = 0 && not (isFault off) && eri < erc do
+                let (_, r1) = readString bytes off
+                let (_, r2) = readString bytes r1
+                let (_, r3) = readUInt bytes r2
+                off <- r3
+                eri <- eri + 1
+        if err.Length > 0 then Error err
+        elif isFault off then Error "truncated peer .fbare manifest"
+        else
+            match requireExact bytes off with
+            | Ok _ -> Ok outSyms
+            | Error _ -> Error "peer .fbare manifest has trailing bytes"

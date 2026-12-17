@@ -1156,15 +1156,21 @@ let buildAndEmitExport
                             match lintClefSurface clefSrc with
                             | Error e -> Error e
                             | Ok () ->
-                                match encodeBoundaryStoreBare store with
-                                | Error e -> Error e
-                                | Ok bareBytes ->
-                                    Ok {
-                                        ClefSource = clefSrc
-                                        Store = store
-                                        BareInterchangeBytes = bareBytes
-                                        ElfVersionScript = fdSliceToStr verBuf 0 verPos.[0]
-                                        PeDefFile = fdSliceToStr defBuf 0 defPos.[0]
-                                        MachoSymbolList = fdSliceToStr machoBuf 0 machoPos.[0]
-                                        FunctionCount = store.ExternCount
-                                    }
+                                match validateBoundaryStore store with
+                                | Error e -> Error $"Export BoundaryStore validation failed: {e}"
+                                | Ok () ->
+                                    match encodeBoundaryStoreBare store with
+                                    | Error e -> Error e
+                                    | Ok bareBytes ->
+                                        match verifyBoundaryStoreBare bareBytes store with
+                                        | Error e -> Error $"Export BAREWire verification failed: {e}"
+                                        | Ok () ->
+                                            Ok {
+                                                ClefSource = clefSrc
+                                                Store = store
+                                                BareInterchangeBytes = bareBytes
+                                                ElfVersionScript = fdSliceToStr verBuf 0 verPos.[0]
+                                                PeDefFile = fdSliceToStr defBuf 0 defPos.[0]
+                                                MachoSymbolList = fdSliceToStr machoBuf 0 machoPos.[0]
+                                                FunctionCount = store.ExternCount
+                                            }
