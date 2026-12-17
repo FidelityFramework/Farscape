@@ -7,6 +7,7 @@ open Farscape.BoundaryTypes
 open Farscape.Overlay
 open Farscape.HeaderIngest
 open Farscape.ContractBuilder
+open Farscape.ExportProjection
 open Farscape.OpenApi.Types
 open Farscape.OpenApi.Ingest
 open Farscape.OpenApi.Overlay
@@ -182,11 +183,145 @@ let runOpenApiDiff (argv: string array) : int =
                         Console.writeln (oaDiffOpcats oldV newV)
                         0
 
+let runCExport (argv: string array) : int =
+    if argv.Length < 3 then
+        Console.ewriteln "Usage: Farscape export <overlay.farscape.toml> --out <Exports.clef> --bare-out <lib.fbare> --impl-module <Mod> [--marshal-module <MarshalMod>] [--ver-out <lib.ver>] [--def-out <lib.def>] [--macho-out <lib.exports>] [--symver <VER>] [--dll-name <name.dll>] [--fn-prefix <prefix>] [--header <Header.h>]"
+        1
+    else
+        let overlayPath = argv.[1]
+        let mutable outPath = ""
+        let mutable bareOutPath = ""
+        let mutable verOutPath = ""
+        let mutable defOutPath = ""
+        let mutable machoOutPath = ""
+        let mutable implMod = ""
+        let mutable marshalMod = ""
+        let mutable symVer = ""
+        let mutable dllName = ""
+        let mutable fnPrefix = "impl_"
+        let mutable headerPath = ""
+        let mutable argErr = ""
+        let hasOptVal (idx: int) : bool =
+            idx + 1 < argv.Length && argv.[idx + 1].Length > 0 && not (strStartsWith argv.[idx + 1] "-")
+        let mutable i = 2
+        while i < argv.Length && argErr.Length = 0 do
+            let flag = argv.[i]
+            if flag = "--out" || flag = "-o" then
+                if hasOptVal i then outPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--bare-out" then
+                if hasOptVal i then bareOutPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--ver-out" then
+                if hasOptVal i then verOutPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--def-out" then
+                if hasOptVal i then defOutPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--macho-out" then
+                if hasOptVal i then machoOutPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--impl-module" then
+                if hasOptVal i then implMod <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--marshal-module" then
+                if hasOptVal i then marshalMod <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--symver" then
+                if hasOptVal i then symVer <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--dll-name" then
+                if hasOptVal i then dllName <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--fn-prefix" then
+                if hasOptVal i then fnPrefix <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            elif flag = "--header" then
+                if hasOptVal i then headerPath <- argv.[i + 1]; i <- i + 2
+                else argErr <- $"Missing or invalid value for '{flag}'"
+            else
+                argErr <- $"Unknown export argument '{flag}'"
+        if argErr.Length > 0 then
+            Console.ewriteln $"Farscape export argument error: {argErr}"
+            1
+        elif outPath.Length = 0 || bareOutPath.Length = 0 || implMod.Length = 0 then
+            Console.ewriteln "Farscape export requires --out <Exports.clef>, --bare-out <lib.fbare>, and --impl-module <Mod>"
+            1
+        else
+            match parseOverlayFile overlayPath with
+            | Error e ->
+                Console.ewriteln $"Overlay error: {e}"
+                1
+            | Ok ov ->
+                let declsRes : Result<CFunctionDecl array, string> =
+                    if headerPath.Length > 0 then
+                        let hSt : int array = Array.zeroCreate 64
+                        let hBytes = readFileBytes headerPath hSt
+                        if hSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                            Error $"Header file not found or unreadable: '{headerPath}'"
+                        else
+                            let wanted = collectWantedFunctions ov
+                            Ok (scanCDeclarationsBytes hBytes hSt.[(stSlotIdx StateSlot.SrcLen)] wanted)
+                    else
+                        ingestFunctionsLive ov
+                match declsRes with
+                | Error e ->
+                    Console.ewriteln $"Header ingest error: {e}"
+                    1
+                | Ok cDecls ->
+                    let cfg : ExportConfig = {
+                        ImplModule = implMod
+                        MarshalModule = marshalMod
+                        FnPrefix = fnPrefix
+                        SymbolVersion = symVer
+                        DllName = dllName
+                    }
+                    match buildAndEmitExport ov cDecls cfg with
+                    | Error e ->
+                        Console.ewriteln $"Export projection error: {e}"
+                        1
+                    | Ok gen ->
+                        ensureParentDir outPath
+                        let outBytes = fdStrToBytes gen.ClefSource
+                        if writeFileBytes outPath outBytes gen.ClefSource.Length <> 0 then
+                            Console.ewriteln $"Failed to write export .clef: '{outPath}'"
+                            1
+                        else
+                            ensureParentDir bareOutPath
+                            if writeFileBytes bareOutPath gen.BareInterchangeBytes gen.BareInterchangeBytes.Length <> 0 then
+                                Console.ewriteln $"Failed to write export .fbare: '{bareOutPath}'"
+                                1
+                            else
+                                let mutable ok = true
+                                if verOutPath.Length > 0 then
+                                    ensureParentDir verOutPath
+                                    let vb = fdStrToBytes gen.ElfVersionScript
+                                    if writeFileBytes verOutPath vb gen.ElfVersionScript.Length <> 0 then
+                                        Console.ewriteln $"Failed to write .ver script: '{verOutPath}'"
+                                        ok <- false
+                                if ok && defOutPath.Length > 0 then
+                                    ensureParentDir defOutPath
+                                    let db = fdStrToBytes gen.PeDefFile
+                                    if writeFileBytes defOutPath db gen.PeDefFile.Length <> 0 then
+                                        Console.ewriteln $"Failed to write .def file: '{defOutPath}'"
+                                        ok <- false
+                                if ok && machoOutPath.Length > 0 then
+                                    ensureParentDir machoOutPath
+                                    let mb = fdStrToBytes gen.MachoSymbolList
+                                    if writeFileBytes machoOutPath mb gen.MachoSymbolList.Length <> 0 then
+                                        Console.ewriteln $"Failed to write Mach-O symbol list: '{machoOutPath}'"
+                                        ok <- false
+                                if not ok then 1
+                                else
+                                    Console.writeln $"Farscape export OK: {overlayPath} -> {outPath} ({gen.FunctionCount} C exports, {gen.BareInterchangeBytes.Length} BARE interchange bytes, lint=PASS)"
+                                    0
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length >= 1 && (argv.[0] = "--help" || argv.[0] = "-h") then
         Console.writeln "Usage:"
         Console.writeln "  Farscape generate <overlay.farscape.toml> --out <Output.clef> [--bare-out <Output.fbare>] [--header <Header.h>]"
+        Console.writeln "  Farscape export <overlay.farscape.toml> --out <Exports.clef> --bare-out <lib.fbare> --impl-module <Mod> [--marshal-module <MarshalMod>] [--ver-out <lib.ver>] [--def-out <lib.def>] [--macho-out <lib.exports>] [--symver <VER>] [--dll-name <name.dll>] [--header <Header.h>]"
         Console.writeln "  Farscape openapi generate <manifest.openapi.farscape.toml> [--spec <override.json>] --cat-out <name.opcat> --ops-out <Name.Ops.clef> --report-out <name.opcat.report.json>"
         Console.writeln "  Farscape openapi diff <old.opcat> <new.opcat>"
         0
@@ -199,6 +334,8 @@ let main (argv: string array) : int =
         else
             Console.ewriteln $"Unknown openapi subcommand: '{argv.[1]}' (expected 'generate' or 'diff')"
             1
+    elif argv.Length >= 2 && argv.[0] = "export" then
+        runCExport argv
     elif argv.Length < 3 || argv.[0] <> "generate" then
         Console.ewriteln "Usage: Farscape generate <overlay.farscape.toml> --out <Output.clef> | Farscape openapi generate <manifest.openapi.farscape.toml> ..."
         1

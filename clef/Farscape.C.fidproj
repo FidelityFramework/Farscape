@@ -28,5 +28,6 @@ sources = [
     "BoundaryTypes.clef",
     "Overlay.clef",
     "HeaderIngest.clef",
-    "ContractBuilder.clef"
+    "ContractBuilder.clef",
+    "ExportProjection.clef"
 ]

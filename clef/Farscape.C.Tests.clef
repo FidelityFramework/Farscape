@@ -8,6 +8,7 @@ open Farscape.BoundaryTypes
 open Farscape.Overlay
 open Farscape.HeaderIngest
 open Farscape.ContractBuilder
+open Farscape.ExportProjection
 
 // =========================================================================
 // Pure-NTU Clef Comprehensive Red-to-Green & Adversarial Test Suite
@@ -68,6 +69,13 @@ let makeEmptyFnOv (cName: string) (pOvs: ParamOverlay array) : FunctionOverlay =
         CompanionArgs = Array.zeroCreate 0
         InvalidatedBy = Array.zeroCreate 0
         DuringCall = false
+        HasErrorReturn = false
+        ErrorReturn = 0
+        HasErrLib = false
+        ErrLib = 0
+        ReturnOutParam = ""
+        ReturnCStr = ""
+        ZoneBMemoryPrimitive = false
         FixedSlots = Array.zeroCreate 0
         Params = pOvs
     }
@@ -80,6 +88,27 @@ let makeEmptyParamOv (pName: string) : ParamOverlay =
         CountedBy = ""
         MinLength = -1
         RequireEqConst = ""
+        HasRequireEqInt = false
+        RequireEqInt = 0
+        HasMaxBytes = false
+        MaxBytes = 0
+        HasSlackBytes = false
+        SlackBytes = 0
+        HasWriteCount = false
+        WriteCount = ""
+        MarshalRaw = false
+        NegativeLenIsCStr = false
+        AllowNullWithLen = false
+        LengthFn = ""
+        LengthArgs = Array.zeroCreate 0
+        CodecCheck = ""
+        PassHandle = false
+        CodecIn = ""
+        CodecArgs = Array.zeroCreate 0
+        CodecOut = ""
+        CodecZeroize = ""
+        CodecCursorIn = ""
+        CodecCursorOut = false
         NullTerminated = false
         Nullable = false
         CallbackSpec = ""
@@ -1357,6 +1386,914 @@ let main (argv: string array) : int =
     | Error e -> checkTest st false $"Dup clef_name overlay parse failed: {e}"
     | Ok dcnOv ->
         checkTest st (expectErrContains (buildAndEmit dcnOv scannedDecls (Array.zeroCreate 0)) "Duplicate emitted Clef function name") "Adversarial: duplicate emitted Clef function name via c_symbol alias rejected fail-closed"
+
+    // -----------------------------------------------------------------------
+    // 7. Export Thin-Shim Projection (`SAFESSL-ADL-02`): positive + negative controls
+    // -----------------------------------------------------------------------
+    let expHeader =
+        "typedef struct evp_md_ctx_st EVP_MD_CTX;\n" +
+        "EVP_MD_CTX *EVP_MD_CTX_new(void);\n" +
+        "void EVP_MD_CTX_free(EVP_MD_CTX *ctx);\n" +
+        "int RAND_bytes(unsigned char *buf, int num);\n" +
+        "const char *OpenSSL_version(int t);\n" +
+        "int varargs_fn(int a, ...);\n"
+    let expHdrBytes = fdStrToBytes expHeader
+    let expOvToml =
+        "[library]\n" +
+        "module = \"SafeSSL.Test.Exports\"\n" +
+        "name = \"crypto\"\n" +
+        "headers = [\"evp.h\"]\n" +
+        "functions = [\"EVP_MD_CTX_new\", \"EVP_MD_CTX_free\", \"RAND_bytes\", \"OpenSSL_version\"]\n" +
+        "[handles]\n" +
+        "EVP_MD_CTX = \"EvpMdCtx\"\n" +
+        "[functions.EVP_MD_CTX_new]\n" +
+        "owned_return = \"EVP_MD_CTX_free\"\n" +
+        "[functions.RAND_bytes.params.buf]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "counted_by = \"num\"\n" +
+        "[functions.OpenSSL_version]\n" +
+        "ret_null_terminated = true\n"
+    match parseOverlayString expOvToml "export_pos" with
+    | Error e -> checkTest st false $"Export positive overlay parse failed: {e}"
+    | Ok expOv ->
+        let wantedExp = collectWantedFunctions expOv
+        let expDecls = scanCDeclarationsBytes expHdrBytes expHeader.Length wantedExp
+        let cfg : ExportConfig = {
+            ImplModule = "SafeSSL.CAbi.LibCryptoCore"
+            MarshalModule = ""
+            FnPrefix = "impl_"
+            SymbolVersion = "OPENSSL_3.0.0"
+            DllName = "libcrypto-3-x64.dll"
+        }
+        match buildAndEmitExport expOv expDecls cfg with
+        | Error e -> checkTest st false $"Export positive projection failed: {e}"
+        | Ok egen ->
+            checkTest st (egen.FunctionCount = 4) "ExportProjection: exact 4 exported C symbols"
+            checkTest st (strContains egen.ClefSource "let EVP_MD_CTX_new () : int =") "ExportProjection: 0-arg C void signature projects to () : int"
+            checkTest st (strContains egen.ClefSource "let EVP_MD_CTX_free ([<Abi(Uint64)>] ctx: int) : unit =") "ExportProjection: void return projects to : unit"
+            checkTest st (strContains egen.ClefSource "let RAND_bytes ([<Abi(Uint64)>] buf: int) ([<Abi(Sint32)>] num: int) : int =") "ExportProjection: pointer+Sint32 ABI attributes exact"
+            checkTest st (strContains egen.ElfVersionScript "OPENSSL_3.0.0" && strContains egen.ElfVersionScript "RAND_bytes;" && strContains egen.ElfVersionScript "local:") "ExportProjection: ELF version script valid"
+            checkTest st (strContains egen.PeDefFile "LIBRARY libcrypto-3-x64.dll" && strContains egen.PeDefFile "EVP_MD_CTX_new") "ExportProjection: PE .def file valid"
+            checkTest st (strContains egen.MachoSymbolList "_OpenSSL_version") "ExportProjection: Mach-O symbol list valid"
+            match verifyBoundaryStoreBare egen.BareInterchangeBytes egen.Store with
+            | Ok () -> checkTest st true "ExportProjection: BAREWire .fbare round-trip verified"
+            | Error e -> checkTest st false $"ExportProjection: .fbare verify failed: {e}"
+        // Negative 1: empty ImplModule rejected
+        let badCfg = { cfg with ImplModule = "" }
+        checkTest st (expectErrContains (buildAndEmitExport expOv expDecls badCfg) "ImplModule") "ExportProjection negative: empty ImplModule rejected"
+        // Negative 2: missing C declaration rejected fail-closed
+        let missingToml =
+            "[library]\n" +
+            "module = \"SafeSSL.Test.Missing\"\n" +
+            "name = \"crypto\"\n" +
+            "headers = [\"evp.h\"]\n" +
+            "functions = [\"EVP_MD_CTX_new\", \"NOT_IN_HEADER\"]\n"
+        match parseOverlayString missingToml "export_missing" with
+        | Error e -> checkTest st false $"Missing overlay parse failed: {e}"
+        | Ok mOv ->
+            checkTest st (expectErrContains (buildAndEmitExport mOv expDecls cfg) "not found in curated C headers") "ExportProjection negative: missing C symbol rejected fail-closed"
+        // Negative 3: variadic C function rejected fail-closed
+        let varToml =
+            "[library]\n" +
+            "module = \"SafeSSL.Test.Variadic\"\n" +
+            "name = \"crypto\"\n" +
+            "headers = [\"evp.h\"]\n" +
+            "functions = [\"varargs_fn\"]\n"
+        match parseOverlayString varToml "export_var" with
+        | Error e -> checkTest st false $"Variadic overlay parse failed: {e}"
+        | Ok vOv ->
+            let varDecls = scanCDeclarationsBytes expHdrBytes expHeader.Length (collectWantedFunctions vOv)
+            checkTest st (expectErrContains (buildAndEmitExport vOv varDecls cfg) "variadic") "ExportProjection negative: variadic C function rejected fail-closed"
+
+    // -----------------------------------------------------------------------
+    // 8. Export Active-Marshaling Projection (`Farscape#242`, M13):
+    //    positive + exact-reason negative controls
+    // -----------------------------------------------------------------------
+    let amHeader =
+        "typedef struct evp_ctx_st EVP_CTX;\n" +
+        "typedef struct engine_st ENGINE;\n" +
+        "int am_digest_update(EVP_CTX *ctx, const unsigned char *d, size_t cnt);\n" +
+        "int am_digest_final(EVP_CTX *ctx, unsigned char *md, unsigned int *s);\n" +
+        "int am_encrypt_update(EVP_CTX *ctx, unsigned char *out, int *outl, const unsigned char *inbuf, int inl);\n" +
+        "int am_fetch(const char *name, const char *propq, ENGINE *impl);\n" +
+        "unsigned char *am_q_mac(const char *alg, const unsigned char *key, size_t keylen, unsigned char *out, size_t outsize, size_t *outlen);\n" +
+        "int am_get_key(EVP_CTX *ctx, unsigned char *pub, size_t *len);\n" +
+        "int am_bio_read(EVP_CTX *b, void *data, int dlen);\n" +
+        "int am_mem_buf(const void *buf, int len);\n" +
+        "void am_cleanse(void *ptr, size_t len);\n" +
+        "void am_void_out(unsigned char *out, unsigned int *outl);\n" +
+        "int am_bad_bin(const unsigned char *key);\n" +
+        "int am_unannot_ptr(unsigned char *rawbuf);\n"
+    let amHdrBytes = fdStrToBytes amHeader
+    let amOv1 =
+        "[library]\n" +
+        "module = \"SafeSSL.Test.ActiveExports\"\n" +
+        "name = \"crypto\"\n" +
+        "headers = [\"am.h\"]\n" +
+        "functions = [\"am_digest_update\", \"am_digest_final\", \"am_encrypt_update\", \"am_fetch\", \"am_q_mac\", \"am_get_key\", \"am_bio_read\", \"am_mem_buf\", \"am_cleanse\", \"am_void_out\"]\n" +
+        "[handles]\n" +
+        "EVP_CTX = \"EvpCtx\"\n" +
+        "ENGINE = \"Engine\"\n" +
+        "[functions.am_digest_update]\n" +
+        "err_lib = 6\n" +
+        "[functions.am_digest_update.params.d]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"cnt\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 16777216\n" +
+        "[functions.am_digest_final]\n" +
+        "err_lib = 6\n" +
+        "[functions.am_digest_final.params.md]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "max_bytes = 64\n" +
+        "write_count = \"s\"\n" +
+        "[functions.am_digest_final.params.s]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "abi = \"Uint32\"\n" +
+        "nullable = true\n"
+    let amOv2 =
+        "[functions.am_encrypt_update]\n" +
+        "err_lib = 6\n" +
+        "[functions.am_encrypt_update.params.out]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "counted_by = \"inl\"\n" +
+        "nullable = true\n" +
+        "slack_bytes = 16\n" +
+        "max_bytes = 16777232\n" +
+        "write_count = \"outl\"\n" +
+        "[functions.am_encrypt_update.params.outl]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "abi = \"Sint32\"\n" +
+        "[functions.am_encrypt_update.params.inbuf]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"inl\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 16777216\n" +
+        "[functions.am_fetch]\n" +
+        "err_lib = 6\n" +
+        "[functions.am_fetch.params.name]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "null_terminated = true\n" +
+        "max_bytes = 128\n" +
+        "[functions.am_fetch.params.propq]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "null_terminated = true\n" +
+        "nullable = true\n" +
+        "max_bytes = 256\n" +
+        "[functions.am_fetch.params.impl]\n" +
+        "nullable = true\n" +
+        "require_eq_const = 0\n"
+    let amOv3 =
+        "[functions.am_q_mac]\n" +
+        "err_lib = 6\n" +
+        "return_out_param = \"out\"\n" +
+        "[functions.am_q_mac.params.alg]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "null_terminated = true\n" +
+        "max_bytes = 128\n" +
+        "[functions.am_q_mac.params.key]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"keylen\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 4096\n" +
+        "[functions.am_q_mac.params.out]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "counted_by = \"outsize\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 128\n" +
+        "write_count = \"outlen\"\n" +
+        "[functions.am_q_mac.params.outlen]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "abi = \"Uint64\"\n" +
+        "nullable = true\n"
+    let amOv4 =
+        "[functions.am_get_key]\n" +
+        "err_lib = 6\n" +
+        "[functions.am_get_key.params.pub]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "counted_by = \"len\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 65536\n" +
+        "write_count = \"len\"\n" +
+        "[functions.am_get_key.params.len]\n" +
+        "by_ref = \"ReadWrite\"\n" +
+        "abi = \"Uint64\"\n" +
+        "[functions.am_bio_read]\n" +
+        "err_lib = 32\n" +
+        "error_return = -1\n" +
+        "[functions.am_bio_read.params.data]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "counted_by = \"dlen\"\n" +
+        "nullable = true\n" +
+        "max_bytes = 16777216\n" +
+        "write_count = \"return\"\n" +
+        "[functions.am_mem_buf]\n" +
+        "err_lib = 32\n" +
+        "[functions.am_mem_buf.params.buf]\n" +
+        "by_ref = \"ReadOnly\"\n" +
+        "counted_by = \"len\"\n" +
+        "max_bytes = 16777216\n" +
+        "negative_len_is_cstr = true\n" +
+        "[functions.am_cleanse]\n" +
+        "zone_b_memory_primitive = true\n" +
+        "[functions.am_cleanse.params.ptr]\n" +
+        "by_ref = \"ReadWrite\"\n" +
+        "counted_by = \"len\"\n" +
+        "nullable = true\n" +
+        "marshal_raw = true\n" +
+        "[functions.am_void_out.params.out]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "max_bytes = 32\n" +
+        "write_count = \"outl\"\n" +
+        "[functions.am_void_out.params.outl]\n" +
+        "by_ref = \"WriteOnly\"\n" +
+        "abi = \"Uint32\"\n"
+    let amOvToml = amOv1 + amOv2 + amOv3 + amOv4
+    match parseOverlayString amOvToml "export_active_pos" with
+    | Error e -> checkTest st false $"Active-marshaling overlay parse failed: {e}"
+    | Ok amOv ->
+        let amDecls = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions amOv)
+        let amCfg : ExportConfig = {
+            ImplModule = "SafeSSL.CAbi.LibCryptoCore"
+            MarshalModule = "SafeSSL.CAbi.BoundaryMem"
+            FnPrefix = "impl_"
+            SymbolVersion = "OPENSSL_3.0.0"
+            DllName = "libcrypto-3-x64.dll"
+        }
+        match buildAndEmitExport amOv amDecls amCfg with
+        | Error e -> checkTest st false $"Active-marshaling projection failed: {e}"
+        | Ok agen ->
+            checkTest st (agen.FunctionCount = 10) "ActiveMarshal: exact 10 exported C symbols"
+            checkTest st (strContains agen.ClefSource "open SafeSSL.CAbi.BoundaryMem") "ActiveMarshal: emits MarshalModule open"
+            checkTest st (strContains agen.ClefSource "fsMarshalSnapshotIn d cnt" && strContains agen.ClefSource "fsMarshalZeroize _m_d") "ActiveMarshal: ReadOnly counted buffer snapshots and zeroizes"
+            checkTest st (strContains agen.ClefSource "let _wLen_md = if _res > 0 then _m_s.[0] else 0" && strContains agen.ClefSource "if _wbOk && md <> 0 && _wLen_md > 0 then fsMarshalWriteOut md _m_md _wLen_md" && strContains agen.ClefSource "fsMarshalWriteU32 s (if _wbOk then _m_s.[0] else 0)") "ActiveMarshal: WriteOnly fixed max_bytes + two-phase atomic writeback + error-path scalar zeroing"
+            checkTest st (strContains agen.ClefSource "let _wLen_out = _m_outl.[0]\n") "ActiveMarshal: void-return scalar write_count emits valid Clef without _res"
+            checkTest st (strContains agen.ClefSource "elif inl > 16777216 then 16777232 else inl + 16") "ActiveMarshal: overflow-proof slack_bytes capacity calculation"
+            checkTest st (strContains agen.ClefSource "if _ok && impl <> 0 then _ok <- false; _errReason <- FS_ERR_UNSUPPORTED" && strContains agen.ClefSource "let _res = impl_am_fetch _m_name _m_propq\n") "ActiveMarshal: require_eq_const emits FS_ERR_UNSUPPORTED guard and omits constant sentinel from Zone-A call"
+            checkTest st (strContains agen.ClefSource "fsMarshalCheckCStr name 128" && strContains agen.ClefSource "fsMarshalReadCStr name _cstrLen_name") "ActiveMarshal: null_terminated C string checks NUL bound before decode"
+            checkTest st (strContains agen.ClefSource "if _wbOk && _res = 1 then out else 0") "ActiveMarshal: return_out_param returns out pointer on success"
+            checkTest st (strContains agen.ClefSource "fsMarshalReadU64 len" && strContains agen.ClefSource "let _present_pub : bool = (pub <> 0)" && strContains agen.ClefSource "fsMarshalWriteU64 len _m_len.[0]") "ActiveMarshal: 2-call size query via ReadWrite scalar cell + nullable WriteOnly buffer"
+            checkTest st (strContains agen.ClefSource "let _wLen_data = if _res > 0 then _res else 0" && strContains agen.ClefSource "if _wbOk then _res else (-1)") "ActiveMarshal: write_count = return + error_return = -1"
+            checkTest st (strContains agen.ClefSource "_effLen_buf <- fsMarshalCheckCStr buf 16777216") "ActiveMarshal: negative_len_is_cstr checks C string when len < 0"
+            checkTest st (strContains agen.ClefSource "impl_am_cleanse ptr len") "ActiveMarshal: marshal_raw opt-out passes raw pointer to Zone-B primitive"
+            checkTest st (strContains agen.ClefSource "if _ok && ctx = 0 then _ok <- false; _errReason <- FS_ERR_NULL" && strContains agen.ClefSource "fsMarshalCheckHandle ctx \"EvpCtx\"") "ActiveMarshal: non-nullable handle enforces FS_ERR_NULL and Layer-2 fsMarshalCheckHandle before Zone A"
+            match verifyBoundaryStoreBare agen.BareInterchangeBytes agen.Store with
+            | Ok () -> checkTest st true "ActiveMarshal: BAREWire .fbare round-trip verified"
+            | Error e -> checkTest st false $"ActiveMarshal: .fbare verify failed: {e}"
+        // Exact-reason negative controls for overlay parser & active-marshaling validator
+        let typoKeyToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[functions.am_bio_read.params.data]\nbyref = \"WriteOnly\"\n"
+        checkTest st (expectErrContains (parseOverlayString typoKeyToml "typo_byref") "unrecognized key 'byref'") "ActiveMarshal negative: typo key 'byref' rejected fail-closed"
+        let negMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = -5\n"
+        checkTest st (expectErrContains (parseOverlayString negMaxToml "neg_max") "'max_bytes' must be >= 0") "ActiveMarshal negative: negative max_bytes rejected"
+        let badWcToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nwrite_count = \"no_such_param\"\n"
+        match parseOverlayString badWcToml "bad_wc" with
+        | Error e -> checkTest st false $"bad_wc parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "write_count target 'no_such_param'") "ActiveMarshal negative: nonexistent write_count target rejected"
+        let badRoBinToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bad_bin\"]\n" +
+            "[functions.am_bad_bin.params.key]\nby_ref = \"ReadOnly\"\n"
+        match parseOverlayString badRoBinToml "bad_ro_bin" with
+        | Error e -> checkTest st false $"bad_ro_bin parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "ReadOnly non-char pointer") "ActiveMarshal negative: const unsigned char * ReadOnly without counted_by or null_terminated rejected"
+        let badRetOutToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_cleanse\"]\n" +
+            "[functions.am_cleanse]\nreturn_out_param = \"ptr\"\n" +
+            "[functions.am_cleanse.params.ptr]\nby_ref = \"ReadWrite\"\ncounted_by = \"len\"\n"
+        match parseOverlayString badRetOutToml "bad_ret_out" with
+        | Error e -> checkTest st false $"bad_ret_out parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_out_param 'ptr' is forbidden on void return") "ActiveMarshal negative: return_out_param on void function rejected"
+        let unboundedWoToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\n"
+        match parseOverlayString unboundedWoToml "unbounded_wo" with
+        | Error e -> checkTest st false $"unbounded_wo parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "WriteOnly by_ref requires") "ActiveMarshal negative: unbounded WriteOnly buffer rejected"
+        let woCountedTargetToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_get_key\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_get_key.params.pub]\nby_ref = \"WriteOnly\"\ncounted_by = \"len\"\n" +
+            "[functions.am_get_key.params.len]\nby_ref = \"WriteOnly\"\nabi = \"Uint64\"\n"
+        match parseOverlayString woCountedTargetToml "wo_cnt_tgt" with
+        | Error e -> checkTest st false $"wo_cnt_tgt parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "cannot be a WriteOnly scalar") "ActiveMarshal negative: counted_by referencing WriteOnly scalar rejected"
+        // Negative controls for Codex B1 & Claude B2:
+        let badByRefTypeToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = 123\n"
+        checkTest st (expectErrContains (parseOverlayString badByRefTypeToml "bad_byref_type") "'by_ref' must be a string") "ActiveMarshal negative: non-string by_ref rejected fail-closed"
+        let badRetOutRoToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update]\nreturn_out_param = \"d\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\n"
+        match parseOverlayString badRetOutRoToml "bad_ret_out_ro" with
+        | Error e -> checkTest st false $"bad_ret_out_ro parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "must target a WriteOnly or ReadWrite buffer") "ActiveMarshal negative: return_out_param targeting ReadOnly rejected"
+        let unannotPtrToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_unannot_ptr\"]\n"
+        match parseOverlayString unannotPtrToml "unannot_ptr" with
+        | Error e -> checkTest st false $"unannot_ptr parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "unannotated non-handle pointer") "ActiveMarshal negative: unannotated non-handle pointer in active-marshaling mode rejected fail-closed"
+        let badWcKindToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nwrite_count = \"dlen\"\n"
+        match parseOverlayString badWcKindToml "bad_wc_kind" with
+        | Error e -> checkTest st false $"bad_wc_kind parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "must be a WriteOnly or ReadWrite scalar") "ActiveMarshal negative: write_count targeting non-scalar parameter rejected fail-closed"
+        // Negative controls for Codex B2 & Claude B2:
+        let badRetOutMissingToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nreturn_out_param = \"no_such_out\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\n"
+        match parseOverlayString badRetOutMissingToml "bad_ret_out_missing" with
+        | Error e -> checkTest st false $"bad_ret_out_missing parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_out_param 'no_such_out' does not match any parameter") "ActiveMarshal negative: nonexistent return_out_param rejected on export path"
+        let badWcRwToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"ReadWrite\"\ncounted_by = \"dlen\"\nwrite_count = \"return\"\n"
+        match parseOverlayString badWcRwToml "bad_wc_rw" with
+        | Error e -> checkTest st false $"bad_wc_rw parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "only permitted on WriteOnly") "ActiveMarshal negative: write_count on ReadWrite buffer rejected fail-closed"
+        let badWcRoToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\nwrite_count = \"return\"\n"
+        match parseOverlayString badWcRoToml "bad_wc_ro" with
+        | Error e -> checkTest st false $"bad_wc_ro parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "only permitted on WriteOnly") "ActiveMarshal negative: write_count on ReadOnly buffer rejected fail-closed"
+        // Positive & negative controls for Cycle 6/7 Zone-B codec/length_fn/cursor/return_cstr active-marshaling kinds:
+        let codecHdr =
+            "typedef struct ctx_st CTX;\n" +
+            "typedef struct param_st PARAM;\n" +
+            "int c_init(CTX *ctx, const unsigned char *key, const PARAM *params);\n" +
+            "int c_ctrl(CTX *ctx, int cmd, int arg, void *ptr);\n" +
+            "CTX *c_d2i(CTX **a, const unsigned char **pp, long len);\n" +
+            "int c_i2d(const CTX *x, unsigned char **out);\n" +
+            "const char *c_name(const CTX *x);\n" +
+            "void c_void_fn(CTX *x);\n" +
+            "int c_cb_fn(int (*cb)(int));\n"
+        let codecHdrB = fdStrToBytes codecHdr
+        let codecPosToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\", \"c_ctrl\", \"c_d2i\", \"c_i2d\", \"c_name\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init]\nerr_lib = 6\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nnullable = true\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n" +
+            "[functions.c_ctrl]\nerr_lib = 6\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\nmax_bytes = 4096\ncodec_in = \"fsCtrlIn\"\ncodec_args = [\"cmd\", \"arg\"]\ncodec_out = \"fsCtrlOut\"\ncodec_zeroize = \"fsMarshalZeroize\"\n" +
+            "[functions.c_d2i]\nerr_lib = 6\n" +
+            "[functions.c_d2i.params.a]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n" +
+            "[functions.c_d2i.params.pp]\ncodec_cursor_in = \"len\"\nmax_bytes = 65536\n" +
+            "[functions.c_i2d]\nerr_lib = 6\nerror_return = -1\n" +
+            "[functions.c_i2d.params.out]\ncodec_cursor_out = true\nnullable = true\nmax_bytes = 65536\n" +
+            "[functions.c_name]\nreturn_cstr = \"static\"\n"
+        match parseOverlayString codecPosToml "codec_pos" with
+        | Error e -> checkTest st false $"codec_pos parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"codec_pos export failed: {e}"
+            | Ok cg ->
+                let initKeyBp = cg.Store.Params.[cg.Store.Externs.[0].ParamStart + 1]
+                checkTest st (initKeyBp.ExtentTag = EXTENT_SCALAR && strContains cg.ClefSource "_fnLen_key <- fsKeyLen ctx" && strContains cg.ClefSource "impl_c_init ctx _m_key _present_key\n") "ActiveMarshal: length_fn publishes binary EXTENT_SCALAR (not NUL-terminated), snapshots by handle, and codec_check omits raw pointer"
+                checkTest st (strContains cg.ClefSource "fsCtrlIn _ok ptr 4096 cmd arg" && strContains cg.ClefSource "fsCtrlOut ptr cmd arg _m_ptr") "ActiveMarshal: codec_in passes declared max_bytes and codec_out/codec_zeroize bridges structured C params cleanly"
+                checkTest st (strContains cg.ClefSource "fsMarshalDerCursorIn _ok pp len 65536" && strContains cg.ClefSource "fsMarshalDerCursorAdvance pp _caddr_pp _consumed_pp.[0]" && strContains cg.ClefSource "fsMarshalCheckHandle _m_a.[0] \"Ctx\"") "ActiveMarshal: codec_cursor_in snapshots & advances DER cursor and validates indirect handle cell in Layer 2"
+                checkTest st (strContains cg.ClefSource "fsMarshalDerCursorOut out _m_out _res" && strContains cg.ClefSource "impl_c_i2d x _m_out _present_out") "ActiveMarshal: codec_cursor_out stages & writes DER out cursor without raw ptr in Zone A"
+                // Verify .fbare NullabilityTag agrees with nullable = true on c_i2d.out
+                let i2dEx = cg.Store.Externs.[3]
+                let i2dOutBp = cg.Store.Params.[i2dEx.ParamStart + 1]
+                checkTest st (i2dOutBp.NullabilityTag = NULL_NULLABLE) "ActiveMarshal: nullable codec_cursor_out publishes NullabilityTag=NULL_NULLABLE in .fbare"
+                checkTest st (strContains cg.ClefSource "fsMarshalStaticCStrPtr _res") "ActiveMarshal: return_cstr = static materializes C string strictly in Layer-2 shim"
+                // Pointer-returning exports with default error_return=0 publish RetNullabilityTag=NULL_NULLABLE in .fbare (Claude M1)
+                let d2iEx = cg.Store.Externs.[2]
+                let nameEx = cg.Store.Externs.[4]
+                checkTest st (d2iEx.RetNullabilityTag = NULL_NULLABLE && nameEx.RetNullabilityTag = NULL_NULLABLE) "ActiveMarshal: pointer-returning exports with error_return=0 publish RetNullabilityTag=NULL_NULLABLE in .fbare"
+        let nonNullCurToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_i2d\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_i2d]\nerr_lib = 6\nerror_return = -1\n" +
+            "[functions.c_i2d.params.out]\ncodec_cursor_out = true\nmax_bytes = 65536\n"
+        match parseOverlayString nonNullCurToml "nonnull_cur" with
+        | Error e -> checkTest st false $"nonnull_cur parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"nonnull_cur export failed: {e}"
+            | Ok cg ->
+                let i2dOutBp = cg.Store.Params.[cg.Store.Externs.[0].ParamStart + 1]
+                checkTest st (i2dOutBp.NullabilityTag = NULL_NON_NULL && strContains cg.ClefSource "if _ok && out = 0 then _ok <- false; _errReason <- FS_ERR_NULL") "ActiveMarshal: non-nullable codec_cursor_out enforces NULL rejection and publishes NULL_NON_NULL in .fbare"
+        let badLenArgToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nlength_args = [\"no_such\"]\n" +
+            "[functions.c_init.params.params]\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badLenArgToml "bad_len_arg" with
+        | Error e -> checkTest st false $"bad_len_arg parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "length_args entry 'no_such'") "ActiveMarshal negative: unknown length_args parameter rejected fail-closed"
+        let badCurNoMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_i2d\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_i2d.params.out]\ncodec_cursor_out = true\n"
+        match parseOverlayString badCurNoMaxToml "bad_cur_nomax" with
+        | Error e -> checkTest st false $"bad_cur_nomax parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "codec_cursor_out requires positive max_bytes") "ActiveMarshal negative: codec_cursor_out without max_bytes rejected fail-closed"
+        let badCodecInNoMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\ncodec_in = \"fsCtrlIn\"\n"
+        match parseOverlayString badCodecInNoMaxToml "bad_codecin_nomax" with
+        | Error e -> checkTest st false $"bad_codecin_nomax parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "codec_in requires positive max_bytes") "ActiveMarshal negative: codec_in without max_bytes rejected fail-closed"
+        let badRawNoZoneBToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_cleanse\"]\n" +
+            "[functions.am_cleanse.params.ptr]\nby_ref = \"ReadWrite\"\ncounted_by = \"len\"\nmarshal_raw = true\n"
+        match parseOverlayString badRawNoZoneBToml "bad_raw_no_zoneb" with
+        | Error e -> checkTest st false $"bad_raw_no_zoneb parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "requires zone_b_memory_primitive = true") "ActiveMarshal negative: marshal_raw without zone_b_memory_primitive rejected fail-closed"
+        let badRetCStrVoidToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_void_fn\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_void_fn]\nreturn_cstr = \"static\"\n"
+        match parseOverlayString badRetCStrVoidToml "bad_ret_cstr_void" with
+        | Error e -> checkTest st false $"bad_ret_cstr_void parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_cstr is forbidden on void return") "ActiveMarshal negative: return_cstr on void return rejected fail-closed"
+        // Strict TOML type validation negative controls across ALL scalar and array overlay fields (Codex B3):
+        let badRetNullTy =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_name\"]\n[functions.c_name]\nret_nullable = \"yes\"\n"
+        checkTest st (expectErrContains (parseOverlayString badRetNullTy "bad_ret_null_ty") "'ret_nullable' must be a boolean") "Overlay strict negative: non-bool ret_nullable rejected fail-closed"
+        let badCompArgsTy =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_name\"]\n[functions.c_name]\ncompanion_args = [123]\n"
+        checkTest st (expectErrContains (parseOverlayString badCompArgsTy "bad_comp_args_ty") "all entries in 'companion_args' must be strings") "Overlay strict negative: non-string companion_args entry rejected fail-closed"
+        let badEmitHdlTy =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nemit_handles = \"true\"\n"
+        checkTest st (expectErrContains (parseOverlayString badEmitHdlTy "bad_emit_hdl_ty") "'emit_handles' must be a boolean") "Overlay strict negative: non-bool emit_handles rejected fail-closed"
+        let badFnsArrTy =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [42]\n"
+        checkTest st (expectErrContains (parseOverlayString badFnsArrTy "bad_fns_arr_ty") "all entries in 'functions' must be strings") "Overlay strict negative: non-string functions entry rejected fail-closed"
+        // Unknown-key rejection across root, [library], and [[structs]] fixed-schema tables (Codex B2 / Claude M1):
+        let badRootKey =
+            "bogus_top = 1\n[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\n"
+        checkTest st (expectErrContains (parseOverlayString badRootKey "bad_root_key") "unrecognized key 'bogus_top'") "Overlay strict negative: unrecognized root key rejected fail-closed"
+        let badLibKey =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nemit_handle = false\n"
+        checkTest st (expectErrContains (parseOverlayString badLibKey "bad_lib_key") "unrecognized key 'emit_handle' in [library]") "Overlay strict negative: unrecognized [library] key rejected fail-closed"
+        let badStructKey =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\n[[structs]]\nc_name = \"foo\"\nclef_name = \"Foo\"\nbogus_field = true\n"
+        checkTest st (expectErrContains (parseOverlayString badStructKey "bad_struct_key") "unrecognized key 'bogus_field' in [[structs]]") "Overlay strict negative: unrecognized [[structs]] key rejected fail-closed"
+        // Reject OpenAPI-only root keys in C overlay schema (Codex B1 / Claude Minor #1):
+        let badOpenApiPolicy =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\n[policy]\nstrict = true\n"
+        checkTest st (expectErrContains (parseOverlayString badOpenApiPolicy "bad_openapi_policy") "unrecognized key 'policy' in overlay 'bad_openapi_policy'") "Overlay strict negative: OpenAPI [policy] key rejected in C overlay"
+        let badOpenApiSpec =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\n[spec]\npath = \"api.json\"\n"
+        checkTest st (expectErrContains (parseOverlayString badOpenApiSpec "bad_openapi_spec") "unrecognized key 'spec' in overlay 'bad_openapi_spec'") "Overlay strict negative: OpenAPI [spec] key rejected in C overlay"
+        // Unknown function-level key rejection (Claude Minor #2):
+        let badFnKey =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_name\"]\n[functions.c_name]\nbogus_fn_key = 1\n"
+        checkTest st (expectErrContains (parseOverlayString badFnKey "bad_fn_key") "unrecognized key 'bogus_fn_key' in [functions.c_name]") "Overlay strict negative: unrecognized [functions.<sym>] key rejected fail-closed"
+        // Verify changing codec_in max_bytes changes generated decoder argument (Codex B2):
+        let codecTightToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_ctrl]\nerr_lib = 6\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\nmax_bytes = 64\ncodec_in = \"fsCtrlIn\"\ncodec_args = [\"cmd\", \"arg\"]\ncodec_out = \"fsCtrlOut\"\ncodec_zeroize = \"fsMarshalZeroize\"\n"
+        match parseOverlayString codecTightToml "codec_tight" with
+        | Error e -> checkTest st false $"codec_tight parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"codec_tight export failed: {e}"
+            | Ok cg ->
+                checkTest st (strContains cg.ClefSource "fsCtrlIn _ok ptr 64 cmd arg" && not (strContains cg.ClefSource "fsCtrlIn _ok ptr 4096 cmd arg")) "ActiveMarshal: changing codec_in max_bytes updates emitted decoder bound"
+        // Verify published NullabilityTag agrees with generated NULL guard on codec_check & codec_in (Codex B1):
+        let nonNullCodecToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\", \"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init]\nerr_lib = 6\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nnullable = true\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\ncodec_check = \"fsCheckEmpty\"\n" +
+            "[functions.c_ctrl]\nerr_lib = 6\n" +
+            "[functions.c_ctrl.params.ptr]\nmax_bytes = 64\ncodec_in = \"fsCtrlIn\"\ncodec_args = [\"cmd\", \"arg\"]\n"
+        match parseOverlayString nonNullCodecToml "nonnull_codec" with
+        | Error e -> checkTest st false $"nonnull_codec parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"nonnull_codec export failed: {e}"
+            | Ok cg ->
+                let initParamsBp = cg.Store.Params.[cg.Store.Externs.[0].ParamStart + 2]
+                let ctrlPtrBp = cg.Store.Params.[cg.Store.Externs.[1].ParamStart + 3]
+                checkTest st (initParamsBp.NullabilityTag = NULL_NON_NULL && strContains cg.ClefSource "if _ok && params = 0 then _ok <- false; _errReason <- FS_ERR_NULL") "ActiveMarshal: non-nullable codec_check publishes NULL_NON_NULL and enforces NULL guard"
+                checkTest st (ctrlPtrBp.NullabilityTag = NULL_NON_NULL && strContains cg.ClefSource "if _ok && ptr = 0 then _ok <- false; _errReason <- FS_ERR_NULL") "ActiveMarshal: non-nullable codec_in publishes NULL_NON_NULL and enforces NULL guard"
+        // Reject unannotated or raw callback function-pointer parameters in active-marshaling mode (Claude Major):
+        let unannotCbToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_cb_fn\"]\n" +
+            "[functions.c_cb_fn.params.cb]\ncallback = \"Sint32, Ret = Sint32\"\n"
+        match parseOverlayString unannotCbToml "unannot_cb" with
+        | Error e -> checkTest st false $"unannot_cb parse failed: {e}"
+        | Ok ov ->
+            let cbParams : CParamDecl array = Array.create 1 { Name = "cb"; QualType = "int (*)(int)"; DesugaredType = "int (*)(int)" }
+            let cbDecls : CFunctionDecl array = Array.create 1 { Name = "c_cb_fn"; ReturnQualType = "int"; ReturnDesugaredType = "int"; Params = cbParams; IsVariadic = false }
+            checkTest st (expectErrContains (buildAndEmitExport ov cbDecls amCfg) "unannotated non-handle pointer") "ActiveMarshal negative: raw callback function-pointer param rejected fail-closed"
+        // Nullable handle publishes NULL_NULLABLE and still validates nonzero handles at Layer 2 (Codex B1/B2, Claude B1):
+        let nullHdlToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_void_fn\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_void_fn.params.x]\nnullable = true\n"
+        match parseOverlayString nullHdlToml "null_hdl" with
+        | Error e -> checkTest st false $"null_hdl parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"null_hdl export failed: {e}"
+            | Ok cg ->
+                let hBp = cg.Store.Params.[cg.Store.Externs.[0].ParamStart]
+                checkTest st (hBp.NullabilityTag = NULL_NULLABLE && not (strContains cg.ClefSource "if _ok && x = 0") && strContains cg.ClefSource "fsMarshalCheckHandle x \"Ctx\"") "ActiveMarshal: nullable handle publishes NULL_NULLABLE, permits NULL, and validates nonzero handle in Layer 2"
+        // require_eq_const = 0 on non-null pointer rejected fail-closed (Codex B1):
+        let badReqZeroNonNull =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_fetch\"]\n" +
+            "[functions.am_fetch.params.name]\nby_ref = \"ReadOnly\"\nnull_terminated = true\nmax_bytes = 128\n" +
+            "[functions.am_fetch.params.propq]\nby_ref = \"ReadOnly\"\nnull_terminated = true\nnullable = true\nmax_bytes = 256\n" +
+            "[functions.am_fetch.params.impl]\nrequire_eq_const = 0\n"
+        match parseOverlayString badReqZeroNonNull "bad_req0_nonnull" with
+        | Error e -> checkTest st false $"bad_req0_nonnull parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "require_eq_const = 0 on pointer requires nullable = true") "ActiveMarshal negative: require_eq_const = 0 without nullable = true rejected fail-closed"
+        // Conflicting marshaling kinds and unpaired modifiers rejected fail-closed (Claude M2):
+        let conflictKindToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\ncodec_check = \"fsOk\"\ncodec_in = \"bad-ident\"\n"
+        match parseOverlayString conflictKindToml "conflict_kind" with
+        | Error e -> checkTest st false $"conflict_kind parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "conflicting marshaling directives") "ActiveMarshal negative: conflicting codec_check + codec_in rejected fail-closed"
+        let unpairedModToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\ncodec_out = \"fsOut\"\n"
+        match parseOverlayString unpairedModToml "unpaired_mod" with
+        | Error e -> checkTest st false $"unpaired_mod parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "require codec_in") "ActiveMarshal negative: unpaired codec_out without codec_in rejected fail-closed"
+        // Thin mode (MarshalModule = "") rejects active-marshaling directives (including explicit 0 values) fail-closed (Claude B1/M1, Codex B2):
+        let thinBadToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nwrite_count = \"no_such\"\n"
+        let thinCfg : ExportConfig = { amCfg with MarshalModule = "" }
+        match parseOverlayString thinBadToml "thin_bad" with
+        | Error e -> checkTest st false $"thin_bad parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling parameter directive requires --marshal-module") "ThinMode negative: write_count without --marshal-module rejected fail-closed"
+        let thinMaxBytesZeroToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 0\n"
+        match parseOverlayString thinMaxBytesZeroToml "thin_max0" with
+        | Error e -> checkTest st false $"thin_max0 parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling parameter directive requires --marshal-module") "ThinMode negative: explicit max_bytes = 0 without --marshal-module rejected fail-closed"
+        let thinErrRetNegToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nerror_return = -1\n"
+        match parseOverlayString thinErrRetNegToml "thin_errret_neg" with
+        | Error e -> checkTest st false $"thin_errret_neg parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling function directive requires --marshal-module") "ThinMode negative: error_return = -1 without --marshal-module rejected fail-closed"
+        let thinErrRetZeroToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nerror_return = 0\n"
+        match parseOverlayString thinErrRetZeroToml "thin_errret0" with
+        | Error e -> checkTest st false $"thin_errret0 parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling function directive requires --marshal-module") "ThinMode negative: explicit error_return = 0 without --marshal-module rejected fail-closed"
+        let thinErrLibZeroToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nerr_lib = 0\n"
+        match parseOverlayString thinErrLibZeroToml "thin_errlib0" with
+        | Error e -> checkTest st false $"thin_errlib0 parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling function directive requires --marshal-module") "ThinMode negative: explicit err_lib = 0 without --marshal-module rejected fail-closed"
+        // slack_bytes without positive max_bytes rejected fail-closed (Claude B1):
+        let badSlackNoMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nslack_bytes = 16\n"
+        match parseOverlayString badSlackNoMaxToml "bad_slack_nomax" with
+        | Error e -> checkTest st false $"bad_slack_nomax parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "slack_bytes requires a WriteOnly counted_by buffer with positive max_bytes") "ActiveMarshal negative: slack_bytes without positive max_bytes rejected fail-closed"
+        // Competing null_terminated + counted_by / length_fn rejected fail-closed (Codex B3):
+        let badNullAndCntToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\nnull_terminated = true\n"
+        match parseOverlayString badNullAndCntToml "bad_null_cnt" with
+        | Error e -> checkTest st false $"bad_null_cnt parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "null_terminated cannot be combined with counted_by or length_fn") "ActiveMarshal negative: competing null_terminated + counted_by rejected fail-closed"
+        let badNullAndLenFnToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nnull_terminated = true\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badNullAndLenFnToml "bad_null_lenfn" with
+        | Error e -> checkTest st false $"bad_null_lenfn parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "null_terminated cannot be combined with counted_by or length_fn") "ActiveMarshal negative: competing null_terminated + length_fn rejected fail-closed"
+        // Explicit write_count = "" accepted per Wiki 15 §2 (full-length writeback) and rejected in thin mode (Codex M1):
+        let emptyWcToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 64\nwrite_count = \"\"\n"
+        match parseOverlayString emptyWcToml "empty_wc" with
+        | Error e -> checkTest st false $"empty_wc parse unexpectedly failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"empty_wc export failed: {e}"
+            | Ok cg -> checkTest st (strContains cg.ClefSource "_m_data.Length") "ActiveMarshal: explicit write_count = \"\" emits full-length writeback per Wiki 15 §2"
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "active-marshaling parameter directive requires --marshal-module") "ThinMode negative: explicit write_count = \"\" without --marshal-module rejected fail-closed"
+        // Presence-checked active-mode negatives (Codex B1, Claude B1/m1/m2):
+        let badEmptyWcRoToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\nwrite_count = \"\"\n"
+        match parseOverlayString badEmptyWcRoToml "bad_empty_wc_ro" with
+        | Error e -> checkTest st false $"bad_empty_wc_ro parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "is only permitted on WriteOnly buffers") "ActiveMarshal negative: explicit write_count = \"\" on ReadOnly buffer rejected fail-closed"
+        let badZeroSlackToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nslack_bytes = 0\n"
+        match parseOverlayString badZeroSlackToml "bad_zero_slack" with
+        | Error e -> checkTest st false $"bad_zero_slack parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "slack_bytes requires a WriteOnly counted_by buffer with positive max_bytes") "ActiveMarshal negative: explicit slack_bytes = 0 without positive max_bytes rejected fail-closed"
+        let badZeroMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 0\n"
+        match parseOverlayString badZeroMaxToml "bad_zero_max" with
+        | Error e -> checkTest st false $"bad_zero_max parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "max_bytes must be positive in active-marshaling mode") "ActiveMarshal negative: explicit max_bytes = 0 rejected fail-closed"
+        let badMinLenToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\nmin_length = 4\n"
+        match parseOverlayString badMinLenToml "bad_minlen" with
+        | Error e -> checkTest st false $"bad_minlen parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "min_length is not supported in outbound export projection") "ActiveMarshal negative: min_length on export param rejected fail-closed"
+            checkTest st (expectErrContains (buildAndEmitExport ov ds thinCfg) "min_length is not supported in outbound export projection") "ThinMode negative: min_length rejected with exact reason in thin mode"
+        let unversionedCfg : ExportConfig = {
+            ImplModule = "SafeSSL.CAbi.LibCryptoCore"
+            MarshalModule = "SafeSSL.CAbi.BoundaryMem"
+            FnPrefix = "impl_"
+            SymbolVersion = ""
+            DllName = "libtest.dll"
+        }
+        match buildAndEmitExport amOv amDecls unversionedCfg with
+        | Error e -> checkTest st false $"Unversioned export failed: {e}"
+        | Ok ugen ->
+            checkTest st (strStartsWith ugen.ElfVersionScript "{\n    global:\n" && not (strContains ugen.ElfVersionScript "OPENSSL_3.0.0")) "ActiveMarshal: empty SymbolVersion emits generic unversioned .ver script without OpenSSL default"
+        // Non-null marshal_raw enforces FS_ERR_NULL guard to match published .fbare NullabilityTag (Codex B2, Claude B1):
+        let rawNonNullToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_cleanse\"]\n" +
+            "[functions.am_cleanse]\nzone_b_memory_primitive = true\n" +
+            "[functions.am_cleanse.params.ptr]\nby_ref = \"ReadWrite\"\ncounted_by = \"len\"\nmarshal_raw = true\n"
+        match parseOverlayString rawNonNullToml "raw_nonnull" with
+        | Error e -> checkTest st false $"raw_nonnull parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"raw_nonnull export failed: {e}"
+            | Ok cg ->
+                let rBp = cg.Store.Params.[cg.Store.Externs.[0].ParamStart]
+                checkTest st (rBp.NullabilityTag = NULL_NON_NULL && strContains cg.ClefSource "if _ok && ptr = 0 then _ok <- false; _errReason <- FS_ERR_NULL") "ActiveMarshal: non-nullable marshal_raw enforces FS_ERR_NULL guard matching .fbare"
+        // Competing extent sources & invalid cursor length role rejected fail-closed (Codex B4, Claude M1):
+        let badLenAndCntToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_digest_update\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_digest_update.params.d]\nby_ref = \"ReadOnly\"\ncounted_by = \"cnt\"\nmax_bytes = 64\nlength_fn = \"fsLen\"\n"
+        match parseOverlayString badLenAndCntToml "bad_len_cnt" with
+        | Error e -> checkTest st false $"bad_len_cnt parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "length_fn cannot be combined with counted_by") "ActiveMarshal negative: competing length_fn + counted_by rejected fail-closed"
+        let badReqWithByRefToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nrequire_eq_const = 0\n"
+        match parseOverlayString badReqWithByRefToml "bad_req_byref" with
+        | Error e -> checkTest st false $"bad_req_byref parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "cannot be combined with by_ref") "ActiveMarshal negative: require_eq_const combined with by_ref rejected fail-closed"
+        let badCurLenByRefToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_d2i\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_d2i.params.a]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n" +
+            "[functions.c_d2i.params.pp]\ncodec_cursor_in = \"a\"\nmax_bytes = 65536\n"
+        match parseOverlayString badCurLenByRefToml "bad_cur_byref" with
+        | Error e -> checkTest st false $"bad_cur_byref parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "must be a by-value integer parameter") "ActiveMarshal negative: codec_cursor_in targeting by_ref cell rejected fail-closed"
+        let badCurNullToml =
+            "[library]\nmodule = \"M.Codec\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_d2i\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_d2i.params.a]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n" +
+            "[functions.c_d2i.params.pp]\ncodec_cursor_in = \"len\"\nnullable = true\nmax_bytes = 65536\n"
+        match parseOverlayString badCurNullToml "bad_cur_null" with
+        | Error e -> checkTest st false $"bad_cur_null parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "codec_cursor_in cannot be nullable") "ActiveMarshal negative: nullable codec_cursor_in rejected fail-closed"
+        // Complete Wiki 15 §4 exact-reason negative suite (Claude M2 & M4):
+        let badRetCStrValToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_name\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_name]\nreturn_cstr = \"heap\"\n"
+        match parseOverlayString badRetCStrValToml "bad_retcstr_val" with
+        | Error e -> checkTest st false $"bad_retcstr_val parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_cstr must be \"static\" (got 'heap')") "ActiveMarshal negative: return_cstr != static rejected with exact reason"
+        let badRetCStrComboToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nreturn_cstr = \"static\"\nreturn_out_param = \"data\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\n"
+        match parseOverlayString badRetCStrComboToml "bad_retcstr_combo" with
+        | Error e -> checkTest st false $"bad_retcstr_combo parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_cstr cannot be combined with return_out_param") "ActiveMarshal negative: return_cstr + return_out_param rejected with exact reason"
+        let negSlackToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 64\nslack_bytes = -4\n"
+        checkTest st (expectErrContains (parseOverlayString negSlackToml "neg_slack") "'slack_bytes' must be >= 0") "ActiveMarshal negative: negative slack_bytes rejected with exact reason"
+        let badWcRetVoidToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_cleanse\"]\n" +
+            "[functions.am_cleanse.params.ptr]\nby_ref = \"WriteOnly\"\ncounted_by = \"len\"\nwrite_count = \"return\"\n"
+        match parseOverlayString badWcRetVoidToml "bad_wc_ret_void" with
+        | Error e -> checkTest st false $"bad_wc_ret_void parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "write_count = \"return\" is forbidden on void return") "ActiveMarshal negative: write_count = return on void function rejected with exact reason"
+        let badScalarWidthToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_get_key\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_get_key.params.pub]\nby_ref = \"WriteOnly\"\ncounted_by = \"len\"\n" +
+            "[functions.am_get_key.params.len]\nby_ref = \"ReadWrite\"\nabi = \"Uint16\"\n"
+        match parseOverlayString badScalarWidthToml "bad_scalar_w" with
+        | Error e -> checkTest st false $"bad_scalar_w parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "ReadWrite by_ref requires counted_by, 32/64-bit scalar abi, or marshal_raw = true") "ActiveMarshal negative: unsupported 16-bit scalar cell width rejected with exact reason"
+        let unannotDblPtrToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_d2i\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_d2i.params.a]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n"
+        match parseOverlayString unannotDblPtrToml "unannot_dblptr" with
+        | Error e -> checkTest st false $"unannot_dblptr parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "unannotated non-handle pointer in active-marshaling mode") "ActiveMarshal negative: unannotated double pointer (**) rejected with exact reason"
+        let badLenFnNoMaxToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nlength_fn = \"fsKeyLen\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badLenFnNoMaxToml "bad_lenfn_nomax" with
+        | Error e -> checkTest st false $"bad_lenfn_nomax parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "length_fn requires positive max_bytes") "ActiveMarshal negative: length_fn without max_bytes rejected with exact reason"
+        let badLenFnAbiToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nabi = \"Uint8\"\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badLenFnAbiToml "bad_lenfn_abi" with
+        | Error e -> checkTest st false $"bad_lenfn_abi parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "length_fn cannot be combined with abi override") "ActiveMarshal negative: length_fn combined with abi override rejected with exact reason"
+        let badLenFnNoByRefToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nmax_bytes = 64\nlength_fn = \"fsKeyLen\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badLenFnNoByRefToml "bad_lenfn_nobyref" with
+        | Error e -> checkTest st false $"bad_lenfn_nobyref parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "length_fn requires by_ref = \"ReadOnly\"") "ActiveMarshal negative: length_fn without by_ref ReadOnly rejected with exact reason"
+        let badLenFnIdentToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_init\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_init.params.key]\nby_ref = \"ReadOnly\"\nmax_bytes = 64\nlength_fn = \"bad-ident\"\nlength_args = [\"ctx\"]\n" +
+            "[functions.c_init.params.params]\nnullable = true\ncodec_check = \"fsCheckEmpty\"\n"
+        match parseOverlayString badLenFnIdentToml "bad_lenfn_ident" with
+        | Error e -> checkTest st false $"bad_lenfn_ident parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "invalid length_fn identifier 'bad-ident'") "ActiveMarshal negative: invalid length_fn identifier rejected with exact reason"
+        let badCodecArgToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"c.h\"]\nfunctions = [\"c_ctrl\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_ctrl.params.ptr]\nnullable = true\nmax_bytes = 64\ncodec_in = \"fsCtrlIn\"\ncodec_args = [\"no_such_arg\"]\n"
+        match parseOverlayString badCodecArgToml "bad_codec_arg" with
+        | Error e -> checkTest st false $"bad_codec_arg parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "codec_args entry 'no_such_arg' does not match any parameter") "ActiveMarshal negative: nonexistent codec_args target rejected with exact reason"
+        // Multi-output nullable WriteOnly + nullable non-handle ReadWrite scalar length cells (Codex B1)
+        let kemHdr =
+            "typedef struct ctx_st CTX;\n" +
+            "int c_encap(CTX *ctx, unsigned char *ct, unsigned long *ctlen, unsigned char *ss, unsigned long *sslen);\n"
+        let kemHdrB = fdStrToBytes kemHdr
+        let kemToml =
+            "[library]\nmodule = \"M.Kem\"\nname = \"c\"\nheaders = [\"k.h\"]\nfunctions = [\"c_encap\"]\n" +
+            "[handles]\nCTX = \"Ctx\"\n" +
+            "[functions.c_encap.params.ct]\nby_ref = \"WriteOnly\"\ncounted_by = \"ctlen\"\nnullable = true\nmax_bytes = 65536\nwrite_count = \"ctlen\"\n" +
+            "[functions.c_encap.params.ctlen]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n" +
+            "[functions.c_encap.params.ss]\nby_ref = \"WriteOnly\"\ncounted_by = \"sslen\"\nnullable = true\nmax_bytes = 65536\nwrite_count = \"sslen\"\n" +
+            "[functions.c_encap.params.sslen]\nby_ref = \"ReadWrite\"\nabi = \"Uint64\"\nnullable = true\n"
+        match parseOverlayString kemToml "kem_encap" with
+        | Error e -> checkTest st false $"kem_encap parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes kemHdrB kemHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"kem_encap export failed: {e}"
+            | Ok kg ->
+                checkTest st (strContains kg.ClefSource "let _present_ctlen : bool = (ctlen <> 0)" && strContains kg.ClefSource "let _present_sslen : bool = (sslen <> 0)" && strContains kg.ClefSource "let _isQueryOnly = (ct = 0 || ss = 0)" && strContains kg.ClefSource "if _wbOk && not _isQueryOnly && ss <> 0 && _wLen_ss > 0 then fsMarshalWriteOut ss _m_ss _wLen_ss") "ActiveMarshal: multi-output nullable WriteOnly emits _isQueryOnly writeback suppression and nullable scalar presence flags"
 
     Console.writeln $"Farscape.C.Tests: passed={st.[0]}, failed={st.[1]}"
     if st.[1] = 0 then 0 else 1

@@ -1027,6 +1027,11 @@ let buildAndEmitWithConstants
                                         pExt <- EXTENT_NUL_TERMINATED
                                         attrParts.[attrCnt] <- "NullTerminated"
                                         attrCnt <- attrCnt + 1
+                                    if buildErr.Length = 0 && po.LengthFn.Length > 0 && not po.NullTerminated then
+                                        pExt <- EXTENT_SCALAR
+                                        pClefTy <- "CHandle<unit>"
+                                    if buildErr.Length = 0 && po.HasRequireEqInt && not po.NullTerminated then
+                                        pExt <- EXTENT_SCALAR
                                     if buildErr.Length = 0 && po.CountedBy.Length > 0 then
                                         let cbRaw = po.CountedBy
                                         let mutable cbAttrNm = cbRaw

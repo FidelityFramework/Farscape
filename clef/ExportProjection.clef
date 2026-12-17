@@ -1,0 +1,1099 @@
+module Farscape.ExportProjection
+
+open Fidelity.Data.SpanScanner
+open Farscape.BoundaryTypes
+open Farscape.Overlay
+open Farscape.HeaderIngest
+open Farscape.ContractBuilder
+
+// =========================================================================
+// Pure-NTU Clef C-ABI Export Active-Marshaling Projection (`Farscape M13`, `SAFESSL-ADL-02`)
+// Projects curated C header declarations + Farscape overlay into:
+//   1. Checked Pure-NTU `.clef` C-ABI entrypoint wrappers (zero hand-written C glue,
+//      strictly within Clef's closed 14-attribute set `[<Abi(...)>]`, FAR001/FAR002 linted).
+//      When `MarshalModule <> ""`, generates full active-marshaling code driven by
+//      the verified 5-primitive `BoundaryStore` contract:
+//        - `require_eq_const` fail-closed guards (`FS_ERR_UNSUPPORTED`)
+//        - `NULL_NON_NULL` and nullable-zero-length guards (`FS_ERR_NULL`)
+//        - Aliasing-safe inbound `ReadOnly` `counted_by` snapshots + unconditional zeroization
+//        - Bounded `ReadOnly` `null_terminated` string check + decode (`fsMarshalCheckCStr`)
+//        - Optional `negative_len_is_cstr` support for C `-1 = NUL-terminated` APIs
+//        - `ReadOnly` / `WriteOnly` / `ReadWrite` scalar cells (`S32`/`U32`/`U64`)
+//        - Bounded `WriteOnly` / `ReadWrite` staging buffers with writeback bounds verification
+//          and unconditional deterministic zeroization on both success and failure exits
+//        - `return_out_param` and explicit `marshal_raw` opt-out for Zone-B memory primitives
+//   2. Verified BAREWire `.fbare` interchange descriptor (`ClefSpec.Boundary.FarscapeBoundary`)
+//   3. Deterministic target linker export scripts:
+//      - ELF version script (`.ver`, hiding internal symbols via `local: *;`)
+//      - PE/COFF module definition file (`.def`)
+//      - Mach-O exported symbols list (`.exports`)
+// =========================================================================
+
+type ExportConfig = {
+    ImplModule: string
+    MarshalModule: string
+    FnPrefix: string
+    SymbolVersion: string
+    DllName: string
+}
+
+type ExportGeneratedOutput = {
+    ClefSource: string
+    Store: BoundaryStore
+    BareInterchangeBytes: int array
+    ElfVersionScript: string
+    PeDefFile: string
+    MachoSymbolList: string
+    FunctionCount: int
+}
+
+// Disjoint active-marshaling parameter kinds
+let literal MK_RAW       = 0
+let literal MK_RO_CSTR   = 1
+let literal MK_RO_BUF    = 2
+let literal MK_WO_BUF    = 3
+let literal MK_RW_BUF    = 4
+let literal MK_SCALAR_RO   = 5
+let literal MK_SCALAR_WO   = 6
+let literal MK_SCALAR_RW   = 7
+let literal MK_RO_FN_BUF   = 8
+let literal MK_CODEC_CHECK = 9
+let literal MK_CODEC_IN    = 10
+let literal MK_CURSOR_IN   = 11
+let literal MK_CURSOR_OUT  = 12
+let literal MK_HANDLE      = 13
+
+// Writeback count source kinds for MK_WO_BUF / MK_RW_BUF
+let literal WCNT_FULL   = 0
+let literal WCNT_RETURN = 1
+let literal WCNT_CELL   = 2
+
+let literal DEFAULT_CSTR_MAX_BYTES = 4096
+
+let exportParamAbiAttr (p: BoundaryParam) : Result<string, string> =
+    if p.RoleTag = ROLE_BY_REF then Ok "Uint64"
+    elif p.CarrierTag = CARRIER_OPAQUE_HANDLE || p.CarrierTag = CARRIER_FN_ENTRY then Ok "Uint64"
+    elif p.CarrierTag = CARRIER_BOOL then Ok "Uint8"
+    elif p.CarrierTag = CARRIER_SINT then
+        if p.WidthOrAux = WIDTH_W8 then Ok "Sint8"
+        elif p.WidthOrAux = WIDTH_W16 then Ok "Sint16"
+        elif p.WidthOrAux = WIDTH_W32 then Ok "Sint32"
+        elif p.WidthOrAux = WIDTH_W64 then Ok "Sint64"
+        else Error $"Unsupported signed export parameter width tag {p.WidthOrAux}"
+    elif p.CarrierTag = CARRIER_UINT then
+        if p.WidthOrAux = WIDTH_W8 then Ok "Uint8"
+        elif p.WidthOrAux = WIDTH_W16 then Ok "Uint16"
+        elif p.WidthOrAux = WIDTH_W32 then Ok "Uint32"
+        elif p.WidthOrAux = WIDTH_W64 then Ok "Uint64"
+        else Error $"Unsupported unsigned export parameter width tag {p.WidthOrAux}"
+    else
+        Error $"Unsupported export parameter carrier tag {p.CarrierTag} (only scalar, pointer, and opaque-handle carriers are admitted)"
+
+let exportRetIsSupported (ex: BoundaryExtern) : Result<bool, string> =
+    if ex.RetExtentTag <> EXTENT_SCALAR then Ok false
+    elif ex.RetCarrierTag = CARRIER_VOID then Ok true
+    elif ex.RetCarrierTag = CARRIER_OPAQUE_HANDLE || ex.RetCarrierTag = CARRIER_FN_ENTRY || ex.RetCarrierTag = CARRIER_BOOL then Ok false
+    elif ex.RetCarrierTag = CARRIER_SINT || ex.RetCarrierTag = CARRIER_UINT then
+        if ex.RetWidthOrAux >= WIDTH_W8 && ex.RetWidthOrAux <= WIDTH_W64 then Ok false
+        else Error $"Unsupported export return width tag {ex.RetWidthOrAux}"
+    else
+        Error $"Unsupported export return carrier tag {ex.RetCarrierTag}"
+
+let findDeclByCName (cDecls: CFunctionDecl array) (name: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < cDecls.Length && found < 0 do
+        if cDecls.[i].Name = name then found <- i
+        i <- i + 1
+    found
+
+let findFnOverlayByCName (fns: FunctionOverlay array) (cName: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < fns.Length && found < 0 do
+        let fn = fns.[i]
+        let eff = if fn.CSymbol.Length > 0 then fn.CSymbol else fn.CName
+        if eff = cName || fn.CName = cName then found <- i
+        i <- i + 1
+    found
+
+let findParamOverlayForSlot (fnOv: FunctionOverlay) (rawName: string) (sanName: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < fnOv.Params.Length && found < 0 do
+        if fnOv.Params.[i].ParamName = rawName then found <- i
+        i <- i + 1
+    if found < 0 then
+        let mutable j = 0
+        while j < fnOv.Params.Length && found < 0 do
+            if fnOv.Params.[j].ParamName = sanName then found <- j
+            j <- j + 1
+    found
+
+let findParamSlotByName (decl: CFunctionDecl) (pNames: string array) (pCnt: int) (target: string) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < pCnt && found < 0 do
+        if i < decl.Params.Length && decl.Params.[i].Name = target then found <- i
+        i <- i + 1
+    if found < 0 then
+        let mutable j = 0
+        while j < pCnt && found < 0 do
+            if pNames.[j] = target then found <- j
+            j <- j + 1
+    found
+
+let isCharTextPtrType (desugared: string) (qual: string) : bool =
+    let d = cleanCType desugared
+    let q = cleanCType qual
+    d = "const char *" || d = "char const *" || q = "const char *" || q = "char const *"
+
+/// Returns the declared `[handles]` Clef type name iff a single-level C pointer targets a declared opaque handle (never double pointers like `EVP_PKEY **`).
+let resolveDeclaredHandleName (handles: HandleMapping array) (desugared: string) (qual: string) : string =
+    let d = cleanCType desugared
+    let q = cleanCType qual
+    let bs = fdStrToBytes d
+    let mutable stars = 0
+    let mutable i = 0
+    while i < d.Length do
+        if bs.[i] = 42 then stars <- stars + 1
+        i <- i + 1
+    if stars <> 1 then ""
+    else
+        let qBase = stripPtrAndTagWords q
+        let dBase = stripPtrAndTagWords d
+        let hq = findHandle handles qBase
+        if hq.Length > 0 then hq else findHandle handles dBase
+
+/// Returns the declared `[handles]` Clef type name iff a double C pointer (`T **`) targets a declared opaque handle cell.
+let resolveDeclaredHandleCellName (handles: HandleMapping array) (desugared: string) (qual: string) : string =
+    let d = cleanCType desugared
+    let q = cleanCType qual
+    let bs = fdStrToBytes d
+    let mutable stars = 0
+    let mutable i = 0
+    while i < d.Length do
+        if bs.[i] = 42 then stars <- stars + 1
+        i <- i + 1
+    if stars <> 2 then ""
+    else
+        let qBase = stripPtrAndTagWords q
+        let dBase = stripPtrAndTagWords d
+        let hq = findHandle handles qBase
+        if hq.Length > 0 then hq else findHandle handles dBase
+
+let isValidCSymIdent (s: string) : bool =
+    let bs = fdStrToBytes s
+    let n = s.Length
+    if n = 0 then false
+    else
+        let c0 = bs.[0]
+        let ok0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 = 95
+        if not ok0 then false
+        else
+            let mutable ok = true
+            let mutable i = 1
+            while i < n && ok do
+                let c = bs.[i]
+                if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+let scalarReadFnName (bp: BoundaryParam) : string =
+    if bp.WidthOrAux = WIDTH_W32 then
+        if bp.CarrierTag = CARRIER_SINT then "fsMarshalReadS32" else "fsMarshalReadU32"
+    else "fsMarshalReadU64"
+
+let scalarWriteFnName (bp: BoundaryParam) : string =
+    if bp.WidthOrAux = WIDTH_W32 then "fsMarshalWriteU32"
+    else "fsMarshalWriteU64"
+
+let cntExprOfSlot (pKind: int array) (pNames: string array) (slot: int) : string =
+    if pKind.[slot] = MK_RAW then pNames.[slot]
+    else $"_m_{pNames.[slot]}.[0]"
+
+let emitActiveMarshaledBody
+    (buf: int array) (pos: int array)
+    (store: BoundaryStore) (ex: BoundaryExtern) (decl: CFunctionDecl)
+    (fnPrefix: string) (cName: string) (isVoidRet: bool)
+    (hasFnOv: bool) (fnOv: FunctionOverlay)
+    (pNames: string array) (pOvIdx: int array)
+    (pKind: int array) (pHandleType: string array) (pMaxBytes: int array) (pSlackBytes: int array)
+    (pHasReqEq: bool array) (pReqEqVal: int array) (pNegLenCStr: bool array) (pAllowNullLen: bool array)
+    (pWCntKind: int array) (pWCntSlot: int array)
+    (retOutSlot: int) (errRet: int) (errLib: int) : unit =
+    require (pos.Length >= 1)
+    let pCnt = ex.ParamCount
+    let mutable hasScalarCell = false
+    let mutable hasWoOrRwBuf = false
+    let mutable hasRoBuf = false
+    let mutable pi0 = 0
+    while pi0 < pCnt do
+        let k = pKind.[pi0]
+        let oi = pOvIdx.[pi0]
+        if k = MK_SCALAR_RO || k = MK_SCALAR_WO || k = MK_SCALAR_RW then hasScalarCell <- true
+        if k = MK_WO_BUF || k = MK_RW_BUF || k = MK_CURSOR_OUT then hasWoOrRwBuf <- true
+        if k = MK_CODEC_IN && oi >= 0 && fnOv.Params.[oi].CodecOut.Length > 0 then hasWoOrRwBuf <- true
+        if k = MK_RO_BUF || k = MK_RO_FN_BUF then hasRoBuf <- true
+        pi0 <- pi0 + 1
+
+    let failRetStr =
+        if isVoidRet then "()"
+        elif retOutSlot >= 0 then "0"
+        elif errRet < 0 then $"({errRet})"
+        else $"{errRet}"
+
+    // Phase 0: Guard state
+    fdEmitStr buf pos "    let mutable _ok = true\n"
+    fdEmitStr buf pos "    let mutable _errReason = 0\n"
+
+    // Phase 1a: Immediate preconditions (require_eq_const, non-null, direct-int-counted bounds)
+    let mutable pi1 = 0
+    while pi1 < pCnt do
+        let bp = store.Params.[ex.ParamStart + pi1]
+        let pn = pNames.[pi1]
+        let k = pKind.[pi1]
+        if pHasReqEq.[pi1] then
+            let rv = pReqEqVal.[pi1]
+            let rvStr = if rv < 0 then $"({rv})" else $"{rv}"
+            fdEmitStr buf pos $"    if _ok && {pn} <> {rvStr} then _ok <- false; _errReason <- FS_ERR_UNSUPPORTED\n"
+        if (k = MK_SCALAR_RO || k = MK_SCALAR_WO || k = MK_SCALAR_RW || k = MK_RO_CSTR || k = MK_RO_FN_BUF || k = MK_CODEC_IN || k = MK_CURSOR_IN) && bp.NullabilityTag = NULL_NON_NULL then
+            fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+        elif k = MK_RAW && pOvIdx.[pi1] >= 0 && fnOv.Params.[pOvIdx.[pi1]].MarshalRaw && bp.NullabilityTag = NULL_NON_NULL then
+            fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+        elif k = MK_HANDLE then
+            if bp.NullabilityTag = NULL_NON_NULL then
+                fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+            fdEmitStr buf pos $"    if _ok && {pn} <> 0 then\n"
+            fdEmitStr buf pos $"        let _hchk_{pn} = fsMarshalCheckHandle {pn} \"{pHandleType.[pi1]}\"\n"
+            fdEmitStr buf pos $"        if _hchk_{pn} <> 0 then _ok <- false; _errReason <- _hchk_{pn}\n"
+        elif k = MK_CODEC_CHECK then
+            if bp.NullabilityTag = NULL_NON_NULL then
+                fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+            let po = fnOv.Params.[pOvIdx.[pi1]]
+            fdEmitStr buf pos $"    if _ok then\n"
+            fdEmitStr buf pos $"        let _chk_{pn} = {po.CodecCheck} {pn}\n"
+            fdEmitStr buf pos $"        if _chk_{pn} <> 0 then _ok <- false; _errReason <- _chk_{pn}\n"
+        elif (k = MK_RO_BUF || k = MK_RW_BUF) && pKind.[bp.ExtentAux] = MK_RAW then
+            let cntNm = pNames.[bp.ExtentAux]
+            if pNegLenCStr.[pi1] then
+                if bp.NullabilityTag = NULL_NON_NULL then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                else
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 && {cntNm} <> 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                if pMaxBytes.[pi1] > 0 then
+                    fdEmitStr buf pos $"    if _ok && {cntNm} > {pMaxBytes.[pi1]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+            else
+                fdEmitStr buf pos $"    if _ok && {cntNm} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+                if pMaxBytes.[pi1] > 0 then
+                    fdEmitStr buf pos $"    if _ok && {cntNm} > {pMaxBytes.[pi1]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+                if bp.NullabilityTag = NULL_NON_NULL then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                elif not pAllowNullLen.[pi1] then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 && {cntNm} > 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+        elif k = MK_WO_BUF then
+            if bp.NullabilityTag = NULL_NON_NULL then
+                fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+            if bp.ExtentTag = EXTENT_COUNTED_BY_PARAM && pKind.[bp.ExtentAux] = MK_RAW then
+                let cntNm = pNames.[bp.ExtentAux]
+                fdEmitStr buf pos $"    if _ok && {pn} <> 0 && {cntNm} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+                if pWCntKind.[pi1] = WCNT_FULL && pMaxBytes.[pi1] > 0 then
+                    fdEmitStr buf pos $"    if _ok && {pn} <> 0 && {cntNm} > {pMaxBytes.[pi1]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+        elif k = MK_CURSOR_OUT then
+            if bp.NullabilityTag = NULL_NON_NULL then
+                fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+        pi1 <- pi1 + 1
+
+    // Phase 1b: Allocate scalar cells & load ReadOnly/ReadWrite scalar inputs
+    if hasScalarCell then
+        let mutable psi = 0
+        while psi < pCnt do
+            let bp = store.Params.[ex.ParamStart + psi]
+            let pn = pNames.[psi]
+            let k = pKind.[psi]
+            if k = MK_SCALAR_RO || k = MK_SCALAR_WO || k = MK_SCALAR_RW then
+                fdEmitStr buf pos $"    let _m_{pn} : int array = Array.zeroCreate 1\n"
+                if k = MK_SCALAR_RO || k = MK_SCALAR_RW then
+                    let rFn = scalarReadFnName bp
+                    fdEmitStr buf pos $"    if _ok && {pn} <> 0 then _m_{pn}.[0] <- {rFn} {pn}\n"
+                    if k = MK_SCALAR_RW && pHandleType.[psi].Length > 0 then
+                        fdEmitStr buf pos $"    if _ok && {pn} <> 0 && _m_{pn}.[0] <> 0 then\n"
+                        fdEmitStr buf pos $"        let _hchk_{pn} = fsMarshalCheckHandle _m_{pn}.[0] \"{pHandleType.[psi]}\"\n"
+                        fdEmitStr buf pos $"        if _hchk_{pn} <> 0 then _ok <- false; _errReason <- _hchk_{pn}\n"
+            psi <- psi + 1
+
+    // Phase 1c: Validate buffer extents whose companion count comes from a scalar cell, and check NUL-terminated strings
+    let mutable pi2 = 0
+    while pi2 < pCnt do
+        let bp = store.Params.[ex.ParamStart + pi2]
+        let pn = pNames.[pi2]
+        let k = pKind.[pi2]
+        if (k = MK_RO_BUF || k = MK_RW_BUF) && pKind.[bp.ExtentAux] <> MK_RAW then
+            let cntEx = cntExprOfSlot pKind pNames bp.ExtentAux
+            if pNegLenCStr.[pi2] then
+                if bp.NullabilityTag = NULL_NON_NULL then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                else
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 && {cntEx} <> 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                if pMaxBytes.[pi2] > 0 then
+                    fdEmitStr buf pos $"    if _ok && {cntEx} > {pMaxBytes.[pi2]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+            else
+                fdEmitStr buf pos $"    if _ok && {cntEx} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+                if pMaxBytes.[pi2] > 0 then
+                    fdEmitStr buf pos $"    if _ok && {cntEx} > {pMaxBytes.[pi2]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+                if bp.NullabilityTag = NULL_NON_NULL then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+                elif not pAllowNullLen.[pi2] then
+                    fdEmitStr buf pos $"    if _ok && {pn} = 0 && {cntEx} > 0 then _ok <- false; _errReason <- FS_ERR_NULL\n"
+        elif k = MK_WO_BUF && bp.ExtentTag = EXTENT_COUNTED_BY_PARAM && pKind.[bp.ExtentAux] <> MK_RAW then
+            let cntEx = cntExprOfSlot pKind pNames bp.ExtentAux
+            fdEmitStr buf pos $"    if _ok && {pn} <> 0 && {cntEx} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+            if pWCntKind.[pi2] = WCNT_FULL && pMaxBytes.[pi2] > 0 then
+                fdEmitStr buf pos $"    if _ok && {pn} <> 0 && {cntEx} > {pMaxBytes.[pi2]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+        if k = MK_RO_CSTR then
+            let cstrCap = if pMaxBytes.[pi2] > 0 then pMaxBytes.[pi2] else DEFAULT_CSTR_MAX_BYTES
+            fdEmitStr buf pos $"    let mutable _cstrLen_{pn} = 0\n"
+            fdEmitStr buf pos $"    if _ok && {pn} <> 0 then\n"
+            fdEmitStr buf pos $"        _cstrLen_{pn} <- fsMarshalCheckCStr {pn} {cstrCap}\n"
+            fdEmitStr buf pos $"        if _cstrLen_{pn} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+        elif k = MK_RO_BUF && pNegLenCStr.[pi2] then
+            let cntEx = cntExprOfSlot pKind pNames bp.ExtentAux
+            fdEmitStr buf pos $"    let mutable _effLen_{pn} = if {cntEx} >= 0 then {cntEx} else 0\n"
+            fdEmitStr buf pos $"    if _ok && {pn} <> 0 && {cntEx} < 0 then\n"
+            fdEmitStr buf pos $"        _effLen_{pn} <- fsMarshalCheckCStr {pn} {pMaxBytes.[pi2]}\n"
+            fdEmitStr buf pos $"        if _effLen_{pn} < 0 then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+        elif k = MK_RO_FN_BUF then
+            let po = fnOv.Params.[pOvIdx.[pi2]]
+            fdEmitStr buf pos $"    let mutable _fnLen_{pn} = 0\n"
+            fdEmitStr buf pos $"    if _ok && {pn} <> 0 then\n"
+            fdEmitStr buf pos $"        _fnLen_{pn} <- {po.LengthFn}"
+            let mutable la = 0
+            while la < po.LengthArgs.Length do
+                let lslot = findParamSlotByName decl pNames pCnt po.LengthArgs.[la]
+                let lnm = if lslot >= 0 then pNames.[lslot] else po.LengthArgs.[la]
+                fdEmitStr buf pos $" {lnm}"
+                la <- la + 1
+            fdEmitStr buf pos "\n"
+            fdEmitStr buf pos $"        if _fnLen_{pn} < 0 || _fnLen_{pn} > {pMaxBytes.[pi2]} then _ok <- false; _errReason <- FS_ERR_INVALID\n"
+        elif k = MK_CODEC_IN then
+            let po = fnOv.Params.[pOvIdx.[pi2]]
+            fdEmitStr buf pos $"    let (_cerr_{pn}, _m_{pn}) = {po.CodecIn} _ok {pn} {pMaxBytes.[pi2]}"
+            let mutable ca = 0
+            while ca < po.CodecArgs.Length do
+                let cslot = findParamSlotByName decl pNames pCnt po.CodecArgs.[ca]
+                let cnm = if cslot >= 0 then pNames.[cslot] else po.CodecArgs.[ca]
+                fdEmitStr buf pos $" {cnm}"
+                ca <- ca + 1
+            fdEmitStr buf pos "\n"
+            fdEmitStr buf pos $"    if _ok && _cerr_{pn} <> 0 then _ok <- false; _errReason <- _cerr_{pn}\n"
+        elif k = MK_CURSOR_IN then
+            let po = fnOv.Params.[pOvIdx.[pi2]]
+            let lslot = findParamSlotByName decl pNames pCnt po.CodecCursorIn
+            let lnm = if lslot >= 0 then pNames.[lslot] else po.CodecCursorIn
+            fdEmitStr buf pos $"    let (_cerr_{pn}, _caddr_{pn}, _m_{pn}) = fsMarshalDerCursorIn _ok {pn} {lnm} {pMaxBytes.[pi2]}\n"
+            fdEmitStr buf pos $"    if _ok && _cerr_{pn} <> 0 then _ok <- false; _errReason <- _cerr_{pn}\n"
+        pi2 <- pi2 + 1
+
+    // Phase 2: Fail-closed gate before any staging buffer allocation (scrubbing any Phase 1c decoded values)
+    fdEmitStr buf pos "    if not _ok then\n"
+    let mutable pefz = 0
+    while pefz < pCnt do
+        let pn = pNames.[pefz]
+        let k = pKind.[pefz]
+        let oi = pOvIdx.[pefz]
+        if k = MK_CODEC_IN && oi >= 0 && fnOv.Params.[oi].CodecZeroize.Length > 0 then
+            fdEmitStr buf pos $"        {fnOv.Params.[oi].CodecZeroize} _m_{pn}\n"
+        elif k = MK_CURSOR_IN then
+            fdEmitStr buf pos $"        fsMarshalZeroize _m_{pn}\n"
+        pefz <- pefz + 1
+    if hasScalarCell then
+        let mutable pef = 0
+        while pef < pCnt do
+            let bp = store.Params.[ex.ParamStart + pef]
+            let pn = pNames.[pef]
+            if pKind.[pef] = MK_SCALAR_WO then
+                let wFn = scalarWriteFnName bp
+                fdEmitStr buf pos $"        if {pn} <> 0 then {wFn} {pn} 0\n"
+            pef <- pef + 1
+    fdEmitStr buf pos $"        fsMarshalFail {errLib} _errReason\n"
+    fdEmitStr buf pos $"        {failRetStr}\n"
+    fdEmitStr buf pos "    else\n"
+
+    // Phase 3: Inbound snapshots (before any writeback -> aliasing-safe), string decodes, and bounded outbound staging
+    let mutable pi3 = 0
+    while pi3 < pCnt do
+        let bp = store.Params.[ex.ParamStart + pi3]
+        let pn = pNames.[pi3]
+        let k = pKind.[pi3]
+        if k = MK_RO_CSTR then
+            fdEmitStr buf pos $"        let _m_{pn} : string = if {pn} = 0 then \"\" else fsMarshalReadCStr {pn} _cstrLen_{pn}\n"
+        elif k = MK_RO_BUF || k = MK_RW_BUF then
+            let lenEx = if pNegLenCStr.[pi3] then $"_effLen_{pn}" else cntExprOfSlot pKind pNames bp.ExtentAux
+            fdEmitStr buf pos $"        let _m_{pn} : int array = if {pn} <> 0 && {lenEx} > 0 then fsMarshalSnapshotIn {pn} {lenEx} else Array.zeroCreate 0\n"
+            if pAllowNullLen.[pi3] then
+                fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+        elif k = MK_RO_FN_BUF then
+            fdEmitStr buf pos $"        let _m_{pn} : int array = if {pn} <> 0 && _fnLen_{pn} > 0 then fsMarshalSnapshotIn {pn} _fnLen_{pn} else Array.zeroCreate 0\n"
+            if bp.NullabilityTag = NULL_NULLABLE then
+                fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+        elif k = MK_CODEC_IN then
+            if bp.NullabilityTag = NULL_NULLABLE then
+                fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+        elif k = MK_CURSOR_IN then
+            fdEmitStr buf pos $"        let _consumed_{pn} : int array = Array.zeroCreate 1\n"
+        elif k = MK_CURSOR_OUT then
+            fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+            fdEmitStr buf pos $"        let _m_{pn} : int array = if _present_{pn} then Array.zeroCreate {pMaxBytes.[pi3]} else Array.zeroCreate 0\n"
+        elif k = MK_SCALAR_RW && bp.NullabilityTag = NULL_NULLABLE && pHandleType.[pi3].Length = 0 then
+            fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+        elif k = MK_WO_BUF then
+            if bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                let cntEx = cntExprOfSlot pKind pNames bp.ExtentAux
+                if pMaxBytes.[pi3] > 0 && pSlackBytes.[pi3] > 0 then
+                    let capBeforeSlack = pMaxBytes.[pi3] - pSlackBytes.[pi3]
+                    if capBeforeSlack >= 0 then
+                        fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 elif {cntEx} > {capBeforeSlack} then {pMaxBytes.[pi3]} else {cntEx} + {pSlackBytes.[pi3]}\n"
+                    else
+                        fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 else {pMaxBytes.[pi3]}\n"
+                elif pSlackBytes.[pi3] > 0 then
+                    fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 else {cntEx} + {pSlackBytes.[pi3]}\n"
+                elif pMaxBytes.[pi3] > 0 then
+                    fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 elif {cntEx} > {pMaxBytes.[pi3]} then {pMaxBytes.[pi3]} else {cntEx}\n"
+                else
+                    fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 else {cntEx}\n"
+            else
+                fdEmitStr buf pos $"        let _cap_{pn} = if {pn} = 0 then 0 else {pMaxBytes.[pi3]}\n"
+            fdEmitStr buf pos $"        let _m_{pn} : int array = if _cap_{pn} > 0 then Array.zeroCreate _cap_{pn} else Array.zeroCreate 0\n"
+            if bp.NullabilityTag = NULL_NULLABLE then
+                fdEmitStr buf pos $"        let _present_{pn} : bool = ({pn} <> 0)\n"
+        pi3 <- pi3 + 1
+
+    // Phase 4: Invoke Zone-A implementation (strictly typed values; omitted MK_CODEC_CHECK and require_eq_const params do not cross)
+    if isVoidRet then
+        fdEmitStr buf pos $"        {fnPrefix}{cName}"
+    else
+        fdEmitStr buf pos $"        let _res = {fnPrefix}{cName}"
+    let mutable passedArgs = 0
+    let mutable ai = 0
+    while ai < pCnt do
+        let bp = store.Params.[ex.ParamStart + ai]
+        let pn = pNames.[ai]
+        let k = pKind.[ai]
+        let oi = pOvIdx.[ai]
+        if k = MK_CODEC_CHECK then
+            if oi >= 0 && fnOv.Params.[oi].PassHandle then
+                fdEmitStr buf pos $" {pn}"
+                passedArgs <- passedArgs + 1
+        elif pHasReqEq.[ai] then
+            ()
+        elif k = MK_RAW || k = MK_HANDLE then
+            fdEmitStr buf pos $" {pn}"
+            passedArgs <- passedArgs + 1
+        elif k = MK_CURSOR_IN then
+            fdEmitStr buf pos $" _m_{pn} _consumed_{pn}"
+            passedArgs <- passedArgs + 2
+        elif k = MK_CURSOR_OUT then
+            fdEmitStr buf pos $" _m_{pn} _present_{pn}"
+            passedArgs <- passedArgs + 2
+        elif ((k = MK_WO_BUF || k = MK_RO_FN_BUF || k = MK_CODEC_IN) && bp.NullabilityTag = NULL_NULLABLE) || (k = MK_SCALAR_RW && bp.NullabilityTag = NULL_NULLABLE && pHandleType.[ai].Length = 0) || pAllowNullLen.[ai] then
+            fdEmitStr buf pos $" _m_{pn} _present_{pn}"
+            passedArgs <- passedArgs + 2
+        else
+            fdEmitStr buf pos $" _m_{pn}"
+            passedArgs <- passedArgs + 1
+        ai <- ai + 1
+    if passedArgs = 0 then
+        fdEmitStr buf pos " ()\n"
+    else
+        fdEmitStr buf pos "\n"
+
+    // Phase 5: Atomic two-phase verified writeback & unconditional deterministic zeroization
+    let mutable nullableWoCnt = 0
+    let mutable nwIdx = 0
+    while nwIdx < pCnt do
+        if pKind.[nwIdx] = MK_WO_BUF && store.Params.[ex.ParamStart + nwIdx].NullabilityTag = NULL_NULLABLE then
+            nullableWoCnt <- nullableWoCnt + 1
+        nwIdx <- nwIdx + 1
+    let hasMultiNullableWo = nullableWoCnt >= 2
+    if hasWoOrRwBuf then
+        fdEmitStr buf pos "        let mutable _wbOk = true\n"
+    if hasMultiNullableWo then
+        fdEmitStr buf pos "        let _isQueryOnly = ("
+        let mutable firstQ = true
+        let mutable qi = 0
+        while qi < pCnt do
+            if pKind.[qi] = MK_WO_BUF && store.Params.[ex.ParamStart + qi].NullabilityTag = NULL_NULLABLE then
+                if not firstQ then fdEmitStr buf pos " || "
+                fdEmitStr buf pos $"{pNames.[qi]} = 0"
+                firstQ <- false
+            qi <- qi + 1
+        fdEmitStr buf pos ")\n"
+    // Phase 5a: Validate all WriteOnly/ReadWrite buffer lengths before copying any output to C memory
+    let mutable pi5a = 0
+    while pi5a < pCnt do
+        let pn = pNames.[pi5a]
+        let k = pKind.[pi5a]
+        if k = MK_WO_BUF || k = MK_RW_BUF then
+            let wLenExpr =
+                if pWCntKind.[pi5a] = WCNT_FULL then
+                    if isVoidRet then $"_m_{pn}.Length"
+                    else $"if _res > 0 then _m_{pn}.Length else 0"
+                elif pWCntKind.[pi5a] = WCNT_RETURN then
+                    "if _res > 0 then _res else 0"
+                else
+                    let wcNm = pNames.[pWCntSlot.[pi5a]]
+                    if isVoidRet then $"_m_{wcNm}.[0]"
+                    else $"if _res > 0 then _m_{wcNm}.[0] else 0"
+            let qSkip = if hasMultiNullableWo && k = MK_WO_BUF then "not _isQueryOnly && " else ""
+            fdEmitStr buf pos $"        let _wLen_{pn} = {wLenExpr}\n"
+            fdEmitStr buf pos $"        if {qSkip}{pn} <> 0 && (_wLen_{pn} < 0 || _wLen_{pn} > _m_{pn}.Length) then\n"
+            fdEmitStr buf pos $"            fsMarshalFail {errLib} FS_ERR_INTERNAL; _wbOk <- false\n"
+        pi5a <- pi5a + 1
+    // Phase 5b: Copy out only if all output bounds succeeded, and unconditionally zeroize every staging buffer
+    let mutable pi5 = 0
+    while pi5 < pCnt do
+        let bp = store.Params.[ex.ParamStart + pi5]
+        let pn = pNames.[pi5]
+        let k = pKind.[pi5]
+        if k = MK_WO_BUF || k = MK_RW_BUF then
+            let qSkip = if hasMultiNullableWo && k = MK_WO_BUF then "not _isQueryOnly && " else ""
+            fdEmitStr buf pos $"        if _wbOk && {qSkip}{pn} <> 0 && _wLen_{pn} > 0 then fsMarshalWriteOut {pn} _m_{pn} _wLen_{pn}\n"
+            fdEmitStr buf pos $"        fsMarshalZeroize _m_{pn}\n"
+        elif k = MK_RO_BUF || k = MK_RO_FN_BUF then
+            fdEmitStr buf pos $"        fsMarshalZeroize _m_{pn}\n"
+        elif k = MK_CODEC_IN then
+            let po = fnOv.Params.[pOvIdx.[pi5]]
+            if po.CodecOut.Length > 0 then
+                let okCond = if isVoidRet then "_wbOk" else "_wbOk && _res > 0"
+                fdEmitStr buf pos $"        if {okCond} then\n"
+                fdEmitStr buf pos $"            let _co_{pn} = {po.CodecOut} {pn}"
+                let mutable ca = 0
+                while ca < po.CodecArgs.Length do
+                    let cslot = findParamSlotByName decl pNames pCnt po.CodecArgs.[ca]
+                    let cnm = if cslot >= 0 then pNames.[cslot] else po.CodecArgs.[ca]
+                    fdEmitStr buf pos $" {cnm}"
+                    ca <- ca + 1
+                fdEmitStr buf pos $" _m_{pn}\n"
+                fdEmitStr buf pos $"            if _co_{pn} <> 0 then fsMarshalFail {errLib} _co_{pn}; _wbOk <- false\n"
+            if po.CodecZeroize.Length > 0 then
+                fdEmitStr buf pos $"        {po.CodecZeroize} _m_{pn}\n"
+        elif k = MK_CURSOR_IN then
+            let okCond = if isVoidRet then "true" else "_res <> 0"
+            fdEmitStr buf pos $"        if {okCond} && _consumed_{pn}.[0] > 0 && _consumed_{pn}.[0] <= _m_{pn}.Length then\n"
+            fdEmitStr buf pos $"            fsMarshalDerCursorAdvance {pn} _caddr_{pn} _consumed_{pn}.[0]\n"
+            fdEmitStr buf pos $"        fsMarshalZeroize _m_{pn}\n"
+        elif k = MK_CURSOR_OUT then
+            let okCond = if isVoidRet then "_wbOk" else "_wbOk && _res > 0"
+            fdEmitStr buf pos $"        if {okCond} && _present_{pn} then\n"
+            fdEmitStr buf pos $"            if _res <= _m_{pn}.Length then\n"
+            fdEmitStr buf pos $"                let _co_{pn} = fsMarshalDerCursorOut {pn} _m_{pn} _res\n"
+            fdEmitStr buf pos $"                if _co_{pn} <> 0 then fsMarshalFail {errLib} _co_{pn}; _wbOk <- false\n"
+            fdEmitStr buf pos $"            else fsMarshalFail {errLib} FS_ERR_INTERNAL; _wbOk <- false\n"
+            fdEmitStr buf pos $"        fsMarshalZeroize _m_{pn}\n"
+        pi5 <- pi5 + 1
+
+    if hasScalarCell then
+        let mutable ps5 = 0
+        while ps5 < pCnt do
+            let bp = store.Params.[ex.ParamStart + ps5]
+            let pn = pNames.[ps5]
+            let k = pKind.[ps5]
+            if k = MK_SCALAR_WO then
+                let wFn = scalarWriteFnName bp
+                if hasWoOrRwBuf then
+                    fdEmitStr buf pos $"        if {pn} <> 0 then {wFn} {pn} (if _wbOk then _m_{pn}.[0] else 0)\n"
+                else
+                    fdEmitStr buf pos $"        if {pn} <> 0 then {wFn} {pn} _m_{pn}.[0]\n"
+            elif k = MK_SCALAR_RW then
+                let wFn = scalarWriteFnName bp
+                if hasWoOrRwBuf then
+                    fdEmitStr buf pos $"        if {pn} <> 0 && _wbOk then {wFn} {pn} _m_{pn}.[0]\n"
+                else
+                    fdEmitStr buf pos $"        if {pn} <> 0 then {wFn} {pn} _m_{pn}.[0]\n"
+            ps5 <- ps5 + 1
+
+    // Phase 6: Return
+    let retStaticCStr = hasFnOv && fnOv.ReturnCStr = "static"
+    if isVoidRet then
+        fdEmitStr buf pos "        ()\n\n"
+    elif retOutSlot >= 0 then
+        let roNm = pNames.[retOutSlot]
+        if hasWoOrRwBuf then
+            fdEmitStr buf pos $"        if _wbOk && _res = 1 then {roNm} else 0\n\n"
+        else
+            fdEmitStr buf pos $"        if _res = 1 then {roNm} else 0\n\n"
+    elif retStaticCStr then
+        if hasWoOrRwBuf then
+            fdEmitStr buf pos $"        if _wbOk then fsMarshalStaticCStrPtr _res else {failRetStr}\n\n"
+        else
+            fdEmitStr buf pos "        fsMarshalStaticCStrPtr _res\n\n"
+    elif hasWoOrRwBuf then
+        fdEmitStr buf pos $"        if _wbOk then _res else {failRetStr}\n\n"
+    else
+        fdEmitStr buf pos "        _res\n\n"
+
+/// Build and emit a verified Farscape C-ABI export shim (thin or active-marshaling),
+/// `.fbare` descriptor, and target export scripts (`.ver`, `.def`, Mach-O `.exports`).
+let buildAndEmitExport
+    (overlay: FarscapeOverlay)
+    (cDecls: CFunctionDecl array)
+    (cfg: ExportConfig) : Result<ExportGeneratedOutput, string> =
+    if cfg.ImplModule.Length = 0 then
+        Error "ExportConfig.ImplModule cannot be empty"
+    elif overlay.IncludeFunctions.Length = 0 then
+        Error "Export overlay must declare at least one function in [library].functions"
+    else
+        // Fail-closed check: every included function must exist in curated headers and be non-variadic.
+        let mutable preErr = ""
+        let mutable ii = 0
+        while ii < overlay.IncludeFunctions.Length && preErr.Length = 0 do
+            let fnNm = overlay.IncludeFunctions.[ii]
+            let di = findDeclByCName cDecls fnNm
+            if di < 0 then
+                preErr <- $"Export function '{fnNm}' declared in overlay was not found in curated C headers"
+            elif cDecls.[di].IsVariadic then
+                preErr <- $"Export function '{fnNm}' is variadic, which is forbidden on C-ABI export thin-shims"
+            elif not (isValidCSymIdent fnNm) then
+                preErr <- $"Export function '{fnNm}' is not a valid C identifier"
+            ii <- ii + 1
+        if preErr.Length > 0 then Error preErr
+        else
+            match buildAndEmit overlay cDecls (Array.zeroCreate 0) with
+            | Error e -> Error e
+            | Ok baseGen ->
+                let store = baseGen.Store
+                if store.ExternCount <= 0 then
+                    Error "Export projection produced 0 symbols"
+                else
+                    let activeMarshal = cfg.MarshalModule.Length > 0
+                    let estClefCap =
+                        if activeMarshal then store.ExternCount * 4096 + 16384
+                        else store.ExternCount * 512 + 4096
+                    let clefBuf : int array = Array.zeroCreate estClefCap
+                    let clefPos : int array = Array.zeroCreate 1
+
+                    let estScriptCap = store.ExternCount * 96 + 1024
+                    let verBuf : int array = Array.zeroCreate estScriptCap
+                    let verPos : int array = Array.zeroCreate 1
+                    let defBuf : int array = Array.zeroCreate estScriptCap
+                    let defPos : int array = Array.zeroCreate 1
+                    let machoBuf : int array = Array.zeroCreate estScriptCap
+                    let machoPos : int array = Array.zeroCreate 1
+
+                    let fnPrefix = if cfg.FnPrefix.Length > 0 then cfg.FnPrefix else "impl_"
+                    let symVer = cfg.SymbolVersion
+                    let dllName = if cfg.DllName.Length > 0 then cfg.DllName else $"{overlay.Library}.dll"
+
+                    if activeMarshal then
+                        fdEmitStr clefBuf clefPos "// Generated by Farscape export active-marshaling projection (pure-NTU Clef, zero hand-written C glue).\n"
+                        fdEmitStr clefBuf clefPos $"// Library: {overlay.Library} | Target: {overlay.TargetTriple} | Impl: {cfg.ImplModule} | Marshal: {cfg.MarshalModule}\n"
+                    else
+                        fdEmitStr clefBuf clefPos "// Generated by Farscape export projection (pure-NTU Clef, zero hand-written C glue).\n"
+                        fdEmitStr clefBuf clefPos $"// Library: {overlay.Library} | Target: {overlay.TargetTriple} | Impl: {cfg.ImplModule}\n"
+                    fdEmitStr clefBuf clefPos $"module {overlay.ModuleName}\n\n"
+                    let mutable omi = 0
+                    while omi < overlay.OpenModules.Length do
+                        fdEmitStr clefBuf clefPos $"open {overlay.OpenModules.[omi]}\n"
+                        omi <- omi + 1
+                    if activeMarshal then
+                        fdEmitStr clefBuf clefPos $"open {cfg.MarshalModule}\n"
+                    fdEmitStr clefBuf clefPos $"open {cfg.ImplModule}\n\n"
+
+                    if symVer.Length > 0 then
+                        fdEmitStr verBuf verPos $"{symVer} {{\n    global:\n"
+                    else
+                        fdEmitStr verBuf verPos "{\n    global:\n"
+                    fdEmitStr defBuf defPos $"LIBRARY {dllName}\nEXPORTS\n"
+
+                    let emptyFnOv : FunctionOverlay = {
+                        CName = ""; CSymbol = ""; LibraryOverride = ""; ClefName = ""
+                        RetAbiOverride = ""; RetClefTypeOverride = ""
+                        RetNullTerminated = false; RetNullable = false
+                        OwnedReturnRelease = ""; BorrowedFromOwner = ""
+                        CompanionFn = ""; CompanionArgs = Array.zeroCreate 0
+                        InvalidatedBy = Array.zeroCreate 0; DuringCall = false
+                        HasErrorReturn = false; ErrorReturn = 0; HasErrLib = false; ErrLib = 0; ReturnOutParam = ""
+                        ReturnCStr = ""; ZoneBMemoryPrimitive = false
+                        FixedSlots = Array.zeroCreate 0; Params = Array.zeroCreate 0
+                    }
+
+                    let mutable errMsg = ""
+                    let mutable ei = 0
+                    while ei < store.ExternCount && errMsg.Length = 0 do
+                        let ex = store.Externs.[ei]
+                        let cName = ex.CName
+                        // Reject duplicate C symbol exports
+                        let mutable dj = 0
+                        while dj < ei && errMsg.Length = 0 do
+                            if store.Externs.[dj].CName = cName then
+                                errMsg <- $"Duplicate exported C symbol '{cName}'"
+                            dj <- dj + 1
+                        let expectedClefCnt = if ex.ParamCount = 0 then 1 else ex.ParamCount
+                        if errMsg.Length = 0 && ex.ClefParamCount <> expectedClefCnt then
+                            errMsg <- $"Export function '{cName}' cannot omit fixed C slots (ParamCount={ex.ParamCount}, ClefParamCount={ex.ClefParamCount})"
+                        if errMsg.Length = 0 then
+                            match exportRetIsSupported ex with
+                            | Error e -> errMsg <- $"Export function '{cName}': {e}"
+                            | Ok isVoidRet ->
+                                let di = findDeclByCName cDecls cName
+                                if di < 0 then
+                                    errMsg <- $"Export function '{cName}' missing C declaration"
+                                else
+                                    let decl = cDecls.[di]
+                                    let fnOvIdx = findFnOverlayByCName overlay.Functions cName
+                                    let hasFnOv = fnOvIdx >= 0
+                                    let fnOv = if hasFnOv then overlay.Functions.[fnOvIdx] else emptyFnOv
+                                    let pCnt = ex.ParamCount
+                                    let arrLen = if pCnt > 0 then pCnt else 1
+                                    let pNames : string array = Array.zeroCreate arrLen
+                                    let pAbiAttrs : string array = Array.zeroCreate arrLen
+                                    let pOvIdx : int array = Array.zeroCreate arrLen
+                                    let pKind : int array = Array.zeroCreate arrLen
+                                    let pHandleType : string array = Array.create arrLen ""
+                                    let pMaxBytes : int array = Array.zeroCreate arrLen
+                                    let pSlackBytes : int array = Array.zeroCreate arrLen
+                                    let pHasReqEq : bool array = Array.zeroCreate arrLen
+                                    let pReqEqVal : int array = Array.zeroCreate arrLen
+                                    let pNegLenCStr : bool array = Array.zeroCreate arrLen
+                                    let pAllowNullLen : bool array = Array.zeroCreate arrLen
+                                    let pWCntKind : int array = Array.zeroCreate arrLen
+                                    let pWCntSlot : int array = Array.zeroCreate arrLen
+
+                                    // Pass A: Validate parameter ABI attributes and classify marshaling kinds
+                                    if not activeMarshal && hasFnOv && (fnOv.ReturnOutParam.Length > 0 || fnOv.ReturnCStr.Length > 0 || fnOv.ZoneBMemoryPrimitive || fnOv.HasErrorReturn || fnOv.HasErrLib) then
+                                        errMsg <- $"Export function '{cName}': active-marshaling function directive requires --marshal-module"
+                                    let mutable pi = 0
+                                    while pi < pCnt && errMsg.Length = 0 do
+                                        let bp = store.Params.[ex.ParamStart + pi]
+                                        match exportParamAbiAttr bp with
+                                        | Error e -> errMsg <- $"Export function '{cName}' param {pi}: {e}"
+                                        | Ok abiAttr ->
+                                            let rawNm = if pi < decl.Params.Length && decl.Params.[pi].Name.Length > 0 then decl.Params.[pi].Name else $"arg{pi}"
+                                            let sanNm = sanitizeClefIdent rawNm
+                                            pNames.[pi] <- sanNm
+                                            pAbiAttrs.[pi] <- abiAttr
+                                            let oi = if hasFnOv then findParamOverlayForSlot fnOv rawNm sanNm else -1
+                                            pOvIdx.[pi] <- oi
+                                            pWCntSlot.[pi] <- -1
+                                            if oi >= 0 then
+                                                let po = fnOv.Params.[oi]
+                                                pMaxBytes.[pi] <- po.MaxBytes
+                                                pSlackBytes.[pi] <- po.SlackBytes
+                                                pHasReqEq.[pi] <- po.HasRequireEqInt
+                                                pReqEqVal.[pi] <- po.RequireEqInt
+                                                pNegLenCStr.[pi] <- po.NegativeLenIsCStr
+                                                pAllowNullLen.[pi] <- po.AllowNullWithLen
+                                                if po.MaxBytes < 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': max_bytes cannot be negative"
+                                                elif po.SlackBytes < 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': slack_bytes cannot be negative"
+                                                elif po.MinLength > 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': min_length is not supported in outbound export projection"
+                                            if errMsg.Length = 0 && not activeMarshal && oi >= 0 then
+                                                let po = fnOv.Params.[oi]
+                                                let hasAmDir =
+                                                    po.MarshalRaw || po.HasWriteCount || po.CodecCheck.Length > 0 ||
+                                                    po.CodecIn.Length > 0 || po.CodecOut.Length > 0 || po.CodecZeroize.Length > 0 ||
+                                                    po.CodecArgs.Length > 0 || po.CodecCursorIn.Length > 0 || po.CodecCursorOut ||
+                                                    po.LengthFn.Length > 0 || po.LengthArgs.Length > 0 || po.PassHandle ||
+                                                    po.NegativeLenIsCStr || po.AllowNullWithLen || po.HasMaxBytes || po.HasSlackBytes || po.HasRequireEqInt
+                                                if hasAmDir then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': active-marshaling parameter directive requires --marshal-module"
+                                            if errMsg.Length = 0 && activeMarshal then
+                                                let isRawOptOut = oi >= 0 && fnOv.Params.[oi].MarshalRaw
+                                                let explicitNullTerm = oi >= 0 && fnOv.Params.[oi].NullTerminated
+                                                let hasLenFn = oi >= 0 && fnOv.Params.[oi].LengthFn.Length > 0
+                                                let hasCodecChk = oi >= 0 && fnOv.Params.[oi].CodecCheck.Length > 0
+                                                let hasCodecIn = oi >= 0 && fnOv.Params.[oi].CodecIn.Length > 0
+                                                let hasCursorIn = oi >= 0 && fnOv.Params.[oi].CodecCursorIn.Length > 0
+                                                let hasCursorOut = oi >= 0 && fnOv.Params.[oi].CodecCursorOut
+                                                let mutable modeCnt = 0
+                                                if isRawOptOut then modeCnt <- modeCnt + 1
+                                                if hasCodecChk then modeCnt <- modeCnt + 1
+                                                if hasCodecIn then modeCnt <- modeCnt + 1
+                                                if hasCursorIn then modeCnt <- modeCnt + 1
+                                                if hasCursorOut then modeCnt <- modeCnt + 1
+                                                if hasLenFn then modeCnt <- modeCnt + 1
+                                                if pHasReqEq.[pi] then modeCnt <- modeCnt + 1
+                                                if modeCnt > 1 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': conflicting marshaling directives on same parameter"
+                                                elif oi >= 0 && fnOv.Params.[oi].HasMaxBytes && fnOv.Params.[oi].MaxBytes = 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': max_bytes must be positive in active-marshaling mode"
+                                                elif oi >= 0 && fnOv.Params.[oi].MinLength >= 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': min_length is not supported in outbound export projection"
+                                                elif explicitNullTerm && (hasLenFn || bp.ExtentTag = EXTENT_COUNTED_BY_PARAM) then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': null_terminated cannot be combined with counted_by or length_fn"
+                                                elif (hasCodecChk || hasCodecIn || hasCursorIn || hasCursorOut || pHasReqEq.[pi]) && bp.RoleTag = ROLE_BY_REF then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': codec/require_eq_const directive cannot be combined with by_ref"
+                                                elif oi >= 0 && (fnOv.Params.[oi].CodecOut.Length > 0 || fnOv.Params.[oi].CodecZeroize.Length > 0 || fnOv.Params.[oi].CodecArgs.Length > 0) && not hasCodecIn then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': codec_out/codec_zeroize/codec_args require codec_in"
+                                                elif oi >= 0 && fnOv.Params.[oi].LengthArgs.Length > 0 && not hasLenFn then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': length_args requires length_fn"
+                                                elif oi >= 0 && fnOv.Params.[oi].PassHandle && not hasCodecChk then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': pass_handle requires codec_check"
+                                                elif pHasReqEq.[pi] && pReqEqVal.[pi] = 0 && (bp.RoleTag = ROLE_BY_REF || bp.CarrierTag = CARRIER_OPAQUE_HANDLE || bp.CarrierTag = CARRIER_FN_ENTRY) && bp.NullabilityTag = NULL_NON_NULL then
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': require_eq_const = 0 on pointer requires nullable = true"
+                                                elif isRawOptOut then
+                                                    if not (hasFnOv && fnOv.ZoneBMemoryPrimitive) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': marshal_raw = true requires zone_b_memory_primitive = true on the function"
+                                                    else
+                                                        pKind.[pi] <- MK_RAW
+                                                elif hasCodecChk then
+                                                    if not (isValidCSymIdent fnOv.Params.[oi].CodecCheck) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': invalid codec_check identifier '{fnOv.Params.[oi].CodecCheck}'"
+                                                    else
+                                                        pKind.[pi] <- MK_CODEC_CHECK
+                                                elif hasCodecIn then
+                                                    if not (isValidCSymIdent fnOv.Params.[oi].CodecIn) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': invalid codec_in identifier '{fnOv.Params.[oi].CodecIn}'"
+                                                    elif fnOv.Params.[oi].CodecOut.Length > 0 && not (isValidCSymIdent fnOv.Params.[oi].CodecOut) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': invalid codec_out identifier '{fnOv.Params.[oi].CodecOut}'"
+                                                    elif fnOv.Params.[oi].CodecZeroize.Length > 0 && not (isValidCSymIdent fnOv.Params.[oi].CodecZeroize) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': invalid codec_zeroize identifier '{fnOv.Params.[oi].CodecZeroize}'"
+                                                    elif pMaxBytes.[pi] <= 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': codec_in requires positive max_bytes"
+                                                    else
+                                                        pKind.[pi] <- MK_CODEC_IN
+                                                elif hasCursorIn then
+                                                    if pMaxBytes.[pi] <= 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': codec_cursor_in requires positive max_bytes"
+                                                    elif bp.NullabilityTag = NULL_NULLABLE then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': codec_cursor_in cannot be nullable"
+                                                    else
+                                                        pKind.[pi] <- MK_CURSOR_IN
+                                                elif hasCursorOut then
+                                                    if pMaxBytes.[pi] <= 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': codec_cursor_out requires positive max_bytes"
+                                                    elif isVoidRet then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': codec_cursor_out is forbidden on void return"
+                                                    else
+                                                        pKind.[pi] <- MK_CURSOR_OUT
+                                                elif hasLenFn then
+                                                    if bp.RoleTag <> ROLE_BY_REF || bp.AccessTag <> WIRE_ACC_READONLY then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': length_fn requires by_ref = \"ReadOnly\""
+                                                    elif fnOv.Params.[oi].AbiOverride.Length > 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': length_fn cannot be combined with abi override"
+                                                    elif bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': length_fn cannot be combined with counted_by"
+                                                    elif not (isValidCSymIdent fnOv.Params.[oi].LengthFn) then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': invalid length_fn identifier '{fnOv.Params.[oi].LengthFn}'"
+                                                    elif pMaxBytes.[pi] <= 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': length_fn requires positive max_bytes"
+                                                    else
+                                                        pKind.[pi] <- MK_RO_FN_BUF
+                                                elif bp.RoleTag <> ROLE_BY_REF then
+                                                    if (bp.CarrierTag = CARRIER_OPAQUE_HANDLE || bp.CarrierTag = CARRIER_FN_ENTRY) && not pHasReqEq.[pi] then
+                                                        let hName =
+                                                            if bp.CarrierTag = CARRIER_OPAQUE_HANDLE && pi < decl.Params.Length then
+                                                                resolveDeclaredHandleName overlay.OpaqueHandles decl.Params.[pi].DesugaredType decl.Params.[pi].QualType
+                                                            else ""
+                                                        if hName.Length > 0 then
+                                                            pKind.[pi] <- MK_HANDLE
+                                                            pHandleType.[pi] <- hName
+                                                        else
+                                                            let qTy = if pi < decl.Params.Length then decl.Params.[pi].QualType else "pointer"
+                                                            errMsg <- $"Export function '{cName}' param '{rawNm}' ({qTy}): unannotated non-handle pointer in active-marshaling mode; declare [handles], by_ref, require_eq_const, or marshal_raw = true"
+                                                    else
+                                                        pKind.[pi] <- MK_RAW
+                                                elif bp.AccessTag = WIRE_ACC_READONLY then
+                                                    if bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                                                        pKind.[pi] <- MK_RO_BUF
+                                                    elif bp.ExtentTag = EXTENT_NUL_TERMINATED then
+                                                        let charPtrOk =
+                                                            explicitNullTerm ||
+                                                            (pi < decl.Params.Length && isCharTextPtrType decl.Params.[pi].DesugaredType decl.Params.[pi].QualType)
+                                                        if charPtrOk then
+                                                            pKind.[pi] <- MK_RO_CSTR
+                                                        else
+                                                            errMsg <- $"Export function '{cName}' param '{rawNm}': ReadOnly non-char pointer requires counted_by, explicit null_terminated = true, or marshal_raw = true"
+                                                    elif bp.ExtentTag = EXTENT_SCALAR && isIntegerCarrier bp.CarrierTag && (bp.WidthOrAux = WIDTH_W32 || bp.WidthOrAux = WIDTH_W64) then
+                                                        pKind.[pi] <- MK_SCALAR_RO
+                                                    else
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': unsupported ReadOnly by_ref marshaling shape (declare counted_by, null_terminated, 32/64-bit scalar abi, or marshal_raw = true)"
+                                                elif bp.AccessTag = WIRE_ACC_WRITEONLY then
+                                                    if bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                                                        pKind.[pi] <- MK_WO_BUF
+                                                    elif bp.ExtentTag = EXTENT_SCALAR && pMaxBytes.[pi] > 0 then
+                                                        pKind.[pi] <- MK_WO_BUF
+                                                    elif bp.ExtentTag = EXTENT_SCALAR && isIntegerCarrier bp.CarrierTag && (bp.WidthOrAux = WIDTH_W32 || bp.WidthOrAux = WIDTH_W64) then
+                                                        pKind.[pi] <- MK_SCALAR_WO
+                                                    else
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': WriteOnly by_ref requires counted_by, positive max_bytes, 32/64-bit scalar abi, or marshal_raw = true"
+                                                elif bp.AccessTag = WIRE_ACC_READWRITE then
+                                                    if bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                                                        pKind.[pi] <- MK_RW_BUF
+                                                    elif bp.ExtentTag = EXTENT_SCALAR && isIntegerCarrier bp.CarrierTag && (bp.WidthOrAux = WIDTH_W32 || bp.WidthOrAux = WIDTH_W64) then
+                                                        pKind.[pi] <- MK_SCALAR_RW
+                                                        if bp.WidthOrAux = WIDTH_W64 && pi < decl.Params.Length then
+                                                            let hcName = resolveDeclaredHandleCellName overlay.OpaqueHandles decl.Params.[pi].DesugaredType decl.Params.[pi].QualType
+                                                            if hcName.Length > 0 then pHandleType.[pi] <- hcName
+                                                    else
+                                                        errMsg <- $"Export function '{cName}' param '{rawNm}': ReadWrite by_ref requires counted_by, 32/64-bit scalar abi, or marshal_raw = true"
+                                                else
+                                                    errMsg <- $"Export function '{cName}' param '{rawNm}': invalid wire access tag {bp.AccessTag}"
+                                        pi <- pi + 1
+
+                                    // Pass B: Cross-parameter validation (write_count, counted_by target kind, negative_len_is_cstr, slack_bytes, return_out_param, return_cstr)
+                                    let mutable retOutSlot = -1
+                                    if errMsg.Length = 0 && activeMarshal then
+                                        if hasFnOv && fnOv.ReturnCStr.Length > 0 then
+                                            if fnOv.ReturnCStr <> "static" then
+                                                errMsg <- $"Export function '{cName}': return_cstr must be \"static\" (got '{fnOv.ReturnCStr}')"
+                                            elif isVoidRet then
+                                                errMsg <- $"Export function '{cName}': return_cstr is forbidden on void return"
+                                            elif fnOv.ReturnOutParam.Length > 0 then
+                                                errMsg <- $"Export function '{cName}': return_cstr cannot be combined with return_out_param"
+                                        if errMsg.Length = 0 && hasFnOv && fnOv.ReturnOutParam.Length > 0 then
+                                            if isVoidRet then
+                                                errMsg <- $"Export function '{cName}': return_out_param '{fnOv.ReturnOutParam}' is forbidden on void return"
+                                            else
+                                                let ros = findParamSlotByName decl pNames pCnt fnOv.ReturnOutParam
+                                                if ros < 0 then
+                                                    errMsg <- $"Export function '{cName}': return_out_param '{fnOv.ReturnOutParam}' does not match any parameter"
+                                                elif pKind.[ros] <> MK_WO_BUF && pKind.[ros] <> MK_RW_BUF then
+                                                    errMsg <- $"Export function '{cName}': return_out_param '{fnOv.ReturnOutParam}' must target a WriteOnly or ReadWrite buffer parameter"
+                                                else
+                                                    retOutSlot <- ros
+                                        let mutable pv = 0
+                                        while pv < pCnt && errMsg.Length = 0 do
+                                            let bp = store.Params.[ex.ParamStart + pv]
+                                            let k = pKind.[pv]
+                                            let oi = pOvIdx.[pv]
+                                            if (k = MK_RO_BUF || k = MK_WO_BUF || k = MK_RW_BUF) && bp.ExtentTag = EXTENT_COUNTED_BY_PARAM then
+                                                let cntK = pKind.[bp.ExtentAux]
+                                                if cntK = MK_SCALAR_WO then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': counted_by target '{pNames.[bp.ExtentAux]}' cannot be a WriteOnly scalar"
+                                                elif cntK <> MK_RAW && cntK <> MK_SCALAR_RW && cntK <> MK_SCALAR_RO then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': counted_by target '{pNames.[bp.ExtentAux]}' must be a scalar integer or ReadWrite/ReadOnly scalar cell"
+                                            if errMsg.Length = 0 && pNegLenCStr.[pv] then
+                                                if k <> MK_RO_BUF || pMaxBytes.[pv] <= 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': negative_len_is_cstr requires ReadOnly counted_by buffer with positive max_bytes"
+                                            if errMsg.Length = 0 && pAllowNullLen.[pv] then
+                                                if k <> MK_RO_BUF || bp.NullabilityTag <> NULL_NULLABLE then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': allow_null_with_len requires a nullable ReadOnly counted_by buffer"
+                                            if errMsg.Length = 0 && oi >= 0 && fnOv.Params.[oi].HasSlackBytes then
+                                                if k <> MK_WO_BUF || bp.ExtentTag <> EXTENT_COUNTED_BY_PARAM || pMaxBytes.[pv] <= 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': slack_bytes requires a WriteOnly counted_by buffer with positive max_bytes"
+                                            if errMsg.Length = 0 && oi >= 0 && fnOv.Params.[oi].HasWriteCount then
+                                                let wc = fnOv.Params.[oi].WriteCount
+                                                if k <> MK_WO_BUF then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': write_count '{wc}' is only permitted on WriteOnly buffers"
+                                                elif wc.Length = 0 then
+                                                    pWCntKind.[pv] <- WCNT_FULL
+                                                elif wc = "return" then
+                                                    if isVoidRet then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': write_count = \"return\" is forbidden on void return"
+                                                    else
+                                                        pWCntKind.[pv] <- WCNT_RETURN
+                                                else
+                                                    let wcs = findParamSlotByName decl pNames pCnt wc
+                                                    if wcs < 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': write_count target '{wc}' does not match any parameter"
+                                                    elif pKind.[wcs] <> MK_SCALAR_WO && pKind.[wcs] <> MK_SCALAR_RW then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': write_count target '{wc}' must be a WriteOnly or ReadWrite scalar out-parameter"
+                                                    else
+                                                        pWCntKind.[pv] <- WCNT_CELL
+                                                        pWCntSlot.[pv] <- wcs
+                                            if errMsg.Length = 0 && k = MK_RO_FN_BUF && oi >= 0 then
+                                                let la = fnOv.Params.[oi].LengthArgs
+                                                let mutable lai = 0
+                                                while lai < la.Length && errMsg.Length = 0 do
+                                                    if findParamSlotByName decl pNames pCnt la.[lai] < 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': length_args entry '{la.[lai]}' does not match any parameter"
+                                                    lai <- lai + 1
+                                            if errMsg.Length = 0 && k = MK_CODEC_IN && oi >= 0 then
+                                                let ca = fnOv.Params.[oi].CodecArgs
+                                                let mutable cai = 0
+                                                while cai < ca.Length && errMsg.Length = 0 do
+                                                    if findParamSlotByName decl pNames pCnt ca.[cai] < 0 then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': codec_args entry '{ca.[cai]}' does not match any parameter"
+                                                    cai <- cai + 1
+                                            if errMsg.Length = 0 && k = MK_CURSOR_IN && oi >= 0 then
+                                                let cl = fnOv.Params.[oi].CodecCursorIn
+                                                let clSlot = findParamSlotByName decl pNames pCnt cl
+                                                if clSlot < 0 then
+                                                    errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': codec_cursor_in target '{cl}' does not match any parameter"
+                                                else
+                                                    let clBp = store.Params.[ex.ParamStart + clSlot]
+                                                    if clBp.RoleTag <> ROLE_BY_VALUE || pKind.[clSlot] <> MK_RAW || (clBp.CarrierTag <> CARRIER_SINT && clBp.CarrierTag <> CARRIER_UINT) then
+                                                        errMsg <- $"Export function '{cName}' param '{pNames.[pv]}': codec_cursor_in target '{cl}' must be a by-value integer parameter"
+                                            pv <- pv + 1
+
+                                    // Pass C: Emit Clef export wrapper + linker script entries
+                                    if errMsg.Length = 0 then
+                                        let retTyStr = if isVoidRet then "unit" else "int"
+                                        fdEmitStr clefBuf clefPos $"let {cName}"
+                                        if pCnt = 0 then
+                                            fdEmitStr clefBuf clefPos " ()"
+                                        else
+                                            let mutable pe = 0
+                                            while pe < pCnt do
+                                                fdEmitStr clefBuf clefPos $" ([<Abi({pAbiAttrs.[pe]})>] {pNames.[pe]}: int)"
+                                                pe <- pe + 1
+                                        fdEmitStr clefBuf clefPos $" : {retTyStr} =\n"
+
+                                        let mutable needsBody = false
+                                        if activeMarshal then
+                                            if retOutSlot >= 0 then needsBody <- true
+                                            if hasFnOv && fnOv.ReturnCStr = "static" then needsBody <- true
+                                            let mutable pb = 0
+                                            while pb < pCnt && not needsBody do
+                                                let pbRawNonNull = pKind.[pb] = MK_RAW && pOvIdx.[pb] >= 0 && fnOv.Params.[pOvIdx.[pb]].MarshalRaw && store.Params.[ex.ParamStart + pb].NullabilityTag = NULL_NON_NULL
+                                                if pKind.[pb] <> MK_RAW || pHasReqEq.[pb] || pbRawNonNull then needsBody <- true
+                                                pb <- pb + 1
+
+                                        if needsBody then
+                                            emitActiveMarshaledBody
+                                                clefBuf clefPos store ex decl fnPrefix cName isVoidRet
+                                                hasFnOv fnOv pNames pOvIdx pKind pHandleType pMaxBytes pSlackBytes
+                                                pHasReqEq pReqEqVal pNegLenCStr pAllowNullLen pWCntKind pWCntSlot
+                                                retOutSlot fnOv.ErrorReturn fnOv.ErrLib
+                                        else
+                                            fdEmitStr clefBuf clefPos $"    {fnPrefix}{cName}"
+                                            if pCnt = 0 then
+                                                fdEmitStr clefBuf clefPos " ()\n\n"
+                                            else
+                                                let mutable ai = 0
+                                                while ai < pCnt do
+                                                    fdEmitStr clefBuf clefPos $" {pNames.[ai]}"
+                                                    ai <- ai + 1
+                                                fdEmitStr clefBuf clefPos "\n\n"
+
+                                        // Publish nullable return contract in .fbare for pointer-returning exports whose error_return is 0 (C NULL)
+                                        let effErrRet = if hasFnOv then fnOv.ErrorReturn else 0
+                                        if (ex.RetCarrierTag = CARRIER_OPAQUE_HANDLE || ex.RetCarrierTag = CARRIER_FN_ENTRY) && effErrRet = 0 then
+                                            store.Externs.[ei] <- { ex with RetNullabilityTag = NULL_NULLABLE }
+
+                                        if clefPos.[0] >= clefBuf.Length - 256 then
+                                            errMsg <- $"Export projection buffer capacity exceeded while emitting '{cName}'"
+                                        else
+                                            fdEmitStr verBuf verPos $"        {cName};\n"
+                                            fdEmitStr defBuf defPos $"    {cName}\n"
+                                            fdEmitStr machoBuf machoPos $"_{cName}\n"
+                                            if verPos.[0] >= verBuf.Length - 64 || defPos.[0] >= defBuf.Length - 64 || machoPos.[0] >= machoBuf.Length - 64 then
+                                                errMsg <- $"Export linker script buffer capacity exceeded while emitting '{cName}'"
+                        ei <- ei + 1
+
+                    if errMsg.Length > 0 then Error errMsg
+                    else
+                        fdEmitStr verBuf verPos "    local:\n        *;\n};\n"
+                        if verPos.[0] >= verBuf.Length then
+                            Error "Export ELF version script buffer capacity exceeded"
+                        else
+                            let clefSrc = fdSliceToStr clefBuf 0 clefPos.[0]
+                            match lintClefSurface clefSrc with
+                            | Error e -> Error e
+                            | Ok () ->
+                                match encodeBoundaryStoreBare store with
+                                | Error e -> Error e
+                                | Ok bareBytes ->
+                                    Ok {
+                                        ClefSource = clefSrc
+                                        Store = store
+                                        BareInterchangeBytes = bareBytes
+                                        ElfVersionScript = fdSliceToStr verBuf 0 verPos.[0]
+                                        PeDefFile = fdSliceToStr defBuf 0 defPos.[0]
+                                        MachoSymbolList = fdSliceToStr machoBuf 0 machoPos.[0]
+                                        FunctionCount = store.ExternCount
+                                    }
