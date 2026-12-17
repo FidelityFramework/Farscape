@@ -42,6 +42,7 @@ let catLines (lines: string array) : string =
 // ===========================================================================
 // 1. Tier 0 Proven Elision (Pure JSIR returning null | number, no undef/throw)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.exceptions-intercepted@0180
 let testTier0ProvenElision (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -95,6 +96,7 @@ let testTier0ProvenElision (stats: int array) : unit =
 // ===========================================================================
 // 2. Tier 1 Guarded Boundary (Throwing / T | null | undefined / Promise.reject)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180
 let testTier1GuardedBoundary (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -162,6 +164,7 @@ let testTier1GuardedBoundary (stats: int array) : unit =
 // ===========================================================================
 // 3. Tier 2 Contradiction Trap (.d.ts lies caught by JSIR + AccessLattice)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-widening@0180, rule.js-boundary.read-only-write-refused@0180
 let testTier2ContradictionTrap (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -250,6 +253,7 @@ let testTier2ContradictionTrap (stats: int array) : unit =
 // ===========================================================================
 // 4. Tier 3 HostOpaque (Missing Impl, eval, Proxy, Reflect, Unknown Callee, with)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.narrowing-only@0180, rule.js-boundary.exceptions-intercepted@0180
 let testTier3HostOpaque (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -319,6 +323,7 @@ let testTier3HostOpaque (stats: int array) : unit =
 // ===========================================================================
 // 5. Transitive Interprocedural Propagation (Multi-Hop, Cycles & Return Flow)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180
 let testTransitiveSaturation (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -405,6 +410,7 @@ let testTransitiveSaturation (stats: int array) : unit =
 // ===========================================================================
 // 6. `'k' in o` and `Object.hasOwn` Three-Case Presence Distinction
 // ===========================================================================
+/// @spec-test: rule.js-boundary.absence-mapping@0180
 let testPresenceDetection (stats: int array) : unit =
     let mlir = catLines [
         "module {"
@@ -446,6 +452,7 @@ let testPresenceDetection (stats: int array) : unit =
 // ===========================================================================
 // 7. BAREWire Binary Witness Descriptor Round-Trip & Adversarial Fault Safety
 // ===========================================================================
+/// @spec-test: rule.barewire.untagged-and-sticky@0172
 let testBareWitnessRoundTrip (stats: int array) : unit =
     // Single-witness round-trip across all 4 tiers
     let buf : int array = Array.zeroCreate 256
@@ -517,6 +524,7 @@ let testBareWitnessRoundTrip (stats: int array) : unit =
 // ===========================================================================
 // 8. Exhaustive Classification Soundness Matrix (No Unsound Tier 0 Elision)
 // ===========================================================================
+/// @spec-test: rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180
 let testClassificationMatrix (stats: int array) : unit =
     let mutable allTier3Ok = true
     let mutable allTier2Ok = true
@@ -563,6 +571,7 @@ let testClassificationMatrix (stats: int array) : unit =
 // ===========================================================================
 // 9. Interfaces, Properties, Globals, Callbacks, Overrides & Host Bridge
 // ===========================================================================
+/// @spec-test: rule.js-boundary.no-widening@0180, rule.js-boundary.read-only-write-refused@0180, rule.js-boundary.narrowing-only@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 let testInterfacesCallbacksOverridesAndBridge (stats: int array) : unit =
     let dtsText = catLines [
         "interface Document {"

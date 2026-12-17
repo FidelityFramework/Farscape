@@ -70,6 +70,7 @@ let literal WCNT_CELL   = 2
 
 let literal DEFAULT_CSTR_MAX_BYTES = 4096
 
+/// @spec-rule: rule.attribute.closed-user-set@0211, rule.ntu.width-dimension-boundary-only@0232
 let exportParamAbiAttr (p: BoundaryParam) : Result<string, string> =
     if p.RoleTag = ROLE_BY_REF then Ok "Uint64"
     elif p.CarrierTag = CARRIER_OPAQUE_HANDLE || p.CarrierTag = CARRIER_FN_ENTRY then Ok "Uint64"
@@ -149,6 +150,7 @@ let isCharTextPtrType (desugared: string) (qual: string) : bool =
     d = "const char *" || d = "char const *" || q = "const char *" || q = "char const *"
 
 /// Returns the declared `[handles]` Clef type name iff a single-level C pointer targets a declared opaque handle (never double pointers like `EVP_PKEY **`).
+/// @spec-rule: rule.ffi.handle-opaque@0172
 let resolveDeclaredHandleName (handles: HandleMapping array) (desugared: string) (qual: string) : string =
     let d = cleanCType desugared
     let q = cleanCType qual
@@ -213,6 +215,7 @@ let cntExprOfSlot (pKind: int array) (pNames: string array) (slot: int) : string
     if pKind.[slot] = MK_RAW then pNames.[slot]
     else $"_m_{pNames.[slot]}.[0]"
 
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ffi.handle-opaque@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-access@0172, rule.ffi.buffer-absence@0172, rule.ffi.uncounted-string-staging@0172
 let emitActiveMarshaledBody
     (buf: int array) (pos: int array)
     (store: BoundaryStore) (ex: BoundaryExtern) (decl: CFunctionDecl)
@@ -635,6 +638,7 @@ let emitActiveMarshaledBody
 
 /// Build and emit a verified Farscape C-ABI export shim (thin or active-marshaling),
 /// `.fbare` descriptor, and target export scripts (`.ver`, `.def`, Mach-O `.exports`).
+/// @spec-rule: rule.platform-bindings.backend-independent@0201, rule.platform-bindings.bounded-surfaces@0201, rule.ffi.null-confined-to-boundary@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-access@0172, rule.barewire.untagged-and-sticky@0172, rule.attribute.closed-user-set@0211
 let buildAndEmitExport
     (overlay: FarscapeOverlay)
     (cDecls: CFunctionDecl array)

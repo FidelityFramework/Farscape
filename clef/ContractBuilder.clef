@@ -126,6 +126,8 @@ let stripCommentsAndAttrs (src: int array) (srcLen: int) : int array * int =
     (out, pos.[0])
 
 /// Hard fail-closed surface linter (`FAR001`–`FAR002`).
+/// @spec-rule: rule.platform-bindings.bounded-surfaces@0201, rule.platform-bindings.backend-independent@0201, rule.numeric.no-width-named-type@0024, rule.attribute.removed-hard-cutover@0211
+/// @spec-diag: CLEF3024@0026
 let lintClefSurface (clefSource: string) : Result<unit, string> =
     let bs = fdStrToBytes clefSource
     let n = clefSource.Length
@@ -259,6 +261,7 @@ let stripTopConst (ty: string) : string =
 
 /// True iff a single-level C data pointer points to `const`-qualified storage
 /// (`const char *`, `const int *`, `char const *`; false for `int *const` or `const char **`).
+/// @spec-rule: rule.access-kind.narrowing-only@0145, rule.ffi.buffer-access@0172
 let isConstPointee (desugared: string) : bool =
     let mutable s = cleanCType desugared
     if strContains s "(*)" then false
@@ -304,6 +307,7 @@ let findHandle (handles: HandleMapping array) (key: string) : string =
         i <- i + 1
     found
 
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ffi.handle-opaque@0172, rule.ffi.fn-ptr-requires-function@0172, rule.numeric.no-width-named-type@0024
 let classifyCType
     (desugared: string)
     (qual: string)
@@ -372,6 +376,7 @@ let classifyCType
 
 /// Enforce zero implicit C conversions: an overlay ABI override must preserve C ABI register category and bit width
 /// (except `ByRef` pointer parameters, where `abi` specifies the pointed-to element carrier).
+/// @spec-rule: rule.width-inference.boundary-coverage@0170, rule.ffi.handle-opaque@0172, rule.ffi.fn-ptr-requires-function@0172
 let validateAbiOverride (ctx: string) (cTag: int) (cW: int) (ovTag: int) (ovW: int) (isByRef: bool) : Result<unit, string> =
     if isByRef then
         if cTag <> CARRIER_OPAQUE_HANDLE then
@@ -532,6 +537,7 @@ let findNameSlot (names1: string array) (names2: string array) (cnt: int) (targe
 
 /// Cross-check a parsed overlay callback descriptor against the desugared C function-pointer type
 /// `ret (*)(p0, p1, ...)` so mismatched return/param widths, counts, or variadic callbacks fail closed.
+/// @spec-rule: rule.ffi.fn-ptr-requires-function@0172
 let validateCallbackAgainstCType
     (ctxLabel: string)
     (cDesugared: string)
@@ -607,6 +613,8 @@ let validateCallbackAgainstCType
 
 /// Synthesize contracts, validate `BoundaryStore`, round-trip BAREWire binary interchange descriptor,
 /// emit pure-NTU `.clef` bindings (including header-provenanced constants), and enforce fail-closed `FAR001`/`FAR002` output linting!
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ffi.handle-opaque@0172, rule.ffi.fn-ptr-requires-function@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-retention@0172, rule.ffi.buffer-access@0172, rule.ffi.uncounted-string-staging@0172, rule.platform-bindings.backend-independent@0201, rule.platform-bindings.owned-nullable-conversion@0201, rule.platform-bindings.explicit-release-required@0201, rule.barewire.untagged-and-sticky@0172, rule.access-kind.narrowing-only@0145
+/// @spec-diag: CLEF4031@0180
 let buildAndEmitWithConstants
     (overlay: FarscapeOverlay)
     (cDecls: CFunctionDecl array)

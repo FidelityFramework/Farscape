@@ -60,6 +60,7 @@ type MeasuredConstant = {
 // ABI Profile Selection, Representation Inference & BAREWire Hardware Validation
 // ---------------------------------------------------------------------------
 
+/// @spec-rule: rule.ntu.alignment-resolution@0232, rule.ntu.width-dimension-boundary-only@0232
 let abiProfileOfTriple (triple: string) : AbiProfile =
     if strContains triple "aarch64" || strContains triple "arm64" then aarch64 ()
     elif strContains triple "arm" || strContains triple "thumb" then armAapcs ()
@@ -166,6 +167,7 @@ let tryInferFieldRepr (fieldKey: string) (size: int) (align: int) (elemSizeMeasu
         Error $"Unsupported C struct field kind '{kind}' on '{fieldKey}' (size={size}, align={align}); no implicit fallback permitted"
 
 /// Validate a measured C struct or union layout against `BAREWire.Hardware.validateLayout`.
+/// @spec-rule: rule.ntu.alignment-resolution@0232, rule.barewire.untagged-and-sticky@0172
 let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit, string> =
     if not (isPowerOfTwo ms.Align) then
         Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': alignment {ms.Align} is not a positive power of two"
@@ -439,6 +441,7 @@ let extractJsonQualAndDesugared (nodes: JsonNodeSoA) (textPool: int array) (elId
     else ("", "")
 
 /// Parse a `clang -Xclang -ast-dump=json` payload using `Fidelity.Data.Json` + `SpanScanner`.
+/// @spec-rule: rule.platform-bindings.backend-independent@0201
 let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: string array) : Result<CFunctionDecl array, string> =
     let safeLen = if jsonLen < 0 then 0 elif jsonLen <= jsonBytes.Length then jsonLen else jsonBytes.Length
     let p0 = fdSkipWs jsonBytes 0 safeLen
@@ -680,6 +683,7 @@ let splitCParamDecl (rawParam: string) (idx: int) (tdNames: string array) (tdTar
         { Name = pName; QualType = qualTy; DesugaredType = desug }
 
 /// Scan offline/in-memory C declarations and typedefs using vectorized `SpanScanner`.
+/// @spec-rule: rule.platform-bindings.backend-independent@0201
 let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string array) : CFunctionDecl array =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     let tdNames : string array = Array.zeroCreate 512

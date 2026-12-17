@@ -109,6 +109,7 @@ type CrossCheckResult = {
 // Compile-time Proof Guard 11 [DIRECT]:
 // Host exceptions and opaque sites ALWAYS wrap in `Result<..., JsValue>` — no host exception
 // can ever propagate into interior Clef code (`spec/javascript-boundary.md` §6, §9.10).
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180
 prove xantham_throwing_or_opaque_always_wraps_result (tier: int) (satFacts: int) (declFlags: int) =
     require (0 <= tier && tier <= 3 && 0 <= satFacts && satFacts <= 127 && 0 <= declFlags && declFlags <= 127)
     if tier = 3 || ((satFacts &&& 3) <> 0) || ((declFlags &&& 3) <> 0) then
@@ -120,6 +121,7 @@ prove xantham_throwing_or_opaque_always_wraps_result (tier: int) (satFacts: int)
 // Compile-time Proof Guard 12 [DIRECT]:
 // Tier 0 Proven Elision NEVER emits an unnecessary `Result` wrapper because throws, rejections,
 // and promises are all proved absent (`(satFacts &&& 3) = 0 && (declFlags &&& 3) = 0`).
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180
 prove xantham_tier0_elides_result_wrapper (satFacts: int) (declFlags: int) =
     require (0 <= satFacts && satFacts <= 127 && 0 <= declFlags && declFlags <= 127)
     require (((satFacts &&& 71) = 0) && ((declFlags &&& 71) = 0))
@@ -132,6 +134,7 @@ prove xantham_tier0_elides_result_wrapper (satFacts: int) (declFlags: int) =
 // Compile-time Proof Guard 13 [DIRECT]:
 // Presence-branching sites (`'k' in o` / `Object.hasOwn`, bit 4) preserve the explicit three-case
 // `JsPresence<'T>` distinction (Absent / Null / Present) unless superseded by Tier 3 `JsValue`.
+/// @spec-rule: rule.js-boundary.absence-mapping@0180
 prove xantham_presence_check_preserves_three_states (tier: int) (satFacts: int) (declFlags: int) =
     require (0 <= tier && tier <= 2 && 0 <= satFacts && satFacts <= 127 && 0 <= declFlags && declFlags <= 127)
     require (((declFlags &&& 64) = 0) && ((satFacts &&& 16) <> 0))
@@ -196,6 +199,7 @@ let startsWithSlice (src: int array) (s: int) (e: int) (prefix: string) : bool =
 
 /// Map a trimmed TypeScript base type token into its Pure-NTU Clef surface type name.
 /// Returns `(clefTypeName, extraFlags)` where `extraFlags` carries `DECL_IS_DYNAMIC` for `any`/`unknown`.
+/// @spec-rule: rule.js-boundary.no-subsumption-or-ops@0180, rule.js-boundary.narrowing-only@0180, rule.numeric.no-width-named-type@0024
 let mapTsBaseType (src: int array) (s: int) (e: int) : string * int =
     let len = e - s
     if len <= 0 then ("unit", 0)
@@ -211,6 +215,7 @@ let mapTsBaseType (src: int array) (s: int) (e: int) : string * int =
 
 /// Parse a TypeScript type expression (handling callbacks `(a: T) => R`, `Promise<...>`, `| null`, `| undefined`, `any`/`unknown`).
 /// Returns `(baseClefTypeName, declFlags)`.
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180
 let rec parseTsTypeExpr (src: int array) (s0: int) (e0: int) : string * int =
     let (s, e) = trimBounds src s0 e0
     let mutable flags = 0
@@ -757,6 +762,7 @@ let emitContradictionReasons (buf: int array) (pos: int array) (mask: int) : uni
         if not first then emitStr buf pos ", "
         emitStr buf pos "impl-mutates-readonly-param"
 
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-widening@0180, rule.js-boundary.read-only-write-refused@0180
 let emitParamType (buf: int array) (pos: int array) (dts: DtsModule) (pIdx: int) (fnAccessPerm: int) (hasImpl: bool) (tier: int) : unit =
     let pf = dts.ParamFlags.[pIdx]
     let pTypeOff = dts.ParamTypeOff.[pIdx]
@@ -779,6 +785,7 @@ let emitParamType (buf: int array) (pos: int array) (dts: DtsModule) (pIdx: int)
         elif optional then emitStr buf pos ">"
     emitStr buf pos ")"
 
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 let emitReturnType (buf: int array) (pos: int array) (dts: DtsModule) (fnIdx: int) (shape: int) (needsResult: bool) : unit =
     if needsResult then
         emitStr buf pos "Result<"
@@ -825,6 +832,7 @@ let isBuildObjName (pool: int array) (off: int) (len: int) : bool =
 /// Cross-check parsed `.d.ts` declarations against saturated JSIR facts, applying optional
 /// audited overrides for Tier-3 HostOpaque built-ins (`spec/javascript-boundary.md` §7.2.3).
 /// Emits Pure-NTU `.clef` boundary bindings + BAREWire binary witness descriptor table.
+/// @spec-rule: rule.js-boundary.profile-scoped@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.narrowing-only@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.no-widening@0180, rule.js-boundary.read-only-write-refused@0180, rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let crossCheckAndEmitWithOverrides
     (moduleName: string)
     (jsHostModule: string)
@@ -1095,6 +1103,7 @@ let emitBridgeReturnWrapClose (buf: int array) (pos: int array) (shape: int) : u
 /// directly from a parsed `DtsModule` and its `CrossCheckResult` witness shapes:
 /// marshals `ABS_OPT`, `ABS_NESTED_OPT`, and `ABS_PRESENCE_UNION` returns into
 /// Pure-NTU Clef `option` / `option<option>` / `JsPresence` representations.
+/// @spec-rule: rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.narrowing-only@0180
 let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness: CrossCheckResult) : string =
     let n = dts.FnCount
     let buf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 384 + 2048)

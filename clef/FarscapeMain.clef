@@ -183,6 +183,7 @@ let runOpenApiDiff (argv: string array) : int =
                         Console.writeln (oaDiffOpcats oldV newV)
                         0
 
+/// @spec-rule: rule.platform-bindings.backend-independent@0201, rule.barewire.untagged-and-sticky@0172
 let runCExport (argv: string array) : int =
     if argv.Length < 3 then
         Console.ewriteln "Usage: Farscape export <overlay.farscape.toml> --out <Exports.clef> --bare-out <lib.fbare> --impl-module <Mod> [--marshal-module <MarshalMod>] [--ver-out <lib.ver>] [--def-out <lib.def>] [--macho-out <lib.exports>] [--symver <VER>] [--dll-name <name.dll>] [--fn-prefix <prefix>] [--header <Header.h>]"
@@ -316,6 +317,7 @@ let runCExport (argv: string array) : int =
                                     Console.writeln $"Farscape export OK: {overlayPath} -> {outPath} ({gen.FunctionCount} C exports, {gen.BareInterchangeBytes.Length} BARE interchange bytes, lint=PASS)"
                                     0
 
+/// @spec-rule: rule.platform-bindings.backend-independent@0201, rule.barewire.untagged-and-sticky@0172
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length >= 1 && (argv.[0] = "--help" || argv.[0] = "-h") then

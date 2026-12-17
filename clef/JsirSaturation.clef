@@ -83,6 +83,7 @@ type JsirSatResult = {
 
 /// Derive Option 3 AccessLattice permission required by a host JSIR function's receiver parameter.
 /// Mutating or dynamically-escaping functions require `AccReadWrite` (3); pure/non-mutating require `AccReadOnly` (1).
+/// @spec-rule: rule.js-boundary.read-only-write-refused@0180, rule.js-boundary.no-widening@0180
 let deriveAccessPerm (satFacts: int) (hasImpl: bool) : int =
     if not hasImpl then AccReadWrite
     elif (satFacts &&& (FACT_MUTATES_PARAM ||| FACT_DYNAMIC_ESCAPE)) <> 0 then AccReadWrite
@@ -90,6 +91,7 @@ let deriveAccessPerm (satFacts: int) (hasImpl: bool) : int =
 
 /// Check whether a caller's granted AccessLattice permission may cross into a host receiver
 /// requiring `hostRequiredPerm`. Narrowing only (AccReadWrite -> AccReadOnly); widening forbidden.
+/// @spec-rule: rule.js-boundary.no-widening@0180, rule.access-kind.narrowing-only@0145
 let checkReceiverAccess (callerGrantedPerm: int) (hostRequiredPerm: int) : bool =
     canConvert callerGrantedPerm hostRequiredPerm
 
@@ -102,6 +104,7 @@ prove (for child in 0 .. 3 -> ((1 &&& (~~~3)) = 0) && ((3 &&& (~~~1)) <> 0) && (
 
 /// Run monotonic fixpoint saturation over the flat SoA call graph in `m`.
 /// Guaranteed finite termination: at most `7 * FnCount + 1` bit-flip transitions.
+/// @spec-rule: rule.js-boundary.profile-scoped@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180
 let saturateJsir (m: JsirModule) : JsirSatResult =
     let n = m.FnCount
     let sat : int array = Array.zeroCreate n
@@ -159,6 +162,7 @@ let saturateJsir (m: JsirModule) : JsirSatResult =
 ///   bit 2 (FACT_RET_UNDEF):     impl returns undefined, .d.ts disallows undefined (and not dynamic)
 ///   bit 3 (FACT_RET_NULL):      impl returns null, .d.ts disallows null (and not dynamic)
 ///   bit 5 (FACT_MUTATES_PARAM): impl mutates receiver, .d.ts declares readonly param (AccessLattice widening!)
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.read-only-write-refused@0180, rule.js-boundary.no-widening@0180
 let detectContradictions (declFlags: int) (satFacts: int) (hasImpl: bool) : int =
     if not hasImpl then 0
     else
@@ -180,6 +184,7 @@ let detectContradictions (declFlags: int) (satFacts: int) (hasImpl: bool) : int 
 ///   - Tier 2 (`ContradictionTrap`): JSIR contradicts `.d.ts` claim (throws/rejects/null/undef/readonly-mutation).
 ///   - Tier 0 (`ProvenElision`): JSIR proves no throw, no reject, no undefined, no escape, non-dynamic `.d.ts`.
 ///   - Tier 1 (`GuardedBoundary`): `.d.ts` and JSIR agree; runtime guard/narrowing/interception emitted.
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.narrowing-only@0180
 let classifyWitnessTier (declFlags: int) (satFacts: int) (hasImpl: bool) : int =
     if (not hasImpl) || ((satFacts &&& FACT_DYNAMIC_ESCAPE) <> 0) then
         TIER_3_HOST_OPAQUE
@@ -200,6 +205,7 @@ let classifyWitnessTier (declFlags: int) (satFacts: int) (hasImpl: bool) : int =
 ///   - `T | null` with `MAY_UNDEF = 1` (or non-Tier-0) -> `ABS_NESTED_OPT` (`option<option<'T>>`)
 ///   - `T | undefined` only -> `ABS_OPT` (`option<'T>`)
 ///   - Plain `T` -> `ABS_PLAIN` (`'T`)
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.narrowing-only@0180
 let classifyAbsenceShape (declFlags: int) (satFacts: int) (tier: int) : int =
     if tier = TIER_3_HOST_OPAQUE || (declFlags &&& DECL_IS_DYNAMIC) <> 0 then
         ABS_OPAQUE_JSVAL
@@ -252,6 +258,7 @@ prove jsir_tier2_contradiction_dominance (declFlags: int) (satFacts: int) =
 //   - When `MAY_UNDEF = 0` (`FACT_RET_UNDEF = 0`) and `.d.ts` has no undefined -> Tier 0 (`0`), `ABS_OPT` (`1`, `option<'T>`).
 //   - When `MAY_UNDEF = 1` (`FACT_RET_UNDEF = 4`) and `.d.ts` has no undefined -> Tier 2 (`2`), `ABS_NESTED_OPT` (`2`, `option<option<'T>>`).
 //   - When `.d.ts` admits undefined (`declAllowsUndef = 1`) -> Tier 1 (`1`), `ABS_NESTED_OPT` (`2`, `option<option<'T>>`).
+/// @spec-rule: rule.js-boundary.absence-mapping@0180
 prove jsir_nested_option_consistency (mayUndef: int) (declAllowsUndef: int) =
     require (0 <= mayUndef && mayUndef <= 1 && 0 <= declAllowsUndef && declAllowsUndef <= 1)
     if mayUndef = 0 && declAllowsUndef = 0 then
@@ -372,6 +379,7 @@ type JsirWitnessTable = {
 }
 
 /// Encode a complete self-describing BAREWire JSIR Witness Table (`"FJSW"` + version + count + entries).
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let encodeWitnessTableBARE
     (buf: int array)
     (off: int)
@@ -398,6 +406,7 @@ let encodeWitnessTableBARE
 
 /// Decode a BAREWire JSIR Witness Table header and all entries into flat SoA arrays.
 /// Returns `(table, nextOff)` or `(emptyTable, Fault)` on bad magic/version/truncation.
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let decodeWitnessTableBARE (buf: int array) (off: int) : JsirWitnessTable * int =
     let emptyTbl = {
         Count = 0

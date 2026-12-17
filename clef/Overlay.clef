@@ -101,6 +101,7 @@ type HypothesisSpec = {
     Source: string
 }
 
+/// @spec-rule: rule.platform-bindings.backend-independent@0201, rule.ffi.buffer-extent@0172, rule.ffi.buffer-retention@0172, rule.platform-bindings.explicit-release-required@0201
 type FarscapeOverlay = {
     ModuleName: string
     Library: string
@@ -680,6 +681,7 @@ let parseFunctionTable (nodes: TomlNodeSoA) (textPool: int array) (cName: string
     | Ok () -> parseFunctionTableBody nodes textPool cName fnTblId
 
 /// Parse a `.farscape.toml` overlay from raw bytes using `Fidelity.Data.Toml` (`SpanScanner` arena).
+/// @spec-rule: rule.platform-bindings.backend-independent@0201
 let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<FarscapeOverlay, string> =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     // Strip UTF-8 BOM if present

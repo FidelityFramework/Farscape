@@ -47,6 +47,7 @@ prove jsir_call_edge_index_bounds (fnCount: int) (caller: int) (callee: int) =
 // Flat SoA JSIR Module Representation
 // ---------------------------------------------------------------------------
 
+/// @spec-rule: rule.js-boundary.profile-scoped@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180
 type JsirModule = {
     NamePool: int array
     NamePoolLen: int
@@ -307,6 +308,7 @@ let countBlockArgs (src: int array) (ls: int) (le: int) : int =
 // ---------------------------------------------------------------------------
 
 /// Ingest Google `jsir_gen --passes=source2ast,ast2jsir` MLIR text into a flat SoA `JsirModule`.
+/// @spec-rule: rule.js-boundary.profile-scoped@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.read-only-write-refused@0180
 let ingestJsirMlir (mlirText: string) : JsirModule =
     let src = String.toBytes mlirText
     let n = src.Length

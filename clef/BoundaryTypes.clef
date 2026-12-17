@@ -60,6 +60,7 @@ let isIntegerCarrier (c: int) : bool =
 let isNumericCarrier (c: int) : bool =
     c = CARRIER_SINT || c = CARRIER_UINT || c = CARRIER_FLOAT
 
+/// @spec-rule: rule.ffi.handle-opaque@0172
 let isHandleCarrier (c: int) : bool =
     c = CARRIER_OPAQUE_HANDLE
 
@@ -88,6 +89,7 @@ let maskToWireAccess (mask: int) : int =
 
 /// Enforce Option 3 AccessLattice narrowing-only discipline on wire access tags:
 /// ReadWrite -> {ReadOnly, WriteOnly, ReadWrite}; widening or orthogonal flip is forbidden!
+/// @spec-rule: rule.access-kind.narrowing-only@0145, rule.ffi.buffer-access@0172
 let canNarrowWireAccess (fromWire: int) (toWire: int) : bool =
     if not (isValidWireAccess fromWire) || not (isValidWireAccess toWire) then false
     else canConvert (wireAccessToMask fromWire) (wireAccessToMask toWire)
@@ -118,6 +120,7 @@ let literal NULL_NULLABLE = 1
 // 8. Proved 4-State Borrowed-View & Owned-Handle Typestate Automata (FarscapeBoundary.v §6)
 // Borrowed-view states: 0=Unbound, 1=Live, 2=Invalidated, 3=Error
 // Actions: 0=Acquire, 1=Read, 2=Invalidate, 3=OwnerRelease
+/// @spec-rule: rule.ffi.buffer-retention@0172
 let borrowStep (st: int) (act: int) : int =
     require (0 <= st && st <= 3 && 0 <= act && act <= 3)
     ensure fun r -> 0 <= r && r <= 3
@@ -130,6 +133,7 @@ let borrowStep (st: int) (act: int) : int =
 
 // Owned-handle states: 0=Unacquired, 1=Live, 2=Retired, 3=Error
 // Actions: 0=AcquireSome, 1=AcquireNone, 2=Use, 3=Release
+/// @spec-rule: rule.platform-bindings.owned-nullable-conversion@0201, rule.platform-bindings.explicit-release-required@0201
 let ownedStep (st: int) (act: int) : int =
     require (0 <= st && st <= 3 && 0 <= act && act <= 3)
     ensure fun r -> 0 <= r && r <= 3
@@ -151,11 +155,13 @@ prove fb_abi_width_canonical =
 prove (for w in 0 .. 3 -> ((w = 2 || w = 3) && (w >= 2)) || ((w <> 2 && w <> 3) && (w < 2)))
 
 // Proof 3 [DIRECT]: Carrier tags are dense [0..7] and OpaqueHandle (3) is strictly non-numeric.
+/// @spec-rule: rule.ffi.handle-opaque@0172
 prove fb_opaque_handle_non_numeric =
     ensure (CARRIER_SINT = 0 && CARRIER_UINT = 1 && CARRIER_FLOAT = 2 && CARRIER_OPAQUE_HANDLE = 3 && CARRIER_STRUCT = 7 && CARRIER_OPAQUE_HANDLE <> CARRIER_SINT && CARRIER_OPAQUE_HANDLE <> CARRIER_UINT && CARRIER_OPAQUE_HANDLE <> CARRIER_FLOAT)
 
 // Proof 4 [DIRECT]: Option 3 AccessLattice narrowing-only enforcement over wire access masks.
 // Permits RW(3)->RO(1), RW(3)->WO(2), RW(3)->RW(3); rejects RO(1)->RW(3), WO(2)->RW(3), RO(1)->WO(2), WO(2)->RO(1).
+/// @spec-rule: rule.access-kind.narrowing-only@0145, rule.ffi.buffer-access@0172
 prove fb_access_lattice_narrowing_only =
     ensure (((1 &&& (~~~3)) = 0) && ((2 &&& (~~~3)) = 0) && ((3 &&& (~~~3)) = 0) && ((3 &&& (~~~1)) <> 0) && ((3 &&& (~~~2)) <> 0) && ((2 &&& (~~~1)) <> 0) && ((1 &&& (~~~2)) <> 0))
 
@@ -163,6 +169,7 @@ prove fb_access_lattice_narrowing_only =
 prove (for child in 0 .. 3 -> ((1 &&& child) &&& 2) = 0)
 
 // Proof 6 [DIRECT]: Closed callback entry discipline (CCS8420): envSize = 0 iff closed.
+/// @spec-rule: rule.ffi.fn-ptr-requires-function@0172
 prove fb_closed_callback_env (envSize: int) =
     require (envSize >= 0)
     if envSize = 0 then
@@ -176,6 +183,7 @@ prove fb_closed_callback_env (envSize: int) =
 prove (for st in 0 .. 3 -> (st = 1) || (st <> 1))
 
 // Proof 8 [DIRECT]: Owned-handle typestate: double-release or use-after-retire always enters Error(3).
+/// @spec-rule: rule.platform-bindings.explicit-release-required@0201
 prove fb_owned_retire_terminal (act: int) =
     require (0 <= act && act <= 3)
     let st = 2
@@ -294,6 +302,8 @@ let checkCarrierWf (numCbs: int) (numStructs: int) (cTag: int) (wAux: int) : boo
     elif cTag = CARRIER_STRUCT then wAux >= 0 && wAux < numStructs
     else false
 
+/// @spec-rule: rule.ffi.buffer-extent@0172, rule.ffi.buffer-retention@0172, rule.ffi.buffer-access@0172, rule.ffi.fn-ptr-requires-function@0172, rule.platform-bindings.explicit-release-required@0201, rule.platform-bindings.backend-independent@0201
+/// @spec-diag: CLEF7004@0172, CLEF7005@0172, CLEF4031@0180
 let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
     let mutable err = ""
     // 1. Validate all structs/unions (`FarscapeBoundary.check_struct_layout`)
@@ -409,6 +419,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
 // Wire layout matches `PhgBoundaryBareCodec` & `BAREWire.Primitives`!
 // =========================================================================
 
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =
     let cap = 4096 + store.HypothesisCount * 256 + store.StructCount * 256 + store.FieldCount * 128 + store.CallbackCount * 128 + store.ExternCount * 512 + store.ParamCount * 128
     let buf : int array = Array.zeroCreate cap
@@ -514,6 +525,7 @@ let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =
 
 /// Decode and strictly cross-verify a BAREWire interchange stream against an expected `BoundaryStore`
 /// (zero cursor faults, zero trailing bytes, exact field-by-field parity).
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<unit, string> =
     let mutable off = 0
     let mutable err = ""

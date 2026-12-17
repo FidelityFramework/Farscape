@@ -122,6 +122,7 @@ let resolveOverlaysDir (argv: string array) : string =
     if argv.Length >= 1 && argv.[0].Length > 0 then argv.[0]
     else "C:/wk/ClefWorkspace/Farscape/overlays"
 
+/// @spec-test: rule.access-kind.narrowing-only@0145, rule.ffi.handle-opaque@0172, rule.ffi.null-confined-to-boundary@0172, rule.ffi.fn-ptr-requires-function@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-retention@0172, rule.ffi.buffer-access@0172, rule.ffi.uncounted-string-staging@0172, rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201, rule.platform-bindings.bounded-surfaces@0201, rule.platform-bindings.owned-nullable-conversion@0201, rule.platform-bindings.explicit-release-required@0201, rule.numeric.no-width-named-type@0024, rule.ntu.alignment-resolution@0232, rule.attribute.closed-user-set@0211, CLEF4031@0180, CLEF3024@0026
 [<EntryPoint>]
 let main (argv: string array) : int =
     let st : int array = Array.zeroCreate 2
