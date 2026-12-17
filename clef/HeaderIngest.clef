@@ -284,14 +284,15 @@ let isCIdentChar (b: int) : bool =
 
 let stripQualifierWord (ty: string) (word: string) : string =
     let bs = fdStrToBytes ty
-    let n = ty.Length
+    let n = bs.Length
     let wl = word.Length
     let out : int array = Array.zeroCreate (if n > 0 then n else 1)
     let pos : int array = Array.zeroCreate 1
     let mutable i = 0
     while i < n do
-        let prevOk = i = 0 || not (isCIdentChar bs.[i - 1])
-        let nextOk = i + wl = n || not (isCIdentChar bs.[i + wl])
+        let fits = i + wl <= n
+        let prevOk = fits && (i = 0 || not (isCIdentChar bs.[i - 1]))
+        let nextOk = fits && (i + wl = n || not (isCIdentChar bs.[i + wl]))
         if prevOk && nextOk && fdStartsWithStr bs i n word then
             i <- i + wl
         else
