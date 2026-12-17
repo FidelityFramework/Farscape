@@ -76,6 +76,7 @@ let makeEmptyFnOv (cName: string) (pOvs: ParamOverlay array) : FunctionOverlay =
         ReturnOutParam = ""
         ReturnCStr = ""
         ZoneBMemoryPrimitive = false
+        ElfVersion = ""
         FixedSlots = Array.zeroCreate 0
         Params = pOvs
     }
@@ -2060,6 +2061,82 @@ let main (argv: string array) : int =
         | Ok ov ->
             let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
             checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "null_terminated cannot be combined with counted_by or length_fn") "ActiveMarshal negative: competing null_terminated + length_fn rejected fail-closed"
+        // Per-symbol elf_version positive & negative controls (Farscape#244 / OpenSSL 3.2+ SSL_is_quic@@OPENSSL_3.2.0):
+        let multiVerToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\", \"am_cleanse\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nelf_version = \"OPENSSL_3.2.0\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 64\n" +
+            "[functions.am_cleanse]\nzone_b_memory_primitive = true\n" +
+            "[functions.am_cleanse.params.ptr]\nmarshal_raw = true\n"
+        match parseOverlayString multiVerToml "multi_ver" with
+        | Error e -> checkTest st false $"multi_ver parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"multi_ver emit failed: {e}"
+            | Ok egen ->
+                checkTest st (strContains egen.ElfVersionScript "OPENSSL_3.0.0 {\n    global:\n        am_cleanse;\n    local:\n        *;\n};" && strContains egen.ElfVersionScript "OPENSSL_3.2.0 {\n    global:\n        am_bio_read;\n} OPENSSL_3.0.0;") "ExportProjection: per-symbol elf_version emits inherited OPENSSL_3.2.0 node"
+            let noBaseVerCfg = { amCfg with SymbolVersion = "" }
+            checkTest st (expectErrContains (buildAndEmitExport ov ds noBaseVerCfg) "requires a base --symbol-version tag") "ExportProjection negative: elf_version without base --symbol-version rejected fail-closed"
+        let badVerTagToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
+            "[handles]\nEVP_CTX = \"EvpCtx\"\n" +
+            "[functions.am_bio_read]\nelf_version = \"BAD;VER{TAG}\"\n" +
+            "[functions.am_bio_read.params.data]\nby_ref = \"WriteOnly\"\ncounted_by = \"dlen\"\nmax_bytes = 64\n"
+        match parseOverlayString badVerTagToml "bad_ver_tag" with
+        | Error e -> checkTest st false $"bad_ver_tag parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes amHdrBytes amHeader.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "invalid elf_version tag") "ExportProjection negative: injected characters in elf_version rejected fail-closed"
+        // Per-owner borrowed C-string return positive & negative controls (Farscape#244 / SafeSSL#12 SSL_get_servername):
+        let borrowedStrHdr = "typedef struct SSL SSL;\nconst char *am_get_name(const SSL *ssl, int kind);\n"
+        let borrowedStrHdrB = String.toBytes borrowedStrHdr
+        let borrowedStrToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"b.h\"]\nfunctions = [\"am_get_name\"]\n" +
+            "[handles]\nSSL = \"Ssl\"\n" +
+            "[functions.am_get_name]\nreturn_cstr = \"borrowed\"\nborrowed_from = \"ssl\"\n"
+        match parseOverlayString borrowedStrToml "borrowed_cstr" with
+        | Error e -> checkTest st false $"borrowed_cstr parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes borrowedStrHdrB borrowedStrHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"borrowed_cstr emit failed: {e}"
+            | Ok egen ->
+                checkTest st (strContains egen.ClefSource "fsMarshalBorrowedCStrPtr ssl _res") "ExportProjection: return_cstr = borrowed emits owner-scoped fsMarshalBorrowedCStrPtr"
+        // Sanitized keyword owner name (e.g. C param `type` -> Clef param `type_`) resolves via parameter ordinal:
+        let borrowedKwHdr = "typedef struct ssl_st SSL;\nconst char *am_get_name_kw(const SSL *type);\n"
+        let borrowedKwHdrB = String.toBytes borrowedKwHdr
+        let borrowedKwToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"b.h\"]\nfunctions = [\"am_get_name_kw\"]\n" +
+            "[handles]\nSSL = \"Ssl\"\n" +
+            "[functions.am_get_name_kw]\nreturn_cstr = \"borrowed\"\nborrowed_from = \"type\"\n"
+        match parseOverlayString borrowedKwToml "borrowed_kw" with
+        | Error e -> checkTest st false $"borrowed_kw parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes borrowedKwHdrB borrowedKwHdr.Length (collectWantedFunctions ov)
+            match buildAndEmitExport ov ds amCfg with
+            | Error e -> checkTest st false $"borrowed_kw export failed: {e}"
+            | Ok egen ->
+                checkTest st (strContains egen.ClefSource "fsMarshalBorrowedCStrPtr type_ _res") "ExportProjection: return_cstr = borrowed normalizes keyword owner parameter via ordinal"
+        let badBorrowedNoOwnerToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"b.h\"]\nfunctions = [\"am_get_name\"]\n" +
+            "[handles]\nSSL = \"Ssl\"\n" +
+            "[functions.am_get_name]\nreturn_cstr = \"borrowed\"\n"
+        match parseOverlayString badBorrowedNoOwnerToml "bad_borrowed_no_owner" with
+        | Error e -> checkTest st false $"bad_borrowed_no_owner parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes borrowedStrHdrB borrowedStrHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "requires borrowed_from") "ExportProjection negative: return_cstr = borrowed without borrowed_from rejected fail-closed"
+        let badBorrowedUnknownOwnerToml =
+            "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"b.h\"]\nfunctions = [\"am_get_name\"]\n" +
+            "[handles]\nSSL = \"Ssl\"\n" +
+            "[functions.am_get_name]\nreturn_cstr = \"borrowed\"\nborrowed_from = \"nonexistent\"\n"
+        match parseOverlayString badBorrowedUnknownOwnerToml "bad_borrowed_unknown" with
+        | Error e -> checkTest st false $"bad_borrowed_unknown parse failed: {e}"
+        | Ok ov ->
+            let ds = scanCDeclarationsBytes borrowedStrHdrB borrowedStrHdr.Length (collectWantedFunctions ov)
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "BorrowedFrom owner 'nonexistent' not found") "ExportProjection negative: return_cstr = borrowed with unknown borrowed_from rejected fail-closed"
         // Explicit write_count = "" accepted per Wiki 15 §2 (full-length writeback) and rejected in thin mode (Codex M1):
         let emptyWcToml =
             "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
@@ -2184,7 +2261,7 @@ let main (argv: string array) : int =
         | Error e -> checkTest st false $"bad_retcstr_val parse failed: {e}"
         | Ok ov ->
             let ds = scanCDeclarationsBytes codecHdrB codecHdr.Length (collectWantedFunctions ov)
-            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_cstr must be \"static\" (got 'heap')") "ActiveMarshal negative: return_cstr != static rejected with exact reason"
+            checkTest st (expectErrContains (buildAndEmitExport ov ds amCfg) "return_cstr must be \"static\" or \"borrowed\" (got 'heap')") "ActiveMarshal negative: return_cstr != static/borrowed rejected with exact reason"
         let badRetCStrComboToml =
             "[library]\nmodule = \"M\"\nname = \"c\"\nheaders = [\"am.h\"]\nfunctions = [\"am_bio_read\"]\n" +
             "[handles]\nEVP_CTX = \"EvpCtx\"\n" +

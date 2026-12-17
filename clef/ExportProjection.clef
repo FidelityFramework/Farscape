@@ -618,6 +618,7 @@ let emitActiveMarshaledBody
 
     // Phase 6: Return
     let retStaticCStr = hasFnOv && fnOv.ReturnCStr = "static"
+    let retBorrowedCStr = hasFnOv && fnOv.ReturnCStr = "borrowed"
     if isVoidRet then
         fdEmitStr buf pos "        ()\n\n"
     elif retOutSlot >= 0 then
@@ -631,6 +632,13 @@ let emitActiveMarshaledBody
             fdEmitStr buf pos $"        if _wbOk then fsMarshalStaticCStrPtr _res else {failRetStr}\n\n"
         else
             fdEmitStr buf pos "        fsMarshalStaticCStrPtr _res\n\n"
+    elif retBorrowedCStr then
+        let ownerSlot = findParamSlotByName decl pNames pCnt fnOv.BorrowedFromOwner
+        let ownerArg = if ownerSlot >= 0 then pNames.[ownerSlot] else fnOv.BorrowedFromOwner
+        if hasWoOrRwBuf then
+            fdEmitStr buf pos $"        if _wbOk then fsMarshalBorrowedCStrPtr {ownerArg} _res else {failRetStr}\n\n"
+        else
+            fdEmitStr buf pos $"        fsMarshalBorrowedCStrPtr {ownerArg} _res\n\n"
     elif hasWoOrRwBuf then
         fdEmitStr buf pos $"        if _wbOk then _res else {failRetStr}\n\n"
     else
@@ -704,11 +712,12 @@ let buildAndEmitExport
                         fdEmitStr clefBuf clefPos $"open {cfg.MarshalModule}\n"
                     fdEmitStr clefBuf clefPos $"open {cfg.ImplModule}\n\n"
 
-                    if symVer.Length > 0 then
-                        fdEmitStr verBuf verPos $"{symVer} {{\n    global:\n"
-                    else
+                    if symVer.Length = 0 then
                         fdEmitStr verBuf verPos "{\n    global:\n"
                     fdEmitStr defBuf defPos $"LIBRARY {dllName}\nEXPORTS\n"
+
+                    let symNames : string array = Array.create store.ExternCount ""
+                    let symVers  : string array = Array.create store.ExternCount ""
 
                     let emptyFnOv : FunctionOverlay = {
                         CName = ""; CSymbol = ""; LibraryOverride = ""; ClefName = ""
@@ -718,7 +727,7 @@ let buildAndEmitExport
                         CompanionFn = ""; CompanionArgs = Array.zeroCreate 0
                         InvalidatedBy = Array.zeroCreate 0; DuringCall = false
                         HasErrorReturn = false; ErrorReturn = 0; HasErrLib = false; ErrLib = 0; ReturnOutParam = ""
-                        ReturnCStr = ""; ZoneBMemoryPrimitive = false
+                        ReturnCStr = ""; ZoneBMemoryPrimitive = false; ElfVersion = ""
                         FixedSlots = Array.zeroCreate 0; Params = Array.zeroCreate 0
                     }
 
@@ -942,12 +951,17 @@ let buildAndEmitExport
                                     let mutable retOutSlot = -1
                                     if errMsg.Length = 0 && activeMarshal then
                                         if hasFnOv && fnOv.ReturnCStr.Length > 0 then
-                                            if fnOv.ReturnCStr <> "static" then
-                                                errMsg <- $"Export function '{cName}': return_cstr must be \"static\" (got '{fnOv.ReturnCStr}')"
+                                            if fnOv.ReturnCStr <> "static" && fnOv.ReturnCStr <> "borrowed" then
+                                                errMsg <- $"Export function '{cName}': return_cstr must be \"static\" or \"borrowed\" (got '{fnOv.ReturnCStr}')"
                                             elif isVoidRet then
                                                 errMsg <- $"Export function '{cName}': return_cstr is forbidden on void return"
                                             elif fnOv.ReturnOutParam.Length > 0 then
                                                 errMsg <- $"Export function '{cName}': return_cstr cannot be combined with return_out_param"
+                                            elif fnOv.ReturnCStr = "borrowed" then
+                                                if fnOv.BorrowedFromOwner.Length = 0 then
+                                                    errMsg <- $"Export function '{cName}': return_cstr = \"borrowed\" requires borrowed_from naming an owner parameter"
+                                                elif findParamSlotByName decl pNames pCnt fnOv.BorrowedFromOwner < 0 then
+                                                    errMsg <- $"Export function '{cName}': borrowed_from '{fnOv.BorrowedFromOwner}' does not match any parameter"
                                         if errMsg.Length = 0 && hasFnOv && fnOv.ReturnOutParam.Length > 0 then
                                             if isVoidRet then
                                                 errMsg <- $"Export function '{cName}': return_out_param '{fnOv.ReturnOutParam}' is forbidden on void return"
@@ -1040,7 +1054,7 @@ let buildAndEmitExport
                                         let mutable needsBody = false
                                         if activeMarshal then
                                             if retOutSlot >= 0 then needsBody <- true
-                                            if hasFnOv && fnOv.ReturnCStr = "static" then needsBody <- true
+                                            if hasFnOv && (fnOv.ReturnCStr = "static" || fnOv.ReturnCStr = "borrowed") then needsBody <- true
                                             let mutable pb = 0
                                             while pb < pCnt && not needsBody do
                                                 let pbRawNonNull = pKind.[pb] = MK_RAW && pOvIdx.[pb] >= 0 && fnOv.Params.[pOvIdx.[pb]].MarshalRaw && store.Params.[ex.ParamStart + pb].NullabilityTag = NULL_NON_NULL
@@ -1069,10 +1083,31 @@ let buildAndEmitExport
                                         if (ex.RetCarrierTag = CARRIER_OPAQUE_HANDLE || ex.RetCarrierTag = CARRIER_FN_ENTRY) && effErrRet = 0 then
                                             store.Externs.[ei] <- { ex with RetNullabilityTag = NULL_NULLABLE }
 
-                                        if clefPos.[0] >= clefBuf.Length - 256 then
+                                        let fnElfVer = if hasFnOv && fnOv.ElfVersion.Length > 0 then fnOv.ElfVersion else symVer
+                                        if hasFnOv && fnOv.ElfVersion.Length > 0 then
+                                            if symVer.Length = 0 then
+                                                errMsg <- $"Export function '{cName}': elf_version '{fnOv.ElfVersion}' requires a base --symbol-version tag"
+                                            else
+                                                let evBytes = String.toBytes fnOv.ElfVersion
+                                                let mutable evOk = evBytes.Length > 0 && evBytes.Length <= 64
+                                                let mutable evi = 0
+                                                while evi < evBytes.Length && evOk do
+                                                    let ch = evBytes.[evi] &&& 255
+                                                    let isAlnum = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+                                                    let isPunct = ch = 95 || ch = 46 || ch = 45
+                                                    if not (isAlnum || isPunct) then evOk <- false
+                                                    evi <- evi + 1
+                                                if not evOk then
+                                                    errMsg <- $"Export function '{cName}': invalid elf_version tag '{fnOv.ElfVersion}'"
+
+                                        if errMsg.Length > 0 then ()
+                                        elif clefPos.[0] >= clefBuf.Length - 256 then
                                             errMsg <- $"Export projection buffer capacity exceeded while emitting '{cName}'"
                                         else
-                                            fdEmitStr verBuf verPos $"        {cName};\n"
+                                            symNames.[ei] <- cName
+                                            symVers.[ei] <- fnElfVer
+                                            if symVer.Length = 0 then
+                                                fdEmitStr verBuf verPos $"        {cName};\n"
                                             fdEmitStr defBuf defPos $"    {cName}\n"
                                             fdEmitStr machoBuf machoPos $"_{cName}\n"
                                             if verPos.[0] >= verBuf.Length - 64 || defPos.[0] >= defBuf.Length - 64 || machoPos.[0] >= machoBuf.Length - 64 then
@@ -1081,7 +1116,39 @@ let buildAndEmitExport
 
                     if errMsg.Length > 0 then Error errMsg
                     else
-                        fdEmitStr verBuf verPos "    local:\n        *;\n};\n"
+                        if symVer.Length > 0 then
+                            fdEmitStr verBuf verPos $"{symVer} {{\n    global:\n"
+                            let mutable bi = 0
+                            while bi < store.ExternCount do
+                                if symVers.[bi] = symVer then
+                                    fdEmitStr verBuf verPos $"        {symNames.[bi]};\n"
+                                bi <- bi + 1
+                            fdEmitStr verBuf verPos "    local:\n        *;\n};\n"
+                            // Emit any per-symbol extra version nodes inheriting from base symVer
+                            let seenExtra : string array = Array.create store.ExternCount ""
+                            let mutable seenCount = 0
+                            let mutable xi = 0
+                            while xi < store.ExternCount do
+                                let vTag = symVers.[xi]
+                                if vTag.Length > 0 && vTag <> symVer then
+                                    let mutable dup = false
+                                    let mutable si = 0
+                                    while si < seenCount && not dup do
+                                        if seenExtra.[si] = vTag then dup <- true
+                                        si <- si + 1
+                                    if not dup then
+                                        seenExtra.[seenCount] <- vTag
+                                        seenCount <- seenCount + 1
+                                        fdEmitStr verBuf verPos $"{vTag} {{\n    global:\n"
+                                        let mutable yi = 0
+                                        while yi < store.ExternCount do
+                                            if symVers.[yi] = vTag then
+                                                fdEmitStr verBuf verPos $"        {symNames.[yi]};\n"
+                                            yi <- yi + 1
+                                        fdEmitStr verBuf verPos $"}} {symVer};\n"
+                                xi <- xi + 1
+                        else
+                            fdEmitStr verBuf verPos "    local:\n        *;\n};\n"
                         if verPos.[0] >= verBuf.Length then
                             Error "Export ELF version script buffer capacity exceeded"
                         else

@@ -73,6 +73,7 @@ type FunctionOverlay = {
     ReturnOutParam: string
     ReturnCStr: string
     ZoneBMemoryPrimitive: bool
+    ElfVersion: string
     FixedSlots: FixedSlotOverlay array
     Params: ParamOverlay array
 }
@@ -237,7 +238,7 @@ let isKnownFunctionKey (k: string) : bool =
     k = "owned_return" || k = "borrowed_from" || k = "companion" || k = "companion_args" ||
     k = "invalidated_by" || k = "during_call" || k = "fixed" || k = "params" ||
     k = "error_return" || k = "err_lib" || k = "return_out_param" ||
-    k = "return_cstr" || k = "zone_b_memory_primitive"
+    k = "return_cstr" || k = "zone_b_memory_primitive" || k = "elf_version"
 
 let isKnownRootKey (k: string) : bool =
     k = "library" || k = "handles" || k = "hypotheses" || k = "structs" || k = "functions"
@@ -569,6 +570,7 @@ let parseFunctionTableBody (nodes: TomlNodeSoA) (textPool: int array) (cName: st
             let mutable retOutParam = ""
             let mutable retCStr = ""
             let mutable zoneBMemPrim = false
+            let mutable elfVer = ""
             match tryReadTomlStrictOptString nodes textPool fnTblId "c_symbol" with
             | Ok v -> cSym <- v
             | Error e -> fErr <- e
@@ -647,6 +649,10 @@ let parseFunctionTableBody (nodes: TomlNodeSoA) (textPool: int array) (cName: st
                 match tryReadTomlStrictOptBool nodes textPool fnTblId "zone_b_memory_primitive" false with
                 | Ok v -> zoneBMemPrim <- v
                 | Error e -> fErr <- e
+            if fErr.Length = 0 then
+                match tryReadTomlStrictOptString nodes textPool fnTblId "elf_version" with
+                | Ok v -> elfVer <- v
+                | Error e -> fErr <- e
             if fErr.Length > 0 then Error fErr
             else
                 Ok {
@@ -671,6 +677,7 @@ let parseFunctionTableBody (nodes: TomlNodeSoA) (textPool: int array) (cName: st
                     ReturnOutParam = retOutParam
                     ReturnCStr = retCStr
                     ZoneBMemoryPrimitive = zoneBMemPrim
+                    ElfVersion = elfVer
                     FixedSlots = fixedArr
                     Params = pArr
                 }
