@@ -430,7 +430,7 @@ let emitActiveMarshaledBody
         let pn = pNames.[pi3]
         let k = pKind.[pi3]
         if k = MK_RO_CSTR then
-            fdEmitStr buf pos $"        let _m_{pn} : string = if {pn} = 0 then \"\" else fsMarshalReadCStr {pn} _cstrLen_{pn}\n"
+            fdEmitStr buf pos $"        let _m_{pn} : string = if {pn} = 0 then fsMarshalReadCStr 0 0 else fsMarshalReadCStr {pn} _cstrLen_{pn}\n"
         elif k = MK_RO_BUF || k = MK_RW_BUF then
             let lenEx = if pNegLenCStr.[pi3] then $"_effLen_{pn}" else cntExprOfSlot pKind pNames bp.ExtentAux
             fdEmitStr buf pos $"        let _m_{pn} : int array = if {pn} <> 0 && {lenEx} > 0 then fsMarshalSnapshotIn {pn} {lenEx} else Array.zeroCreate 0\n"
