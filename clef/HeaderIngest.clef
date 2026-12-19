@@ -1082,14 +1082,7 @@ let hiRunExec (file: string) (args: string array) (stdinFile: string) (stdoutFil
                 else 128 + (wstatus &&& 127)
 
 let hiTempPath (suffix: string) : string =
-    if hiIsWindows () then
-        let buf : int array = Array.zeroCreate 512
-        let n = w_get_temp_path 512 buf
-        let pid = w_get_current_process_id ()
-        let baseDir = if n > 0 && n < 512 then fdSliceToStr buf 0 n else ".\\"
-        $"{baseDir}farscape_{pid}_{suffix}"
-    else
-        $"/tmp/farscape_{suffix}"
+    getTempPrefix (String.concat2 "farscape_" suffix)
 
 let hiToWslPath (winPath: string) : string =
     let bs = fdStrToBytes winPath
@@ -1248,6 +1241,8 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
     let inPath = hiTempPath $"{tag}_in.c"
     let outPath = hiTempPath $"{tag}_out.txt"
     if writeFileBytes inPath stdinBytes stdinLen <> 0 then
+        let _ = c_unlink inPath
+        releaseProcessTemp ()
         Error $"Failed to write temporary clang input '{inPath}'"
     else
         let rc =
@@ -1272,6 +1267,7 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
             let errSt : int array = Array.zeroCreate 64
             let errBytes = readFileBytes outPath errSt
             let _ = c_unlink outPath
+            releaseProcessTemp ()
             let errLen = if errSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then errSt.[(stSlotIdx StateSlot.SrcLen)] else 0
             let clipLen = if errLen > 4096 then 4096 else errLen
             let detail = if clipLen > 0 then fdSliceToStr errBytes 0 clipLen else ""
@@ -1283,6 +1279,7 @@ let runClangBash (bashCmd: string) (stdinBytes: int array) (stdinLen: int) (tag:
             let rSt : int array = Array.zeroCreate 64
             let outBytes = readFileBytes outPath rSt
             let _ = c_unlink outPath
+            releaseProcessTemp ()
             if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Error $"Failed to read clang output from '{outPath}'"
             else
