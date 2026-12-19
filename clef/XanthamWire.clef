@@ -326,14 +326,16 @@ let appendPoolStr (namePool: int array) (namePoolPos: int array) (s: string) : i
     let sLen = if off >= 0 then bs.Length else 0
     (sOff, sLen)
 
+/// @spec-rule: rule.index.required@0062
 let appendDtsParam
     (namePool: int array) (namePoolPos: int array)
     (paramNameOff: int array) (paramNameLen: int array)
     (paramTypeOff: int array) (paramTypeLen: int array)
     (paramFlags: int array) (paramCntRef: int array) (maxParams: int)
     (pName: string) (pType: string) (pf: int) : unit =
+    require (paramCntRef.Length > 0 && maxParams <= paramNameOff.Length && maxParams <= paramNameLen.Length && maxParams <= paramTypeOff.Length && maxParams <= paramTypeLen.Length && maxParams <= paramFlags.Length)
     let pc = paramCntRef.[0]
-    if pc < maxParams then
+    if pc >= 0 && pc < maxParams then
         let (nOff, nLen) = appendPoolStr namePool namePoolPos pName
         let (tOff, tLen) = appendPoolStr namePool namePoolPos pType
         paramNameOff.[pc] <- nOff
@@ -343,12 +345,14 @@ let appendDtsParam
         paramFlags.[pc] <- pf
         paramCntRef.[0] <- pc + 1
 
+/// @spec-rule: rule.index.required@0062
 let appendDtsParamList
     (src: int array) (lp: int) (rp: int) (declF0: int)
     (namePool: int array) (namePoolPos: int array)
     (paramNameOff: int array) (paramNameLen: int array)
     (paramTypeOff: int array) (paramTypeLen: int array)
     (paramFlags: int array) (paramCntRef: int array) (maxParams: int) : int * int =
+    require (paramCntRef.Length > 0 && maxParams <= paramNameOff.Length && maxParams <= paramNameLen.Length && maxParams <= paramTypeOff.Length && maxParams <= paramTypeLen.Length && maxParams <= paramFlags.Length)
     let mutable declF = declF0
     let mutable pi = lp + 1
     let mutable pStart = lp + 1
@@ -363,7 +367,7 @@ let appendDtsParamList
         if atEnd || (c = 44 && depth = 0) then // ','
             let (ps0, pe0) = trimBounds src pStart pi
             let pc = paramCntRef.[0]
-            if pe0 > ps0 && pc < maxParams then
+            if pe0 > ps0 && pc >= 0 && pc < maxParams then
                 let mutable pf = PFLAG_NONE
                 let mutable ps = ps0
                 if startsWithSlice src ps pe0 "readonly " then
@@ -417,9 +421,19 @@ let parseDtsDeclarations (dtsText: string) : DtsModule =
     let src = String.toBytes dtsText
     let n = src.Length
 
-    let maxFns = 8192
-    let maxParams = 32768
-    let maxIfaces = 2048
+    // A property produces a getter and setter with three parameters in
+    // total. Other declarations add at most one parameter per comma plus
+    // the first argument and the receiver.
+    let mutable lines = 1
+    let mutable commas = 0
+    let mutable cursor = 0
+    while cursor < n do
+        if src.[cursor] = 10 then lines <- lines + 1
+        elif src.[cursor] = 44 then commas <- commas + 1
+        cursor <- cursor + 1
+    let maxFns = max 0 (lines * 2)
+    let maxParams = max 0 (lines * 3 + commas)
+    let maxIfaces = max 0 lines
     let namePool : int array = Array.zeroCreate (n * 4 + 65536)
     let namePoolPos : int array = Array.zeroCreate 1
 
@@ -764,60 +778,66 @@ let emitContradictionReasons (buf: int array) (pos: int array) (mask: int) : uni
 
 /// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-widening@0180, rule.js-boundary.read-only-write-refused@0180
 let emitParamType (buf: int array) (pos: int array) (dts: DtsModule) (pIdx: int) (fnAccessPerm: int) (hasImpl: bool) (tier: int) : unit =
-    let pf = dts.ParamFlags.[pIdx]
-    let pTypeOff = dts.ParamTypeOff.[pIdx]
-    let pTypeLen = dts.ParamTypeLen.[pIdx]
-    let isRo = hasImpl && tier <> TIER_3_HOST_OPAQUE && fnAccessPerm = AccReadOnly
-    let isRoRef = isRo && startsWithSlice dts.NamePool pTypeOff (pTypeOff + pTypeLen) "JsRef<"
-    emitStr buf pos "("
-    emitBytes buf pos dts.NamePool dts.ParamNameOff.[pIdx] dts.ParamNameLen.[pIdx]
-    emitStr buf pos ": "
-    if (pf &&& PFLAG_DYNAMIC) <> 0 then
-        emitStr buf pos "JsValue"
-    else
-        let nullable = (pf &&& PFLAG_NULLABLE) <> 0
-        let optional = (pf &&& (PFLAG_OPTIONAL ||| PFLAG_UNDEF)) <> 0
-        if nullable then emitStr buf pos "option<option<"
-        elif optional then emitStr buf pos "option<"
-        if isRoRef then emitStr buf pos "ReadOnly"
-        emitBytes buf pos dts.NamePool pTypeOff pTypeLen
-        if nullable then emitStr buf pos ">>"
-        elif optional then emitStr buf pos ">"
-    emitStr buf pos ")"
+    if pIdx >= 0 && pIdx < dts.ParamFlags.Length && pIdx < dts.ParamTypeOff.Length && pIdx < dts.ParamTypeLen.Length && pIdx < dts.ParamNameOff.Length && pIdx < dts.ParamNameLen.Length then
+        let pf = dts.ParamFlags.[pIdx]
+        let pTypeOff = dts.ParamTypeOff.[pIdx]
+        let pTypeLen = dts.ParamTypeLen.[pIdx]
+        let isRo = hasImpl && tier <> TIER_3_HOST_OPAQUE && fnAccessPerm = AccReadOnly
+        let isRoRef = isRo && startsWithSlice dts.NamePool pTypeOff (pTypeOff + pTypeLen) "JsRef<"
+        emitStr buf pos "("
+        emitBytes buf pos dts.NamePool dts.ParamNameOff.[pIdx] dts.ParamNameLen.[pIdx]
+        emitStr buf pos ": "
+        if (pf &&& PFLAG_DYNAMIC) <> 0 then
+            emitStr buf pos "JsValue"
+        else
+            let nullable = (pf &&& PFLAG_NULLABLE) <> 0
+            let optional = (pf &&& (PFLAG_OPTIONAL ||| PFLAG_UNDEF)) <> 0
+            if nullable then emitStr buf pos "option<option<"
+            elif optional then emitStr buf pos "option<"
+            if isRoRef then emitStr buf pos "ReadOnly"
+            emitBytes buf pos dts.NamePool pTypeOff pTypeLen
+            if nullable then emitStr buf pos ">>"
+            elif optional then emitStr buf pos ">"
+        emitStr buf pos ")"
+    else pos.[0] <- -1
 
 /// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 let emitReturnType (buf: int array) (pos: int array) (dts: DtsModule) (fnIdx: int) (shape: int) (needsResult: bool) : unit =
-    if needsResult then
-        emitStr buf pos "Result<"
+    if fnIdx >= 0 && fnIdx < dts.FnRetBaseOff.Length && fnIdx < dts.FnRetBaseLen.Length then
+        if needsResult then
+            emitStr buf pos "Result<"
 
-    if shape = ABS_OPAQUE_JSVAL then
-        emitStr buf pos "JsValue"
-    elif shape = ABS_PRESENCE_UNION then
-        emitStr buf pos "JsPresence<"
-        emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
-        emitStr buf pos ">"
-    elif shape = ABS_NESTED_OPT then
-        emitStr buf pos "option<option<"
-        emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
-        let rbLen = dts.FnRetBaseLen.[fnIdx]
-        if rbLen > 0 && dts.NamePool.[dts.FnRetBaseOff.[fnIdx] + rbLen - 1] = 62 then
-            emitStr buf pos " >>"
+
+        if shape = ABS_OPAQUE_JSVAL then
+            emitStr buf pos "JsValue"
+        elif shape = ABS_PRESENCE_UNION then
+            emitStr buf pos "JsPresence<"
+            emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
+            emitStr buf pos ">"
+        elif shape = ABS_NESTED_OPT then
+            emitStr buf pos "option<option<"
+            emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
+            let rbLen = dts.FnRetBaseLen.[fnIdx]
+            let last = dts.FnRetBaseOff.[fnIdx] + rbLen - 1
+            if rbLen > 0 && last >= 0 && last < dts.NamePool.Length && dts.NamePool.[last] = 62 then
+                emitStr buf pos " >>"
+            else
+                emitStr buf pos ">>"
+        elif shape = ABS_OPT then
+            emitStr buf pos "option<"
+            emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
+            emitStr buf pos ">"
         else
-            emitStr buf pos ">>"
-    elif shape = ABS_OPT then
-        emitStr buf pos "option<"
-        emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
-        emitStr buf pos ">"
-    else
-        emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
+            emitBytes buf pos dts.NamePool dts.FnRetBaseOff.[fnIdx] dts.FnRetBaseLen.[fnIdx]
 
-    if needsResult then
-        emitStr buf pos ", JsValue>"
+        if needsResult then
+            emitStr buf pos ", JsValue>"
+    else pos.[0] <- -1
 
 let findOverrideIdx (ov: JsirOverrides) (fnName: string) : int =
     let mutable i = 0
     let mutable found = -1
-    while i < ov.Count && found < 0 do
+    while i < ov.Count && i < ov.FnNames.Length && found < 0 do
         if ov.FnNames.[i] = fnName then found <- i
         i <- i + 1
     found
@@ -842,32 +862,34 @@ let crossCheckAndEmitWithOverrides
     (overrides: JsirOverrides) : CrossCheckResult =
 
     let n = dts.FnCount
-    let wNames : string array = Array.zeroCreate n
-    let wHasImpl : int array = Array.zeroCreate n
-    let wDeclFlags : int array = Array.zeroCreate n
-    let wSatFacts : int array = Array.zeroCreate n
-    let wTiers : int array = Array.zeroCreate n
-    let wShapes : int array = Array.zeroCreate n
-    let wAccess : int array = Array.zeroCreate n
-    let wContrs : int array = Array.zeroCreate n
-    let wOvIdx : int array = Array.zeroCreate n
+    let wNames : string array = Array.zeroCreate (max 0 n)
+    let wHasImpl : int array = Array.zeroCreate (max 0 n)
+    let wDeclFlags : int array = Array.zeroCreate (max 0 n)
+    let wSatFacts : int array = Array.zeroCreate (max 0 n)
+    let wTiers : int array = Array.zeroCreate (max 0 n)
+    let wShapes : int array = Array.zeroCreate (max 0 n)
+    let wAccess : int array = Array.zeroCreate (max 0 n)
+    let wContrs : int array = Array.zeroCreate (max 0 n)
+    let wOvIdx : int array = Array.zeroCreate (max 0 n)
 
     let mutable diagCount = 0
     let mutable anyPresence = false
 
     // Pass 1: Classify every `.d.ts` boundary function against saturated JSIR facts + overrides
     let mutable i = 0
-    while i < n do
+    while i < n && i < dts.FnNameOff.Length && i < dts.FnNameLen.Length &&
+          i < dts.FnDeclFlags.Length && i < dts.FnKind.Length do
         let fOff = dts.FnNameOff.[i]
         let fLen = dts.FnNameLen.[i]
         let fnName = bytesSliceToString dts.NamePool fOff fLen
         let jsIdx = findJsirFunction jsir fnName
-        let hasImpl = jsIdx >= 0
+        let hasImpl = sat.Converged && jsIdx >= 0 && jsIdx < sat.SatFacts.Length
         let declF = dts.FnDeclFlags.[i]
-        let satF = if hasImpl then sat.SatFacts.[jsIdx] else 0
+        let satF = if hasImpl && jsIdx >= 0 && jsIdx < sat.SatFacts.Length then sat.SatFacts.[jsIdx] else 0
         let baseTier = classifyWitnessTier declF satF hasImpl
         let contr = detectContradictions declF satF hasImpl
-        let ovI = findOverrideIdx overrides fnName
+        let ov = findOverrideIdx overrides fnName
+        let ovI = if ov < overrides.ForcedTier.Length && ov < overrides.ForcedReadOnly.Length && ov < overrides.Rationale.Length then ov else -1
         let isBuilder =
             dts.FnKind.[i] = FNK_FREE
             && fOff >= 0 && fLen >= 0 && fOff + fLen <= dts.NamePool.Length
@@ -876,7 +898,7 @@ let crossCheckAndEmitWithOverrides
         // Pure synthesized option-bag builders (`build_<Iface>`) are total, non-throwing Tier-0 object literals.
         let tier =
             if isBuilder then TIER_0_ELIDED
-            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 then overrides.ForcedTier.[ovI]
+            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 && ovI < overrides.ForcedTier.Length then overrides.ForcedTier.[ovI]
             else baseTier
         let shape =
             if isBuilder then ABS_PLAIN
@@ -890,7 +912,7 @@ let crossCheckAndEmitWithOverrides
             else classifyAbsenceShape declF satF tier
         let perm =
             if isBuilder then AccReadOnly
-            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 && overrides.ForcedReadOnly.[ovI] <> 0 then AccReadOnly
+            elif baseTier = TIER_3_HOST_OPAQUE && ovI >= 0 && ovI < overrides.ForcedReadOnly.Length && overrides.ForcedReadOnly.[ovI] <> 0 then AccReadOnly
             else deriveAccessPerm satF hasImpl
 
         wNames.[i] <- fnName
@@ -910,7 +932,7 @@ let crossCheckAndEmitWithOverrides
         i <- i + 1
 
     // Pass 2: Emit Pure-NTU `.clef` bodyless `val` boundary declarations
-    let outBuf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 384 + 4096)
+    let outBuf : int array = Array.zeroCreate (max 0 (n * 512 + dts.IfaceCount * 384 + 4096))
     let outPos : int array = Array.zeroCreate 1
 
     emitStr outBuf outPos "// Generated by Farscape.Jsir (Pure-NTU Clef + BAREWire witness descriptor)\n"
@@ -920,7 +942,7 @@ let crossCheckAndEmitWithOverrides
 
     // Emit nominal phantom tag types for declared opaque host interfaces (`JsRef<Name>`)
     let mutable ic = 0
-    while ic < dts.IfaceCount do
+    while ic < dts.IfaceCount && ic < dts.IfaceNameOff.Length && ic < dts.IfaceNameLen.Length do
         emitStr outBuf outPos "type "
         emitBytes outBuf outPos dts.NamePool dts.IfaceNameOff.[ic] dts.IfaceNameLen.[ic]
         emitStr outBuf outPos " = | "
@@ -934,7 +956,7 @@ let crossCheckAndEmitWithOverrides
         emitStr outBuf outPos "type JsPresence<'T> =\n    | Absent\n    | Null\n    | Present of 'T\n\n"
 
     let mutable k = 0
-    while k < n do
+    while k < n && k < dts.FnParamCount.Length && k < dts.FnParamStart.Length && k < dts.FnKind.Length do
         let tier = wTiers.[k]
         let contr = wContrs.[k]
         let shape = wShapes.[k]
@@ -952,7 +974,7 @@ let crossCheckAndEmitWithOverrides
             emitContradictionReasons outBuf outPos contr
             emitStr outBuf outPos "\n"
 
-        if ovI >= 0 then
+        if ovI >= 0 && ovI < overrides.Rationale.Length then
             emitStr outBuf outPos "// Override: "
             emitStr outBuf outPos overrides.Rationale.[ovI]
             emitStr outBuf outPos "\n"
@@ -1000,7 +1022,7 @@ let crossCheckAndEmitWithOverrides
 
     // Emit total schema-directed runtime narrowers for declared host interfaces (`spec/javascript-boundary.md` §3.2)
     let mutable nc = 0
-    while nc < dts.IfaceCount do
+    while nc < dts.IfaceCount && nc < dts.IfaceNameOff.Length && nc < dts.IfaceNameLen.Length do
         let iOff = dts.IfaceNameOff.[nc]
         let iLen = dts.IfaceNameLen.[nc]
         emitStr outBuf outPos "// Narrower: schema-directed total guard\n"
@@ -1016,11 +1038,12 @@ let crossCheckAndEmitWithOverrides
         emitStr outBuf outPos ">, JsValue>\n\n"
         nc <- nc + 1
 
-    let clefSrc = bytesSliceToString outBuf 0 outPos.[0]
+    let complete = i = n && k = n && nc = dts.IfaceCount && ic = dts.IfaceCount && outPos.[0] >= 0
+    let clefSrc = if complete then bytesSliceToString outBuf 0 outPos.[0] else ""
 
     // Pass 3: Encode BAREWire binary witness descriptor table
     let bareCap = n * 128 + 256
-    let bareBuf : int array = Array.zeroCreate bareCap
+    let bareBuf : int array = Array.zeroCreate (max 0 bareCap)
     let bareEnd =
         encodeWitnessTableBARE
             bareBuf 0 wNames wHasImpl wDeclFlags wSatFacts wTiers wShapes wAccess wContrs n
@@ -1031,13 +1054,13 @@ let crossCheckAndEmitWithOverrides
 
     {
         ClefSource = clefSrc
-        BareWitnessBytes = bareBytes
-        WitnessCount = n
+        BareWitnessBytes = if complete then bareBytes else Array.zeroCreate 0
+        WitnessCount = if complete then n else 0
         WitnessTiers = wTiers
         WitnessAbsence = wShapes
         WitnessAccess = wAccess
         WitnessContradictions = wContrs
-        DiagCount = diagCount
+        DiagCount = if complete then diagCount else diagCount + 1
     }
 
 /// Cross-check parsed `.d.ts` declarations against saturated JSIR facts (without overrides).
@@ -1106,7 +1129,7 @@ let emitBridgeReturnWrapClose (buf: int array) (pos: int array) (shape: int) : u
 /// @spec-rule: rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.narrowing-only@0180
 let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness: CrossCheckResult) : string =
     let n = dts.FnCount
-    let buf : int array = Array.zeroCreate (n * 512 + dts.IfaceCount * 384 + 2048)
+    let buf : int array = Array.zeroCreate (max 0 (n * 512 + dts.IfaceCount * 384 + 2048))
     let pos : int array = Array.zeroCreate 1
     emitStr buf pos "// Generated by Farscape.Jsir host bridge emitter ("
     emitStr buf pos jsHostModule
@@ -1118,13 +1141,15 @@ let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness
     emitStr buf pos "export function installHostBridge(env = globalThis) {\n"
     emitStr buf pos "  const host = (globalThis.__clefHost = globalThis.__clefHost || {});\n"
     let mutable i = 0
-    while i < n do
+    while i < n && i < dts.FnKind.Length && i < dts.FnNameOff.Length && i < dts.FnNameLen.Length &&
+          i < dts.FnMemberOff.Length && i < dts.FnMemberLen.Length &&
+          i < dts.FnParamStart.Length && i < dts.FnParamCount.Length do
         let fk = dts.FnKind.[i]
         let fOff = dts.FnNameOff.[i]
         let fLen = dts.FnNameLen.[i]
         let mOff = dts.FnMemberOff.[i]
         let mLen = dts.FnMemberLen.[i]
-        let shape = if i < witness.WitnessCount then witness.WitnessAbsence.[i] else ABS_OPAQUE_JSVAL
+        let shape = if i < witness.WitnessCount && i < witness.WitnessAbsence.Length then witness.WitnessAbsence.[i] else ABS_OPAQUE_JSVAL
         let mEff =
             if mOff >= 0 && mLen >= 0 && mOff + mLen <= dts.NamePool.Length then
                 jsMemberEffectiveLen dts.NamePool mOff mLen
@@ -1175,7 +1200,7 @@ let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness
                 emitBytes buf pos dts.NamePool fOff fLen
                 emitStr buf pos "\"] = (...args) => { const o = {};"
                 let mutable p = 0
-                while p < pCnt do
+                while p < pCnt && pStart + p >= 0 && pStart + p < dts.ParamNameOff.Length && pStart + p < dts.ParamNameLen.Length do
                     let pnOff = dts.ParamNameOff.[pStart + p]
                     let pnLen = dts.ParamNameLen.[pStart + p]
                     let pnEff =
@@ -1189,6 +1214,7 @@ let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness
                     emitBytes buf pos dts.NamePool pnOff pnEff
                     emitStr buf pos "\"] = v; }"
                     p <- p + 1
+                if p <> pCnt then pos.[0] <- -1
                 emitStr buf pos " return o; };\n"
             else
                 let staticPos =
@@ -1237,7 +1263,7 @@ let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness
         i <- i + 1
     // Emit total runtime schema narrowers (`narrow_<Iface>`) matching `.clef` declarations
     let mutable nc = 0
-    while nc < dts.IfaceCount do
+    while nc < dts.IfaceCount && nc < dts.IfaceNameOff.Length && nc < dts.IfaceNameLen.Length do
         let iOff = dts.IfaceNameOff.[nc]
         let iLen = dts.IfaceNameLen.[nc]
         emitStr buf pos "  host[\"narrow_"
@@ -1254,7 +1280,7 @@ let emitHostBridgeJsWithWitness (jsHostModule: string) (dts: DtsModule) (witness
         nc <- nc + 1
     emitStr buf pos "  return host;\n"
     emitStr buf pos "}\n"
-    bytesSliceToString buf 0 pos.[0]
+    if i = n && nc = dts.IfaceCount && pos.[0] >= 0 then bytesSliceToString buf 0 pos.[0] else ""
 
 /// Emit a mechanical, general-purpose ES2022 host registration adapter (`globalThis.__clefHost`)
 /// directly from a parsed `DtsModule` (interface methods, getters, setters, global singletons,

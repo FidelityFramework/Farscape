@@ -356,7 +356,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
     let mutable err = ""
     // 1. Validate all structs/unions (`FarscapeBoundary.check_struct_layout`)
     let mutable si = 0
-    while si < store.StructCount && err.Length = 0 do
+    while si < store.StructCount && si >= 0 && si < store.Structs.Length && err.Length = 0 do
         let s = store.Structs.[si]
         if s.Align <= 0 || (s.Align &&& (s.Align - 1)) <> 0 then
             err <- "CCS8207: struct alignment must be positive power of two"
@@ -365,7 +365,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
         else
             let mutable minOff = 0
             let mutable fi = 0
-            while fi < s.FieldCount && err.Length = 0 do
+            while fi < s.FieldCount && s.FieldStart + fi >= 0 && s.FieldStart + fi < store.Fields.Length && err.Length = 0 do
                 let f = store.Fields.[s.FieldStart + fi]
                 if f.Size <= 0 || f.Align <= 0 then
                     err <- "CCS8207: struct field has non-positive size or alignment"
@@ -384,29 +384,33 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
                 else
                     if not s.IsUnion then minOff <- f.Offset + f.Size
                 fi <- fi + 1
+            if fi <> s.FieldCount && err.Length = 0 then err <- "Invalid boundary table extent for s.FieldCount"
         si <- si + 1
+    if si <> store.StructCount && err.Length = 0 then err <- "Invalid boundary table extent for store.StructCount"
 
     // 2. Validate callback signatures (`FarscapeBoundary.check_callback_wf`)
     let mutable ci = 0
-    while ci < store.CallbackCount && err.Length = 0 do
+    while ci < store.CallbackCount && ci >= 0 && ci < store.Callbacks.Length && err.Length = 0 do
         let cb = store.Callbacks.[ci]
         if not (checkCarrierWf store.CallbackCount store.StructCount cb.RetCarrierTag cb.RetWidthOrAux) then
             err <- "CCS8420: invalid callback return carrier"
         else
             let mutable pi = 0
-            while pi < cb.ParamCount && err.Length = 0 do
+            while pi < cb.ParamCount && cb.ParamStart + pi >= 0 && cb.ParamStart + pi < store.CbParamCarriers.Length && cb.ParamStart + pi < store.CbParamAux.Length && err.Length = 0 do
                 let pc = store.CbParamCarriers.[cb.ParamStart + pi]
                 let pa = store.CbParamAux.[cb.ParamStart + pi]
                 if not (checkCarrierWf store.CallbackCount store.StructCount pc pa) then
                     err <- "CCS8420: invalid callback parameter carrier"
                 pi <- pi + 1
+            if pi <> cb.ParamCount && err.Length = 0 then err <- "Invalid boundary table extent for cb.ParamCount"
         ci <- ci + 1
+    if ci <> store.CallbackCount && err.Length = 0 then err <- "Invalid boundary table extent for store.CallbackCount"
 
     // 2b. Validate external release targets (`FarscapeBoundary.check_external_release_wf`)
     if err.Length = 0 && (store.ExternalReleaseCount < 0 || store.ExternalReleaseCount > store.ExternalReleases.Length) then
         err <- "CCS8425: invalid ExternalReleaseCount"
     let mutable eri = 0
-    while eri < store.ExternalReleaseCount && err.Length = 0 do
+    while eri < store.ExternalReleaseCount && eri < store.ExternalReleases.Length && err.Length = 0 do
         let er = store.ExternalReleases.[eri]
         if not (isValidExternalLibName er.Library) then
             err <- "CCS8425: invalid external release library name"
@@ -416,7 +420,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
             err <- "CCS8425: external release target must accept at least one parameter"
         else
             let mutable erj = 0
-            while erj < eri && err.Length = 0 do
+            while erj < eri && erj < store.ExternalReleases.Length && err.Length = 0 do
                 let prev = store.ExternalReleases.[erj]
                 if prev.Library = er.Library && prev.CName = er.CName then
                     err <- "CCS8425: duplicate external release target"
@@ -425,68 +429,72 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
 
     // 3. Validate extern declarations (`FarscapeBoundary.check_extern_wf`)
     let mutable ei = 0
-    while ei < store.ExternCount && err.Length = 0 do
+    while ei < store.ExternCount && ei >= 0 && ei < store.Externs.Length && err.Length = 0 do
         let ex = store.Externs.[ei]
         if not (checkCarrierWf store.CallbackCount store.StructCount ex.RetCarrierTag ex.RetWidthOrAux) then
             err <- "CCS8424: invalid extern return carrier"
         else
             let mutable pi = 0
-            while pi < ex.ParamCount && err.Length = 0 do
+            while pi < ex.ParamCount && ex.ParamStart + pi >= 0 && ex.ParamStart + pi < store.Params.Length && err.Length = 0 do
                 let p = store.Params.[ex.ParamStart + pi]
                 if not (checkCarrierWf store.CallbackCount store.StructCount p.CarrierTag p.WidthOrAux) then
                     err <- "CCS8424: invalid parameter carrier"
                 elif not (isValidWireAccess p.AccessTag) then
                     err <- "CCS8022: invalid parameter access tag"
                 elif p.ExtentTag = EXTENT_COUNTED_BY_PARAM then
-                    if p.ExtentAux < 0 || p.ExtentAux >= ex.ParamCount || p.ExtentAux = pi then
+                    if p.ExtentAux < 0 || p.ExtentAux >= ex.ParamCount || p.ExtentAux = pi || ex.ParamStart + p.ExtentAux < 0 || ex.ParamStart + p.ExtentAux >= store.Params.Length then
                         err <- "CCS8424: CountedBy parameter index out of bounds or self-referential"
                     else
                         let cntP = store.Params.[ex.ParamStart + p.ExtentAux]
                         if not (isIntegerCarrier cntP.CarrierTag) then
                             err <- "CCS8424: CountedBy target parameter must be an integer carrier"
                 pi <- pi + 1
+            if pi <> ex.ParamCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.ParamCount"
             if err.Length = 0 && ex.RetExtentTag = EXTENT_COMPANION_FN then
                 if ex.RetExtentAux < 0 || ex.RetExtentAux >= store.ExternCount then
                     err <- "CCS8425: companion extern index out of bounds"
                 else
                     let mutable ai = 0
-                    while ai < ex.RetCompanionArgCount && err.Length = 0 do
+                    while ai < ex.RetCompanionArgCount && ex.RetCompanionArgStart + ai >= 0 && ex.RetCompanionArgStart + ai < store.CompanionArgs.Length && err.Length = 0 do
                         let ord = store.CompanionArgs.[ex.RetCompanionArgStart + ai]
                         if ord < 0 || ord >= ex.ParamCount then
                             err <- "CCS8425: companion arg ordinal out of bounds"
                         ai <- ai + 1
+                    if ai <> ex.RetCompanionArgCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.RetCompanionArgCount"
             if err.Length = 0 && ex.RetLifetimeTag = LIFE_OWNED_RETURN then
-                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= store.ExternCount then
+                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= store.ExternCount || ex.RetOwnerOrReleaseExt >= store.Externs.Length then
                     err <- "CCS8425: OwnedReturn release extern out of bounds"
                 else
                     let relEx = store.Externs.[ex.RetOwnerOrReleaseExt]
                     if ex.RetReleaseParamOrd < 0 || ex.RetReleaseParamOrd >= relEx.ParamCount then
                         err <- "CCS8425: OwnedReturn release parameter ordinal out of bounds"
             if err.Length = 0 && ex.RetLifetimeTag = LIFE_OWNED_RETURN_EXT then
-                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= store.ExternalReleaseCount then
+                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= store.ExternalReleaseCount || ex.RetOwnerOrReleaseExt >= store.ExternalReleases.Length then
                     err <- "CCS8425: OwnedReturnExt external release index out of bounds"
                 else
                     let relExt = store.ExternalReleases.[ex.RetOwnerOrReleaseExt]
                     if ex.RetReleaseParamOrd < 0 || ex.RetReleaseParamOrd >= relExt.ParamCount then
                         err <- "CCS8425: OwnedReturnExt release parameter ordinal out of bounds"
             if err.Length = 0 && ex.RetLifetimeTag = LIFE_BORROWED_FROM then
-                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= ex.ParamCount then
+                if ex.RetOwnerOrReleaseExt < 0 || ex.RetOwnerOrReleaseExt >= ex.ParamCount || ex.ParamStart + ex.RetOwnerOrReleaseExt < 0 || ex.ParamStart + ex.RetOwnerOrReleaseExt >= store.Params.Length then
                     err <- "CCS8425: BorrowedFrom owner parameter ordinal out of bounds"
                 else
                     let ownerP = store.Params.[ex.ParamStart + ex.RetOwnerOrReleaseExt]
                     if not (isHandleCarrier ownerP.CarrierTag) then
                         err <- "CCS8425: BorrowedFrom owner parameter must be an opaque handle"
                 let mutable ii = 0
-                while ii < ex.InvalidatorCount && err.Length = 0 do
+                while ii < ex.InvalidatorCount && ex.InvalidatorStart + ii >= 0 && ex.InvalidatorStart + ii < store.Invalidators.Length && err.Length = 0 do
                     let inv = store.Invalidators.[ex.InvalidatorStart + ii]
-                    if inv.ExternId < 0 || inv.ExternId >= store.ExternCount then
+                    if inv.ExternId < 0 || inv.ExternId >= store.ExternCount || inv.ExternId >= store.Externs.Length then
                         err <- "CCS8425: invalidator extern index out of bounds"
                     else
                         let invEx = store.Externs.[inv.ExternId]
                         if inv.ParamOrd < 0 || inv.ParamOrd >= invEx.ParamCount then
                             err <- "CCS8425: invalidator param ordinal out of bounds"
                     ii <- ii + 1
+                if ii <> ex.InvalidatorCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.InvalidatorCount"
         ei <- ei + 1
+    if ei <> store.ExternCount && err.Length = 0 then err <- "Invalid boundary table extent for store.ExternCount"
 
     if err.Length = 0 then Ok () else Error err
 
@@ -498,7 +506,7 @@ let validateBoundaryStore (store: BoundaryStore) : Result<unit, string> =
 /// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.platform-bindings.backend-independent@0201
 let encodeBoundaryStoreBare (store: BoundaryStore) : Result<int array, string> =
     let cap = 4096 + store.HypothesisCount * 256 + store.StructCount * 256 + store.FieldCount * 128 + store.CallbackCount * 128 + store.ExternCount * 512 + store.ParamCount * 128 + store.ExternalReleaseCount * 160
-    let buf : int array = Array.zeroCreate cap
+    let buf : int array = Array.zeroCreate (max 0 cap)
     let mutable off = 0
     // 1. Header: magic + version
     off <- writeU32 buf off BOUNDARY_MAGIC_U32
@@ -639,7 +647,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
     off <- o4
     if err.Length = 0 && (isFault off || sc <> store.StructCount) then err <- "BAREWire struct count mismatch"
     let mutable si = 0
-    while si < store.StructCount && err.Length = 0 do
+    while si < store.StructCount && si >= 0 && si < store.Structs.Length && err.Length = 0 do
         let s = store.Structs.[si]
         let (nm, oa) = readString bytes off
         let (sz, ob) = readUInt bytes oa
@@ -651,7 +659,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
         if isFault off || nm <> s.Name || sz <> s.Size || al <> s.Align || isU <> s.IsUnion || mayA <> s.MayAlias || fc <> s.FieldCount then
             err <- "BAREWire struct header mismatch"
         let mutable fi = 0
-        while fi < s.FieldCount && err.Length = 0 do
+        while fi < s.FieldCount && s.FieldStart + fi >= 0 && s.FieldStart + fi < store.Fields.Length && err.Length = 0 do
             let f = store.Fields.[s.FieldStart + fi]
             let (fnm, f1) = readString bytes off
             let (foff, f2) = readUInt bytes f1
@@ -664,37 +672,41 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
             if isFault off || fnm <> f.Name || foff <> f.Offset || fsz <> f.Size || fal <> f.Align || ct <> f.CarrierTag || aux <> f.WidthOrAux || acc <> f.AccessTag then
                 err <- "BAREWire struct field mismatch"
             fi <- fi + 1
+        if fi <> s.FieldCount && err.Length = 0 then err <- "Invalid boundary table extent for s.FieldCount"
         si <- si + 1
+    if si <> store.StructCount && err.Length = 0 then err <- "Invalid boundary table extent for store.StructCount"
     // Callbacks
     let (cbc, o5) = readUInt bytes off
     off <- o5
     if err.Length = 0 && (isFault off || cbc <> store.CallbackCount) then err <- "BAREWire callback count mismatch"
     let mutable ci = 0
-    while ci < store.CallbackCount && err.Length = 0 do
+    while ci < store.CallbackCount && ci >= 0 && ci < store.Callbacks.Length && err.Length = 0 do
         let cb = store.Callbacks.[ci]
         let (pc, c1) = readUInt bytes off
         off <- c1
         if isFault off || pc <> cb.ParamCount then err <- "BAREWire callback param count mismatch"
         let mutable pi = 0
-        while pi < cb.ParamCount && err.Length = 0 do
+        while pi < cb.ParamCount && cb.ParamStart + pi >= 0 && cb.ParamStart + pi < store.CbParamCarriers.Length && cb.ParamStart + pi < store.CbParamAux.Length && err.Length = 0 do
             let (pt, p1) = readU8 bytes off
             let (pa, p2) = readInt bytes p1
             off <- p2
             if isFault off || pt <> store.CbParamCarriers.[cb.ParamStart + pi] || pa <> store.CbParamAux.[cb.ParamStart + pi] then
                 err <- "BAREWire callback param mismatch"
             pi <- pi + 1
+        if pi <> cb.ParamCount && err.Length = 0 then err <- "Invalid boundary table extent for cb.ParamCount"
         let (rt, r1) = readU8 bytes off
         let (ra, r2) = readInt bytes r1
         off <- r2
         if isFault off || rt <> cb.RetCarrierTag || ra <> cb.RetWidthOrAux then
             err <- "BAREWire callback return mismatch"
         ci <- ci + 1
+    if ci <> store.CallbackCount && err.Length = 0 then err <- "Invalid boundary table extent for store.CallbackCount"
     // Externs
     let (ec, o6) = readUInt bytes off
     off <- o6
     if err.Length = 0 && (isFault off || ec <> store.ExternCount) then err <- "BAREWire extern count mismatch"
     let mutable ei = 0
-    while ei < store.ExternCount && err.Length = 0 do
+    while ei < store.ExternCount && ei >= 0 && ei < store.Externs.Length && err.Length = 0 do
         let ex = store.Externs.[ei]
         let (bn, e1) = readInt bytes off
         let (lib, e2) = readString bytes e1
@@ -705,7 +717,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
         if isFault off || bn <> ex.BindingNodeG || lib <> ex.Library || cnm <> ex.CName || ccnt <> ex.ClefParamCount || pcnt <> ex.ParamCount then
             err <- "BAREWire extern header mismatch"
         let mutable pi = 0
-        while pi < ex.ParamCount && err.Length = 0 do
+        while pi < ex.ParamCount && ex.ParamStart + pi >= 0 && ex.ParamStart + pi < store.Params.Length && err.Length = 0 do
             let p = store.Params.[ex.ParamStart + pi]
             let (ct, p1) = readU8 bytes off
             let (aux, p2) = readInt bytes p1
@@ -721,6 +733,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
             if isFault off || ct <> p.CarrierTag || aux <> p.WidthOrAux || rt <> p.RoleTag || at <> p.AccessTag || et <> p.ExtentTag || ea <> p.ExtentAux || nt <> p.NullabilityTag || hid <> p.HypothesisId || fv <> p.FixedValue || co <> p.ClefParamOrd then
                 err <- "BAREWire extern param mismatch"
             pi <- pi + 1
+        if pi <> ex.ParamCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.ParamCount"
         let (rc, r1) = readU8 bytes off
         let (ra, r2) = readInt bytes r1
         let (ret, r3) = readU8 bytes r2
@@ -730,12 +743,13 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
         if isFault off || rc <> ex.RetCarrierTag || ra <> ex.RetWidthOrAux || ret <> ex.RetExtentTag || rea <> ex.RetExtentAux || cac <> ex.RetCompanionArgCount then
             err <- "BAREWire extern return mismatch"
         let mutable ai = 0
-        while ai < ex.RetCompanionArgCount && err.Length = 0 do
+        while ai < ex.RetCompanionArgCount && ex.RetCompanionArgStart + ai >= 0 && ex.RetCompanionArgStart + ai < store.CompanionArgs.Length && err.Length = 0 do
             let (ca, caNext) = readUInt bytes off
             off <- caNext
             if isFault off || ca <> store.CompanionArgs.[ex.RetCompanionArgStart + ai] then
                 err <- "BAREWire companion arg mismatch"
             ai <- ai + 1
+        if ai <> ex.RetCompanionArgCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.RetCompanionArgCount"
         let (rlt, l1) = readU8 bytes off
         let (row, l2) = readInt bytes l1
         let (rro, l3) = readInt bytes l2
@@ -746,7 +760,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
         if isFault off || rlt <> ex.RetLifetimeTag || row <> ex.RetOwnerOrReleaseExt || rro <> ex.RetReleaseParamOrd || rnt <> ex.RetNullabilityTag || rhi <> ex.RetHypothesisId || invc <> ex.InvalidatorCount then
             err <- "BAREWire extern lifetime mismatch"
         let mutable ii = 0
-        while ii < ex.InvalidatorCount && err.Length = 0 do
+        while ii < ex.InvalidatorCount && ex.InvalidatorStart + ii >= 0 && ex.InvalidatorStart + ii < store.Invalidators.Length && err.Length = 0 do
             let (ie, i1) = readUInt bytes off
             let (ip, i2) = readUInt bytes i1
             off <- i2
@@ -754,14 +768,16 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
             if isFault off || ie <> inv.ExternId || ip <> inv.ParamOrd then
                 err <- "BAREWire invalidator mismatch"
             ii <- ii + 1
+        if ii <> ex.InvalidatorCount && err.Length = 0 then err <- "Invalid boundary table extent for ex.InvalidatorCount"
         ei <- ei + 1
+    if ei <> store.ExternCount && err.Length = 0 then err <- "Invalid boundary table extent for store.ExternCount"
     // External release targets (format v3)
     let (erc, o7) = if err.Length = 0 then readUInt bytes off else (0, -1)
     off <- o7
     if err.Length = 0 && (isFault off || erc <> store.ExternalReleaseCount) then
         err <- "BAREWire external release count mismatch"
     let mutable eri = 0
-    while eri < store.ExternalReleaseCount && err.Length = 0 do
+    while eri < store.ExternalReleaseCount && eri < store.ExternalReleases.Length && err.Length = 0 do
         let (erLib, r1) = readString bytes off
         let (erSym, r2) = readString bytes r1
         let (erPc, r3) = readUInt bytes r2
@@ -770,6 +786,7 @@ let verifyBoundaryStoreBare (bytes: int array) (store: BoundaryStore) : Result<u
         if isFault off || erLib <> er.Library || erSym <> er.CName || erPc <> er.ParamCount then
             err <- "BAREWire external release entry mismatch"
         eri <- eri + 1
+    if eri <> store.ExternalReleaseCount && err.Length = 0 then err <- "Invalid boundary table extent for store.ExternalReleaseCount"
 
     if err.Length > 0 then Error err
     else

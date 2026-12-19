@@ -549,7 +549,7 @@ let parseFunctionTableBody (nodes: TomlNodeSoA) (textPool: int array) (cName: st
                     emptyParams
                 elif pi = pCnt then tmp
                 else
-                    let exact : ParamOverlay array = Array.zeroCreate pi
+                    let exact : ParamOverlay array = Array.zeroCreate (max 0 pi)
                     let mutable j = 0
                     while j < pi do
                         exact.[j] <- tmp.[j]
@@ -969,7 +969,7 @@ let parseOverlayBytes (src: int array) (srcLen: int) (label: string) : Result<Fa
                             emptyFnsErr
                         elif fi = fCnt then tmp
                         else
-                            let exact : FunctionOverlay array = Array.zeroCreate fi
+                            let exact : FunctionOverlay array = Array.zeroCreate (max 0 fi)
                             let mutable j = 0
                             while j < fi do
                                 exact.[j] <- tmp.[j]

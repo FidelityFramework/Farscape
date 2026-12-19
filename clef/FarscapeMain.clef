@@ -202,43 +202,44 @@ let runCExport (argv: string array) : int =
         let mutable fnPrefix = "impl_"
         let mutable headerPath = ""
         let mutable argErr = ""
-        let hasOptVal (idx: int) : bool =
-            idx + 1 < argv.Length && argv.[idx + 1].Length > 0 && not (strStartsWith argv.[idx + 1] "-")
         let mutable i = 2
-        while i < argv.Length && argErr.Length = 0 do
+        while i >= 0 && i < argv.Length && argErr.Length = 0 do
             let flag = argv.[i]
+            let next = i + 1
+            let value = if next >= 0 && next < argv.Length then argv.[next] else ""
+            let hasValue = value.Length > 0 && not (strStartsWith value "-")
             if flag = "--out" || flag = "-o" then
-                if hasOptVal i then outPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then outPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--bare-out" then
-                if hasOptVal i then bareOutPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then bareOutPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--ver-out" then
-                if hasOptVal i then verOutPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then verOutPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--def-out" then
-                if hasOptVal i then defOutPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then defOutPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--macho-out" then
-                if hasOptVal i then machoOutPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then machoOutPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--impl-module" then
-                if hasOptVal i then implMod <- argv.[i + 1]; i <- i + 2
+                if hasValue then implMod <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--marshal-module" then
-                if hasOptVal i then marshalMod <- argv.[i + 1]; i <- i + 2
+                if hasValue then marshalMod <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--symver" then
-                if hasOptVal i then symVer <- argv.[i + 1]; i <- i + 2
+                if hasValue then symVer <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--dll-name" then
-                if hasOptVal i then dllName <- argv.[i + 1]; i <- i + 2
+                if hasValue then dllName <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--fn-prefix" then
-                if hasOptVal i then fnPrefix <- argv.[i + 1]; i <- i + 2
+                if hasValue then fnPrefix <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             elif flag = "--header" then
-                if hasOptVal i then headerPath <- argv.[i + 1]; i <- i + 2
+                if hasValue then headerPath <- value; i <- i + 2
                 else argErr <- $"Missing or invalid value for '{flag}'"
             else
                 argErr <- $"Unknown export argument '{flag}'"

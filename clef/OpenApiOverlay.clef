@@ -524,8 +524,8 @@ let oaLoadLifecyclePolicy (buf: int array) (len: int) : Result<OaLifecyclePolicy
             else
                 let cnt = oaDocCount doc opsId
                 let map = oaStrMapCreate (cnt + 8)
-                let keys : string array = Array.create cnt ""
-                let disps : int array = Array.zeroCreate cnt
+                let keys : string array = Array.create (max 0 cnt) ""
+                let disps : int array = Array.zeroCreate (max 0 cnt)
                 let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] opsId
                 let mutable idx = 0
                 let mutable err = ""

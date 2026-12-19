@@ -535,7 +535,7 @@ let findNameSlot (names1: string array) (names2: string array) (cnt: int) (targe
     // Prefer exact Clef binding name match (unique by construction).
     let mutable i = 0
     let mutable clefHit = -1
-    while i < cnt && clefHit < 0 do
+    while i < cnt && i < names2.Length && clefHit < 0 do
         if names2.[i] = target then clefHit <- i
         i <- i + 1
     if clefHit >= 0 then clefHit
@@ -544,7 +544,7 @@ let findNameSlot (names1: string array) (names2: string array) (cnt: int) (targe
         let mutable j = 0
         let mutable cHit = -1
         let mutable cCount = 0
-        while j < cnt do
+        while j < cnt && j < names1.Length do
             if names1.[j] = target then
                 cHit <- j
                 cCount <- cCount + 1
@@ -618,7 +618,7 @@ let validateCallbackAgainstCType
                                         match classifyCType pStr pStr handles sKeys sIds sClefNames sCount with
                                         | Error e -> err <- $"Callback signature mismatch in {ctxLabel} param {pIdx} ('{pStr}'): {e}"
                                         | Ok infP ->
-                                            if infP.CarrierTag <> bCbParamC.[cbPStart + pIdx] || infP.WidthOrAux <> bCbParamA.[cbPStart + pIdx] then
+                                            if cbPStart + pIdx < 0 || cbPStart + pIdx >= bCbParamC.Length || cbPStart + pIdx >= bCbParamA.Length || infP.CarrierTag <> bCbParamC.[cbPStart + pIdx] || infP.WidthOrAux <> bCbParamA.[cbPStart + pIdx] then
                                                 err <- $"Callback signature mismatch in {ctxLabel} callback param {pIdx} ('{pStr}'): exact ABI carrier/signedness and width mismatch"
                                             else
                                                 pIdx <- pIdx + 1
@@ -660,9 +660,9 @@ let buildAndEmitWithConstants
     let mutable bFieldCount = 0
 
     let sKeyCap = structCap * 4 + 8
-    let sKeys : string array = Array.zeroCreate sKeyCap
-    let sIds : int array = Array.zeroCreate sKeyCap
-    let sClefNames : string array = Array.zeroCreate sKeyCap
+    let sKeys : string array = Array.zeroCreate (max 0 sKeyCap)
+    let sIds : int array = Array.zeroCreate (max 0 sKeyCap)
+    let sClefNames : string array = Array.zeroCreate (max 0 sKeyCap)
     let mutable sKeyCount = 0
 
     let mutable buildErr = ""
@@ -710,16 +710,18 @@ let buildAndEmitWithConstants
                     cTag <- ct0
                     wAux <- wa0
                 if buildErr.Length = 0 then
-                    bFields.[bFieldCount] <- {
-                        Name = mf.ClefName
-                        Offset = mf.Offset
-                        Size = mf.Size
-                        Align = mf.Align
-                        CarrierTag = cTag
-                        WidthOrAux = wAux
-                        AccessTag = WIRE_ACC_READWRITE
-                    }
-                    bFieldCount <- bFieldCount + 1
+                    if bFieldCount >= 0 && bFieldCount < bFields.Length then
+                        bFields.[bFieldCount] <- {
+                            Name = mf.ClefName
+                            Offset = mf.Offset
+                            Size = mf.Size
+                            Align = mf.Align
+                            CarrierTag = cTag
+                            WidthOrAux = wAux
+                            AccessTag = WIRE_ACC_READWRITE
+                        }
+                        bFieldCount <- bFieldCount + 1
+                    else buildErr <- "Invalid bFields table extent"
                 fi <- fi + 1
             bStructs.[si] <- {
                 Name = ms.ClefName
@@ -732,35 +734,46 @@ let buildAndEmitWithConstants
             }
         si <- si + 1
 
-    // Callbacks SoA
-    let cbCap = 128
-    let bCallbacks : BoundaryCallbackSig array = Array.zeroCreate cbCap
+// Resolve each overlay row once. Aliases of a C declaration still own
+    // separate parameter and callback rows.
+    let fnOrder = collectOverlayEntryKeys overlay
+    let declIds : int array = Array.zeroCreate fnOrder.Length
+    let overlayIds : int array = Array.zeroCreate fnOrder.Length
+    let mutable paramCap = 0
+    let mutable entry = 0
+    while entry < fnOrder.Length do
+        let key = fnOrder.[entry]
+        let oi = findFnOverlay overlay.Functions key
+        let symbol = if oi >= 0 && oi < overlay.Functions.Length && overlay.Functions.[oi].CSymbol.Length > 0 then overlay.Functions.[oi].CSymbol else key
+        let di = findCDecl cDecls symbol
+        overlayIds.[entry] <- oi
+        declIds.[entry] <- di
+        if di >= 0 && di < cDecls.Length then paramCap <- paramCap + cDecls.[di].Params.Length
+        entry <- entry + 1
+
+    let bCallbacks : BoundaryCallbackSig array = Array.zeroCreate (max 0 paramCap)
     let mutable bCbCount = 0
-    let cbParamCap = 512
-    let bCbParamC : int array = Array.zeroCreate cbParamCap
-    let bCbParamA : int array = Array.zeroCreate cbParamCap
+    let mutable bCbParamC : int array = Array.zeroCreate 16
+    let mutable bCbParamA : int array = Array.zeroCreate 16
     let mutable bCbParamCount = 0
 
-    // Externs SoA (one entry per overlay entry key; aliases via `c_symbol` share the underlying C symbol)
-    let fnOrder = collectOverlayEntryKeys overlay
     let extCap = if fnOrder.Length > 0 then fnOrder.Length else 1
     let bExterns : BoundaryExtern array = Array.zeroCreate extCap
     let mutable bExtCount = 0
     let bExtCName : string array = Array.zeroCreate extCap
     let bExtClefName : string array = Array.zeroCreate extCap
 
-    let paramCap = extCap * 16 + 32
-    let bParams : BoundaryParam array = Array.zeroCreate paramCap
+    let bParams : BoundaryParam array = Array.zeroCreate (max 0 paramCap)
     let mutable bParamCount = 0
-    let pRawNames : string array = Array.zeroCreate paramCap
-    let pSanNames : string array = Array.zeroCreate paramCap
+    let pRawNames : string array = Array.zeroCreate (max 0 paramCap)
+    let pSanNames : string array = Array.zeroCreate (max 0 paramCap)
 
     let compArgCap = extCap * 8 + 16
-    let bCompArgs : int array = Array.zeroCreate compArgCap
+    let bCompArgs : int array = Array.zeroCreate (max 0 compArgCap)
     let mutable bCompArgCount = 0
 
     let invCap = extCap * 8 + 16
-    let bInvs : BoundaryEdgeTarget array = Array.zeroCreate invCap
+    let bInvs : BoundaryEdgeTarget array = Array.zeroCreate (max 0 invCap)
     let mutable bInvCount = 0
 
     // Emit body declarations into a secondary buffer first
@@ -845,19 +858,18 @@ let buildAndEmitWithConstants
     let mutable fnIdx = 0
     while fnIdx < fnOrder.Length && buildErr.Length = 0 do
         let entryKey = fnOrder.[fnIdx]
-        let ovIdx = findFnOverlay overlay.Functions entryKey
-        let hasOv = ovIdx >= 0
+        let ovIdx = overlayIds.[fnIdx]
         let cName =
-            if hasOv && overlay.Functions.[ovIdx].CSymbol.Length > 0 then overlay.Functions.[ovIdx].CSymbol
+            if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].CSymbol.Length > 0 then overlay.Functions.[ovIdx].CSymbol
             else entryKey
         let dIdx =
-            if hasOv && overlay.Functions.[ovIdx].CSymbol.Length > 0 && not (isValidCConstIdent cName) then
+            if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].CSymbol.Length > 0 && not (isValidCConstIdent cName) then
                 buildErr <- $"Invalid C symbol '{cName}' declared for overlay entry '{entryKey}'"
                 -2
             else
-                findCDecl cDecls cName
+                declIds.[fnIdx]
         if dIdx = -2 then ()
-        elif dIdx < 0 then
+        elif dIdx < 0 || dIdx >= cDecls.Length then
             buildErr <- $"Function '{cName}' declared in overlay was not found in ingested C declarations"
         else
             let decl = cDecls.[dIdx]
@@ -865,11 +877,11 @@ let buildAndEmitWithConstants
                 buildErr <- $"Variadic C function '{cName}' is not supported by Farscape's fixed-ABI boundary contract"
             else
                 let clefName =
-                    if hasOv && overlay.Functions.[ovIdx].ClefName.Length > 0 then overlay.Functions.[ovIdx].ClefName
+                    if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].ClefName.Length > 0 then overlay.Functions.[ovIdx].ClefName
                     else entryKey
                 let mutable dupErr = ""
                 let mutable dupFn = 0
-                while dupFn < bExtCount && dupErr.Length = 0 do
+                while dupFn < bExtCount && dupFn < emittedClefNames.Length && dupErr.Length = 0 do
                     if emittedClefNames.[dupFn] = clefName then
                         dupErr <- $"Duplicate emitted Clef function name '{clefName}' (overlay entry '{entryKey}')"
                     dupFn <- dupFn + 1
@@ -880,6 +892,7 @@ let buildAndEmitWithConstants
                     dupConst <- dupConst + 1
                 let classifyRes : Result<ClassifiedType, string> =
                     if dupErr.Length > 0 then Error dupErr
+                    elif bExtCount < 0 || bExtCount >= emittedClefNames.Length then Error "Invalid function table extent"
                     else
                         emittedClefNames.[bExtCount] <- clefName
                         classifyCType decl.ReturnDesugaredType decl.ReturnQualType overlay.OpaqueHandles sKeys sIds sClefNames sKeyCount
@@ -895,7 +908,7 @@ let buildAndEmitWithConstants
                     let mutable retC = infRetC
                     let mutable retW = infRetW
                     let mutable retAbiAttr = infRetAbiAttr
-                    if hasOv && overlay.Functions.[ovIdx].RetAbiOverride.Length > 0 then
+                    if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].RetAbiOverride.Length > 0 then
                         match parseAbiName sKeys sIds sClefNames sKeyCount overlay.Functions.[ovIdx].RetAbiOverride with
                         | Error e -> buildErr <- e
                         | Ok ovAbi ->
@@ -904,9 +917,9 @@ let buildAndEmitWithConstants
                             | Ok () -> retC <- ovAbi.CarrierTag; retW <- ovAbi.WidthOrAux; retAbiAttr <- ovAbi.AttrName
 
                     let retClefTy =
-                        if hasOv && overlay.Functions.[ovIdx].RetClefTypeOverride.Length > 0 then
+                        if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].RetClefTypeOverride.Length > 0 then
                             overlay.Functions.[ovIdx].RetClefTypeOverride
-                        elif hasOv && overlay.Functions.[ovIdx].RetNullable && not (isOuterOptionType infRetClefTy) then
+                        elif ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].RetNullable && not (isOuterOptionType infRetClefTy) then
                             $"option<{infRetClefTy}>"
                         else infRetClefTy
 
@@ -915,7 +928,7 @@ let buildAndEmitWithConstants
                     let fixedIdxForSlot : int array = Array.zeroCreate (if pLen > 0 then pLen else 1)
                     let mutable fi0 = 0
                     while fi0 < fixedIdxForSlot.Length do fixedIdxForSlot.[fi0] <- -1; fi0 <- fi0 + 1
-                    if hasOv && buildErr.Length = 0 then
+                    if ovIdx >= 0 && ovIdx < overlay.Functions.Length && buildErr.Length = 0 then
                         let fslots = overlay.Functions.[ovIdx].FixedSlots
                         let mutable fsi = 0
                         while fsi < fslots.Length && buildErr.Length = 0 do
@@ -941,7 +954,7 @@ let buildAndEmitWithConstants
                                 buildErr <- $"C function '{cName}' has colliding sanitized Clef parameter name '{sanA}'"
                             pjChk <- pjChk + 1
                         piChk <- piChk + 1
-                    if hasOv && buildErr.Length = 0 then
+                    if ovIdx >= 0 && ovIdx < overlay.Functions.Length && buildErr.Length = 0 then
                         let ovP = overlay.Functions.[ovIdx].Params
                         let mutable opi = 0
                         while opi < ovP.Length && buildErr.Length = 0 do
@@ -973,7 +986,7 @@ let buildAndEmitWithConstants
                     let paramHasLen : bool array = Array.zeroCreate (if pLen > 0 then pLen else 1)
                     let mutable clefOrd = 0
                     let mutable pi = 0
-                    while pi < pLen && buildErr.Length = 0 do
+                    while pi < pLen && pStart + pi >= 0 && pStart + pi < pRawNames.Length && pStart + pi < pSanNames.Length && buildErr.Length = 0 do
                         let cp = decl.Params.[pi]
                         let pName = sanitizeClefIdent cp.Name
                         pRawNames.[pStart + pi] <- cp.Name
@@ -986,7 +999,7 @@ let buildAndEmitWithConstants
                             let infPW = infP.WidthOrAux
                             let infPAbiAttr = infP.AttrName
                             let infPClefTy = infP.ClefType
-                            if fixedIdxForSlot.[pi] >= 0 then
+                            if fixedIdxForSlot.[pi] >= 0 && ovIdx >= 0 && ovIdx < overlay.Functions.Length && fixedIdxForSlot.[pi] < overlay.Functions.[ovIdx].FixedSlots.Length then
                                 let fs = overlay.Functions.[ovIdx].FixedSlots.[fixedIdxForSlot.[pi]]
                                 match parseAbiName sKeys sIds sClefNames sKeyCount fs.Carrier with
                                 | Error e -> buildErr <- e
@@ -999,19 +1012,21 @@ let buildAndEmitWithConstants
                                     match fixedOk with
                                     | Error e -> buildErr <- e
                                     | Ok () ->
-                                        bParams.[bParamCount] <- {
-                                            CarrierTag = fc
-                                            WidthOrAux = fw
-                                            RoleTag = ROLE_FIXED_CONST
-                                            AccessTag = WIRE_ACC_READONLY
-                                            ExtentTag = EXTENT_SCALAR
-                                            ExtentAux = -1
-                                            NullabilityTag = NULL_NON_NULL
-                                            HypothesisId = -1
-                                            FixedValue = fs.Value
-                                            ClefParamOrd = -1
-                                        }
-                                        bParamCount <- bParamCount + 1
+                                        if bParamCount >= 0 && bParamCount < bParams.Length then
+                                            bParams.[bParamCount] <- {
+                                                CarrierTag = fc
+                                                WidthOrAux = fw
+                                                RoleTag = ROLE_FIXED_CONST
+                                                AccessTag = WIRE_ACC_READONLY
+                                                ExtentTag = EXTENT_SCALAR
+                                                ExtentAux = -1
+                                                NullabilityTag = NULL_NON_NULL
+                                                HypothesisId = -1
+                                                FixedValue = fs.Value
+                                                ClefParamOrd = -1
+                                            }
+                                            bParamCount <- bParamCount + 1
+                                        else buildErr <- "Invalid bParams table extent"
                             else
                                 let poIdx = matchedOvForSlot.[pi]
                                 let mutable pC = infPC
@@ -1022,10 +1037,9 @@ let buildAndEmitWithConstants
                                 let mutable pExt = if infPClefTy = "string" then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
                                 let mutable pNull = NULL_NON_NULL
                                 let mutable pClefTy = infPClefTy
-                                let attrParts : string array = Array.zeroCreate 8
-                                let mutable attrCnt = 0
+                                let mutable attrs = ""
 
-                                if poIdx >= 0 then
+                                if poIdx >= 0 && ovIdx >= 0 && ovIdx < overlay.Functions.Length && poIdx < overlay.Functions.[ovIdx].Params.Length then
                                     let po = overlay.Functions.[ovIdx].Params.[poIdx]
                                     let hasByRef = po.ByRefAccess.Length > 0
                                     if hasByRef then
@@ -1051,8 +1065,7 @@ let buildAndEmitWithConstants
                                             | Ok () -> pC <- ovP.CarrierTag; pW <- ovP.WidthOrAux; pAbiAttr <- ovP.AttrName
                                     if buildErr.Length = 0 && po.NullTerminated then
                                         pExt <- EXTENT_NUL_TERMINATED
-                                        attrParts.[attrCnt] <- "NullTerminated"
-                                        attrCnt <- attrCnt + 1
+                                        attrs <- String.concat2 (if attrs.Length = 0 then "" else String.concat2 attrs "; ") ("NullTerminated")
                                     if buildErr.Length = 0 && po.LengthFn.Length > 0 && not po.NullTerminated then
                                         pExt <- EXTENT_SCALAR
                                         pClefTy <- "CHandle<unit>"
@@ -1072,8 +1085,7 @@ let buildAndEmitWithConstants
                                                 if sanitizeClefIdent decl.Params.[cbk2].Name = cbRaw then cbHit <- cbk2
                                                 cbk2 <- cbk2 + 1
                                         if cbHit >= 0 then cbAttrNm <- sanitizeClefIdent decl.Params.[cbHit].Name
-                                        attrParts.[attrCnt] <- $"CountedBy(\"{cbAttrNm}\")"
-                                        attrCnt <- attrCnt + 1
+                                        attrs <- String.concat2 (if attrs.Length = 0 then "" else String.concat2 attrs "; ") ($"CountedBy(\"{cbAttrNm}\")")
                                     if buildErr.Length = 0 && po.CallbackSpec.Length > 0 then
                                         if infPC <> CARRIER_FN_ENTRY then
                                             buildErr <- $"Implicit conversion rejected in '{cName}' param '{cp.Name}': Callback requires a C function pointer parameter"
@@ -1103,11 +1115,19 @@ let buildAndEmitWithConstants
                                                             match parseAbiName sKeys sIds sClefNames sKeyCount part with
                                                             | Error e -> buildErr <- e
                                                             | Ok pAbi ->
-                                                                if bCbParamCount < cbParamCap then
+                                                                if bCbParamCount = bCbParamC.Length then
+                                                                    let carriers : int array = Array.zeroCreate (bCbParamCount * 2)
+                                                                    let widths : int array = Array.zeroCreate (bCbParamCount * 2)
+                                                                    Array.blit bCbParamC 0 carriers 0 bCbParamCount
+                                                                    Array.blit bCbParamA 0 widths 0 bCbParamCount
+                                                                    bCbParamC <- carriers
+                                                                    bCbParamA <- widths
+                                                                if bCbParamCount >= 0 && bCbParamCount < bCbParamC.Length && bCbParamCount < bCbParamA.Length then
                                                                     bCbParamC.[bCbParamCount] <- pAbi.CarrierTag
                                                                     bCbParamA.[bCbParamCount] <- pAbi.WidthOrAux
                                                                     bCbParamCount <- bCbParamCount + 1
                                                                     cbPCnt <- cbPCnt + 1
+                                                                else buildErr <- "Invalid bCbParamC table extent"
                                                     cs <- j + 1
                                                 j <- j + 1
                                             if buildErr.Length = 0 then
@@ -1115,7 +1135,7 @@ let buildAndEmitWithConstants
                                                 | Error e -> buildErr <- e
                                                 | Ok () ->
                                                     let sigId = bCbCount
-                                                    if bCbCount < cbCap then
+                                                    if bCbCount >= 0 && bCbCount < bCallbacks.Length then
                                                         bCallbacks.[bCbCount] <- {
                                                             ParamStart = cbPStart
                                                             ParamCount = cbPCnt
@@ -1123,11 +1143,11 @@ let buildAndEmitWithConstants
                                                             RetWidthOrAux = cbRetA
                                                         }
                                                         bCbCount <- bCbCount + 1
-                                                    pC <- CARRIER_FN_ENTRY
-                                                    pW <- sigId
-                                                    pAbiAttr <- ""
-                                                    attrParts.[attrCnt] <- $"Callback({po.CallbackSpec})"
-                                                    attrCnt <- attrCnt + 1
+                                                        pC <- CARRIER_FN_ENTRY
+                                                        pW <- sigId
+                                                        pAbiAttr <- ""
+                                                        attrs <- String.concat2 (if attrs.Length = 0 then "" else String.concat2 attrs "; ") ($"Callback({po.CallbackSpec})")
+                                                    else buildErr <- "Invalid bCallbacks table extent"
                                     if buildErr.Length = 0 && po.MinLength <> -1 then
                                         if po.MinLength <= 0 then
                                             buildErr <- $"Invalid min_length ({po.MinLength}) in '{cName}' param '{cp.Name}' (must be >= 1)"
@@ -1142,39 +1162,27 @@ let buildAndEmitWithConstants
                                             pClefTy <- $"option<{pClefTy}>"
                                 else
                                     if infPClefTy = "string" then
-                                        attrParts.[attrCnt] <- "NullTerminated"
-                                        attrCnt <- attrCnt + 1
+                                        attrs <- String.concat2 (if attrs.Length = 0 then "" else String.concat2 attrs "; ") ("NullTerminated")
 
                                 if buildErr.Length = 0 then
                                     if pAbiAttr.Length > 0 && (pC = CARRIER_SINT || pC = CARRIER_UINT || pC = CARRIER_FLOAT || pC = CARRIER_STRUCT) then
-                                        attrParts.[attrCnt] <- $"Abi({pAbiAttr})"
-                                        attrCnt <- attrCnt + 1
-                                    bParams.[bParamCount] <- {
-                                        CarrierTag = pC
-                                        WidthOrAux = pW
-                                        RoleTag = pRole
-                                        AccessTag = pAcc
-                                        ExtentTag = pExt
-                                        ExtentAux = -1
-                                        NullabilityTag = pNull
-                                        HypothesisId = -1
-                                        FixedValue = 0
-                                        ClefParamOrd = clefOrd
-                                    }
-                                    bParamCount <- bParamCount + 1
-                                    let attrPrefix =
-                                        if attrCnt = 0 then ""
-                                        else
-                                            let ab : int array = Array.zeroCreate 512
-                                            let ap : int array = Array.zeroCreate 1
-                                            fdEmitStr ab ap "[<"
-                                            let mutable ai = 0
-                                            while ai < attrCnt do
-                                                if ai > 0 then fdEmitStr ab ap "; "
-                                                fdEmitStr ab ap attrParts.[ai]
-                                                ai <- ai + 1
-                                            fdEmitStr ab ap ">] "
-                                            fdSliceToStr ab 0 ap.[0]
+                                        attrs <- String.concat2 (if attrs.Length = 0 then "" else String.concat2 attrs "; ") ($"Abi({pAbiAttr})")
+                                    if bParamCount >= 0 && bParamCount < bParams.Length then
+                                        bParams.[bParamCount] <- {
+                                            CarrierTag = pC
+                                            WidthOrAux = pW
+                                            RoleTag = pRole
+                                            AccessTag = pAcc
+                                            ExtentTag = pExt
+                                            ExtentAux = -1
+                                            NullabilityTag = pNull
+                                            HypothesisId = -1
+                                            FixedValue = 0
+                                            ClefParamOrd = clefOrd
+                                        }
+                                        bParamCount <- bParamCount + 1
+                                    else buildErr <- "Invalid bParams table extent"
+                                    let attrPrefix = if attrs.Length = 0 then "" else $"[<{attrs}>] "
                                     if pRole = ROLE_BY_REF then
                                         let refType =
                                             if pAcc = WIRE_ACC_READONLY then "inref"
@@ -1191,6 +1199,7 @@ let buildAndEmitWithConstants
                                     paramStrs.[clefOrd] <- $"({attrPrefix}{pName}: {pClefTy})"
                                     clefOrd <- clefOrd + 1
                         pi <- pi + 1
+                    if pi <> pLen && buildErr.Length = 0 then buildErr <- "Invalid parameter name extent"
 
                     // Resolve CountedByParam links & collect count / upper-bound / min_length / require_eq contracts for `require` clauses
                     let reqCap = if pLen > 0 then pLen else 1
@@ -1208,14 +1217,14 @@ let buildAndEmitWithConstants
                     let reqEqNames : string array = Array.zeroCreate reqCap
                     let reqEqConsts : string array = Array.zeroCreate reqCap
                     let mutable reqEqN = 0
-                    if buildErr.Length = 0 && hasOv then
+                    if buildErr.Length = 0 && ovIdx >= 0 && ovIdx < overlay.Functions.Length then
                         let ov = overlay.Functions.[ovIdx]
                         let mutable pi2 = 0
-                        while pi2 < pLen && buildErr.Length = 0 do
+                        while pi2 < pLen && pStart + pi2 >= 0 && pStart + pi2 < bParams.Length && buildErr.Length = 0 do
                             let cp = decl.Params.[pi2]
                             let pName = sanitizeClefIdent cp.Name
                             let poIdx = matchedOvForSlot.[pi2]
-                            if poIdx >= 0 && ov.Params.[poIdx].RequireEqConst.Length > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                            if poIdx >= 0 && poIdx < ov.Params.Length && ov.Params.[poIdx].RequireEqConst.Length > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
                                 let wantConst = ov.Params.[poIdx].RequireEqConst
                                 let pCarrier = bParams.[pStart + pi2].CarrierTag
                                 if pCarrier <> CARRIER_SINT && pCarrier <> CARRIER_UINT then
@@ -1232,24 +1241,24 @@ let buildAndEmitWithConstants
                                         reqEqNames.[reqEqN] <- pName
                                         reqEqConsts.[reqEqN] <- wantConst
                                         reqEqN <- reqEqN + 1
-                            if buildErr.Length = 0 && poIdx >= 0 && ov.Params.[poIdx].MinLength > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
+                            if buildErr.Length = 0 && poIdx >= 0 && poIdx < ov.Params.Length && ov.Params.[poIdx].MinLength > 0 && bParams.[pStart + pi2].RoleTag <> ROLE_FIXED_CONST then
                                 reqMinNames.[reqMinN] <- pName
                                 reqMinLens.[reqMinN] <- ov.Params.[poIdx].MinLength
                                 reqMinNullable.[reqMinN] <- (bParams.[pStart + pi2].NullabilityTag = NULL_NULLABLE)
                                 reqMinN <- reqMinN + 1
-                            if poIdx >= 0 && ov.Params.[poIdx].CountedBy.Length > 0 then
+                            if poIdx >= 0 && poIdx < ov.Params.Length && ov.Params.[poIdx].CountedBy.Length > 0 then
                                 let tgtNm = ov.Params.[poIdx].CountedBy
                                 let mutable tgtSlot = -1
                                 let mutable k = 0
-                                while k < pLen && tgtSlot < 0 do
+                                while k < pLen && pStart + k >= 0 && pStart + k < pRawNames.Length && tgtSlot < 0 do
                                     if pRawNames.[pStart + k] = tgtNm then tgtSlot <- k
                                     k <- k + 1
                                 if tgtSlot < 0 then
                                     let mutable k2 = 0
-                                    while k2 < pLen && tgtSlot < 0 do
+                                    while k2 < pLen && pStart + k2 >= 0 && pStart + k2 < pSanNames.Length && tgtSlot < 0 do
                                         if pSanNames.[pStart + k2] = tgtNm then tgtSlot <- k2
                                         k2 <- k2 + 1
-                                if tgtSlot < 0 then
+                                if tgtSlot < 0 || pStart + tgtSlot < 0 || pStart + tgtSlot >= pSanNames.Length || pStart + tgtSlot >= bParams.Length then
                                     buildErr <- $"Function '{cName}' param '{cp.Name}' CountedBy target '{tgtNm}' not found"
                                 else
                                     let oldP = bParams.[pStart + pi2]
@@ -1272,40 +1281,43 @@ let buildAndEmitWithConstants
                                             else -1
                                         reqUbN <- reqUbN + 1
                             pi2 <- pi2 + 1
+                        if pi2 <> pLen && buildErr.Length = 0 then buildErr <- "Invalid parameter table extent"
 
                     if buildErr.Length = 0 then
                         let extId = bExtCount
                         let clefParamCount = if clefOrd = 0 then 1 else clefOrd
                         let retNullTag = if isOuterOptionType retClefTy then NULL_NULLABLE else NULL_NON_NULL
-                        let retExt0 = if hasOv && overlay.Functions.[ovIdx].RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
+                        let retExt0 = if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
                         let effLib =
-                            if hasOv && overlay.Functions.[ovIdx].LibraryOverride.Length > 0 then overlay.Functions.[ovIdx].LibraryOverride
+                            if ovIdx >= 0 && ovIdx < overlay.Functions.Length && overlay.Functions.[ovIdx].LibraryOverride.Length > 0 then overlay.Functions.[ovIdx].LibraryOverride
                             else overlay.Library
-                        bExterns.[extId] <- {
-                            BindingNodeG = -1
-                            Library = effLib
-                            CName = cName
-                            ParamStart = pStart
-                            ParamCount = pLen
-                            ClefParamCount = clefParamCount
-                            RetCarrierTag = retC
-                            RetWidthOrAux = retW
-                            RetExtentTag = retExt0
-                            RetExtentAux = -1
-                            RetCompanionArgStart = 0
-                            RetCompanionArgCount = 0
-                            RetLifetimeTag = LIFE_UNDECLARED
-                            RetOwnerOrReleaseExt = -1
-                            RetReleaseParamOrd = -1
-                            RetNullabilityTag = retNullTag
-                            RetHypothesisId = -1
-                            InvalidatorStart = 0
-                            InvalidatorCount = 0
-                        }
-                        bExtCName.[extId] <- cName
-                        bExtClefName.[extId] <- clefName
-                        extHasOv.[extId] <- ovIdx
-                        bExtCount <- bExtCount + 1
+                        if extId >= 0 && extId < bExterns.Length && extId < bExtCName.Length && extId < bExtClefName.Length && extId < extHasOv.Length then
+                            bExterns.[extId] <- {
+                                BindingNodeG = -1
+                                Library = effLib
+                                CName = cName
+                                ParamStart = pStart
+                                ParamCount = pLen
+                                ClefParamCount = clefParamCount
+                                RetCarrierTag = retC
+                                RetWidthOrAux = retW
+                                RetExtentTag = retExt0
+                                RetExtentAux = -1
+                                RetCompanionArgStart = 0
+                                RetCompanionArgCount = 0
+                                RetLifetimeTag = LIFE_UNDECLARED
+                                RetOwnerOrReleaseExt = -1
+                                RetReleaseParamOrd = -1
+                                RetNullabilityTag = retNullTag
+                                RetHypothesisId = -1
+                                InvalidatorStart = 0
+                                InvalidatorCount = 0
+                            }
+                            bExtCName.[extId] <- cName
+                            bExtClefName.[extId] <- clefName
+                            extHasOv.[extId] <- ovIdx
+                            bExtCount <- bExtCount + 1
+                        else buildErr <- "Invalid bExterns table extent"
 
                         // Emit clean pure-NTU `[<FidelityExtern>]` + bodyless `val` declaration
                         if retAbiAttr.Length > 0 then
@@ -1313,7 +1325,7 @@ let buildAndEmitWithConstants
                         else
                             fdEmitStr bodyBuf bodyPos $"[<FidelityExtern(\"{effLib}\", \"{cName}\")>]\n"
 
-                        if hasOv then
+                        if ovIdx >= 0 && ovIdx < overlay.Functions.Length then
                             let ov = overlay.Functions.[ovIdx]
                             let mutable fsi = 0
                             while fsi < ov.FixedSlots.Length do
@@ -1401,9 +1413,9 @@ let buildAndEmitWithConstants
     let bExtRels : BoundaryExternalRelease array = Array.create extRelCap { Library = ""; CName = ""; ParamCount = 0 }
     let mutable bExtRelCount = 0
     let mutable ei = 0
-    while ei < bExtCount && buildErr.Length = 0 do
+    while ei < bExtCount && ei < extHasOv.Length && ei < bExterns.Length && buildErr.Length = 0 do
         let ovIdx = extHasOv.[ei]
-        if ovIdx >= 0 then
+        if ovIdx >= 0 && ovIdx < overlay.Functions.Length then
             let ov = overlay.Functions.[ovIdx]
             let ex = bExterns.[ei]
             let mutable retExtTag = if ov.RetNullTerminated then EXTENT_NUL_TERMINATED else EXTENT_SCALAR
@@ -1424,7 +1436,7 @@ let buildAndEmitWithConstants
                         let aNm = ov.CompanionArgs.[ai]
                         let mutable ord = -1
                         let mutable k = 0
-                        while k < ex.ParamCount && ord < 0 do
+                        while k < ex.ParamCount && ex.ParamStart + k >= 0 && ex.ParamStart + k < pRawNames.Length && ex.ParamStart + k < pSanNames.Length && ord < 0 do
                             if pRawNames.[ex.ParamStart + k] = aNm || pSanNames.[ex.ParamStart + k] = aNm then ord <- k
                             k <- k + 1
                         if ord < 0 then
@@ -1470,7 +1482,7 @@ let buildAndEmitWithConstants
                             while li < overlay.ExternalLibraries.Length && libIdx < 0 do
                                 if overlay.ExternalLibraries.[li].Name = extLib then libIdx <- li
                                 li <- li + 1
-                            if libIdx < 0 then
+                            if libIdx < 0 || libIdx >= overlay.ExternalLibraries.Length then
                                 buildErr <- $"CCS8425: Unknown external library '{extLib}' referenced by owned_return '{relSpec}'"
                             else
                                 let libSpec = overlay.ExternalLibraries.[libIdx]
@@ -1482,7 +1494,7 @@ let buildAndEmitWithConstants
                                     while si < libSpec.Symbols.Length && symIdx < 0 do
                                         if libSpec.Symbols.[si].CName = extSym then symIdx <- si
                                         si <- si + 1
-                                    if symIdx < 0 then
+                                    if symIdx < 0 || symIdx >= libSpec.Symbols.Length then
                                         buildErr <- $"CCS8425: External release symbol '{extSym}' not found in external library '{extLib}'"
                                     else
                                         let targetSym = libSpec.Symbols.[symIdx]
@@ -1491,7 +1503,7 @@ let buildAndEmitWithConstants
                                         else
                                             let mutable extRelIdx = -1
                                             let mutable ri = 0
-                                            while ri < bExtRelCount && extRelIdx < 0 do
+                                            while ri < bExtRelCount && ri < bExtRels.Length && extRelIdx < 0 do
                                                 if bExtRels.[ri].Library = extLib && bExtRels.[ri].CName = extSym then extRelIdx <- ri
                                                 ri <- ri + 1
                                             if extRelIdx < 0 then
@@ -1520,7 +1532,7 @@ let buildAndEmitWithConstants
                 let ownerNm = ov.BorrowedFromOwner
                 let mutable ord = -1
                 let mutable k = 0
-                while k < ex.ParamCount && ord < 0 do
+                while k < ex.ParamCount && ex.ParamStart + k >= 0 && ex.ParamStart + k < pRawNames.Length && ex.ParamStart + k < pSanNames.Length && ord < 0 do
                     if pRawNames.[ex.ParamStart + k] = ownerNm || pSanNames.[ex.ParamStart + k] = ownerNm then ord <- k
                     k <- k + 1
                 if ord < 0 then
@@ -1557,6 +1569,7 @@ let buildAndEmitWithConstants
                         InvalidatorCount = invCnt
                 }
         ei <- ei + 1
+    if ei <> bExtCount && buildErr.Length = 0 then buildErr <- "Invalid extern table extent"
 
     if buildErr.Length > 0 then Error buildErr
     else
@@ -1595,7 +1608,7 @@ let buildAndEmitWithConstants
                 | Ok () ->
                     // Assemble final `.clef` source with module header, open modules, opaque carriers, handles, and body
                     let bodyStr = fdSliceToStr bodyBuf 0 bodyPos.[0]
-                    let hdrBuf : int array = Array.zeroCreate (bodyPos.[0] + 4096)
+                    let hdrBuf : int array = Array.zeroCreate (max 0 (bodyPos.[0] + 4096))
                     let hdrPos : int array = Array.zeroCreate 1
                     fdEmitStr hdrBuf hdrPos "// Generated by Farscape (pure-NTU Clef, PHG-native, BAREWire interchange, zero legacy formats).\n"
                     fdEmitStr hdrBuf hdrPos $"// Library: {overlay.Library} | Target: {overlay.TargetTriple}\n"

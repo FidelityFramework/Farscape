@@ -662,7 +662,7 @@ let buildAndEmitExport
         while ii < overlay.IncludeFunctions.Length && preErr.Length = 0 do
             let fnNm = overlay.IncludeFunctions.[ii]
             let di = findDeclByCName cDecls fnNm
-            if di < 0 then
+            if di < 0 || di >= cDecls.Length then
                 preErr <- $"Export function '{fnNm}' declared in overlay was not found in curated C headers"
             elif cDecls.[di].IsVariadic then
                 preErr <- $"Export function '{fnNm}' is variadic, which is forbidden on C-ABI export thin-shims"
@@ -686,11 +686,11 @@ let buildAndEmitExport
                     let clefPos : int array = Array.zeroCreate 1
 
                     let estScriptCap = store.ExternCount * 96 + 1024
-                    let verBuf : int array = Array.zeroCreate estScriptCap
+                    let verBuf : int array = Array.zeroCreate (max 0 estScriptCap)
                     let verPos : int array = Array.zeroCreate 1
-                    let defBuf : int array = Array.zeroCreate estScriptCap
+                    let defBuf : int array = Array.zeroCreate (max 0 estScriptCap)
                     let defPos : int array = Array.zeroCreate 1
-                    let machoBuf : int array = Array.zeroCreate estScriptCap
+                    let machoBuf : int array = Array.zeroCreate (max 0 estScriptCap)
                     let machoPos : int array = Array.zeroCreate 1
 
                     let fnPrefix = if cfg.FnPrefix.Length > 0 then cfg.FnPrefix else "impl_"
@@ -750,7 +750,7 @@ let buildAndEmitExport
                             | Error e -> errMsg <- $"Export function '{cName}': {e}"
                             | Ok isVoidRet ->
                                 let di = findDeclByCName cDecls cName
-                                if di < 0 then
+                                if di < 0 || di >= cDecls.Length then
                                     errMsg <- $"Export function '{cName}' missing C declaration"
                                 else
                                     let decl = cDecls.[di]

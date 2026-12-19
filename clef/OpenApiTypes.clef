@@ -427,24 +427,24 @@ let oaDecimalAddInt (isNeg: bool) (digits: string) (delta: int) : string =
         let absDelta = if delta < 0 then 0 - delta else delta
         let sameSign = (not isNeg && delta > 0) || (isNeg && delta < 0)
         if sameSign then
-            let out : int array = Array.zeroCreate (n + 12)
+            let out : int array = Array.zeroCreate (n + 20)
             let mutable carry = absDelta
             let mutable k = 0
             let mutable i = n - 1
-            while i >= 0 || carry > 0 do
-                let d = if i >= 0 then int digits.[i] - 48 else 0
+            while (i >= 0 || carry > 0) && k < out.Length do
+                let d = if i >= 0 && i < digits.Length then int digits.[i] - 48 else 0
                 let sum = d + carry
                 out.[k] <- 48 + (sum % 10)
                 carry <- sum / 10
                 k <- k + 1
                 i <- i - 1
-            let rev : int array = Array.zeroCreate (k + 1)
+            let rev : int array = Array.zeroCreate (max 0 (k + 1))
             let mutable r = 0
-            if isNeg then
+            if isNeg && rev.Length > 0 then
                 rev.[0] <- 45
                 r <- 1
             let mutable j = k - 1
-            while j >= 0 do
+            while j >= 0 && j < out.Length && r < rev.Length do
                 rev.[r] <- out.[j]
                 r <- r + 1
                 j <- j - 1
@@ -498,14 +498,16 @@ let oaNormalizeJsonNumber (raw: string) : bool * string * string =
             i <- i + 1
         let mutable es = eStart
         while es < i - 1 && int raw.[es] = 48 do es <- es + 1
-        if es < i then
-            let eBuf : int array = Array.zeroCreate (i - es)
-            let mutable ei = 0
-            while es + ei < i do
-                eBuf.[ei] <- int raw.[es + ei]
-                ei <- ei + 1
-            expRawStr <- fdSliceToStr eBuf 0 ei
-            if expRawStr = "0" then expNeg <- false
+        if es >= 0 && es < i && i <= raw.Length then
+            let eLen = i - es
+            if eLen > 0 then
+                let eBuf : int array = Array.zeroCreate eLen
+                let mutable ei = 0
+                while ei < eLen do
+                    eBuf.[ei] <- int raw.[es + ei]
+                    ei <- ei + 1
+                expRawStr <- fdSliceToStr eBuf 0 ei
+                if expRawStr = "0" then expNeg <- false
     // Strip leading zeros
     let mutable s = 0
     while s < dLen && digits.[s] = 48 do s <- s + 1
@@ -550,6 +552,7 @@ let sha256K : int array = [
 ]
 
 let sha256Rotr (x: int) (n: int) : int =
+    require (n > 0 && n < 32)
     let u = x &&& SHA256_MASK32
     ((Bits.shrUnsigned u n) ||| ((u <<< (32 - n)) &&& SHA256_MASK32)) &&& SHA256_MASK32
 
@@ -580,70 +583,70 @@ let sha256Init () : Sha256Ctx =
 let sha256Compress (ctx: Sha256Ctx) : unit =
     let blk = ctx.Block
     let w = ctx.W
-    let mutable i = 0
-    while i < 16 do
-        let j = i * 4
-        w.[i] <- (((blk.[j] &&& 255) <<< 24) ||| ((blk.[j + 1] &&& 255) <<< 16) ||| ((blk.[j + 2] &&& 255) <<< 8) ||| (blk.[j + 3] &&& 255)) &&& SHA256_MASK32
-        i <- i + 1
-    while i < 64 do
-        let w15 = w.[i - 15]
-        let s0 = (sha256Rotr w15 7) ^^^ (sha256Rotr w15 18) ^^^ (Bits.shrUnsigned (w15 &&& SHA256_MASK32) 3)
-        let w2 = w.[i - 2]
-        let s1 = (sha256Rotr w2 17) ^^^ (sha256Rotr w2 19) ^^^ (Bits.shrUnsigned (w2 &&& SHA256_MASK32) 10)
-        w.[i] <- (w.[i - 16] + s0 + w.[i - 7] + s1) &&& SHA256_MASK32
-        i <- i + 1
-    let mutable a = ctx.State.[0]
-    let mutable b = ctx.State.[1]
-    let mutable c = ctx.State.[2]
-    let mutable d = ctx.State.[3]
-    let mutable e = ctx.State.[4]
-    let mutable f = ctx.State.[5]
-    let mutable g = ctx.State.[6]
-    let mutable h = ctx.State.[7]
-    let mutable r = 0
-    while r < 64 do
-        let s1 = (sha256Rotr e 6) ^^^ (sha256Rotr e 11) ^^^ (sha256Rotr e 25)
-        let ch = ((e &&& f) ^^^ (((~~~e) &&& SHA256_MASK32) &&& g)) &&& SHA256_MASK32
-        let temp1 = (h + s1 + ch + sha256K.[r] + w.[r]) &&& SHA256_MASK32
-        let s0 = (sha256Rotr a 2) ^^^ (sha256Rotr a 13) ^^^ (sha256Rotr a 22)
-        let maj = ((a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)) &&& SHA256_MASK32
-        let temp2 = (s0 + maj) &&& SHA256_MASK32
-        h <- g
-        g <- f
-        f <- e
-        e <- (d + temp1) &&& SHA256_MASK32
-        d <- c
-        c <- b
-        b <- a
-        a <- (temp1 + temp2) &&& SHA256_MASK32
-        r <- r + 1
-    ctx.State.[0] <- (ctx.State.[0] + a) &&& SHA256_MASK32
-    ctx.State.[1] <- (ctx.State.[1] + b) &&& SHA256_MASK32
-    ctx.State.[2] <- (ctx.State.[2] + c) &&& SHA256_MASK32
-    ctx.State.[3] <- (ctx.State.[3] + d) &&& SHA256_MASK32
-    ctx.State.[4] <- (ctx.State.[4] + e) &&& SHA256_MASK32
-    ctx.State.[5] <- (ctx.State.[5] + f) &&& SHA256_MASK32
-    ctx.State.[6] <- (ctx.State.[6] + g) &&& SHA256_MASK32
-    ctx.State.[7] <- (ctx.State.[7] + h) &&& SHA256_MASK32
+    if blk.Length >= 64 && w.Length >= 64 && ctx.State.Length >= 8 && sha256K.Length >= 64 then
+        let mutable i = 0
+        while i < 16 do
+            let j = i * 4
+            w.[i] <- (((blk.[j] &&& 255) <<< 24) ||| ((blk.[j + 1] &&& 255) <<< 16) ||| ((blk.[j + 2] &&& 255) <<< 8) ||| (blk.[j + 3] &&& 255)) &&& SHA256_MASK32
+            i <- i + 1
+        while i >= 16 && i < 64 do
+            let w15 = w.[i - 15]
+            let s0 = (sha256Rotr w15 7) ^^^ (sha256Rotr w15 18) ^^^ (Bits.shrUnsigned (w15 &&& SHA256_MASK32) 3)
+            let w2 = w.[i - 2]
+            let s1 = (sha256Rotr w2 17) ^^^ (sha256Rotr w2 19) ^^^ (Bits.shrUnsigned (w2 &&& SHA256_MASK32) 10)
+            w.[i] <- (w.[i - 16] + s0 + w.[i - 7] + s1) &&& SHA256_MASK32
+            i <- i + 1
+        let mutable a = ctx.State.[0]
+        let mutable b = ctx.State.[1]
+        let mutable c = ctx.State.[2]
+        let mutable d = ctx.State.[3]
+        let mutable e = ctx.State.[4]
+        let mutable f = ctx.State.[5]
+        let mutable g = ctx.State.[6]
+        let mutable h = ctx.State.[7]
+        let mutable r = 0
+        while r < 64 do
+            let s1 = (sha256Rotr e 6) ^^^ (sha256Rotr e 11) ^^^ (sha256Rotr e 25)
+            let ch = ((e &&& f) ^^^ (((~~~e) &&& SHA256_MASK32) &&& g)) &&& SHA256_MASK32
+            let temp1 = (h + s1 + ch + sha256K.[r] + w.[r]) &&& SHA256_MASK32
+            let s0 = (sha256Rotr a 2) ^^^ (sha256Rotr a 13) ^^^ (sha256Rotr a 22)
+            let maj = ((a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)) &&& SHA256_MASK32
+            let temp2 = (s0 + maj) &&& SHA256_MASK32
+            h <- g
+            g <- f
+            f <- e
+            e <- (d + temp1) &&& SHA256_MASK32
+            d <- c
+            c <- b
+            b <- a
+            a <- (temp1 + temp2) &&& SHA256_MASK32
+            r <- r + 1
+        ctx.State.[0] <- (ctx.State.[0] + a) &&& SHA256_MASK32
+        ctx.State.[1] <- (ctx.State.[1] + b) &&& SHA256_MASK32
+        ctx.State.[2] <- (ctx.State.[2] + c) &&& SHA256_MASK32
+        ctx.State.[3] <- (ctx.State.[3] + d) &&& SHA256_MASK32
+        ctx.State.[4] <- (ctx.State.[4] + e) &&& SHA256_MASK32
+        ctx.State.[5] <- (ctx.State.[5] + f) &&& SHA256_MASK32
+        ctx.State.[6] <- (ctx.State.[6] + g) &&& SHA256_MASK32
+        ctx.State.[7] <- (ctx.State.[7] + h) &&& SHA256_MASK32
+    else ctx.TotalBytes <- -1
 
 let sha256UpdateByte (ctx: Sha256Ctx) (b: int) : unit =
-    ctx.Block.[ctx.BlockLen] <- b &&& 255
-    ctx.BlockLen <- ctx.BlockLen + 1
-    ctx.TotalBytes <- ctx.TotalBytes + 1
-    if ctx.BlockLen = 64 then
-        sha256Compress ctx
-        ctx.BlockLen <- 0
+    if ctx.TotalBytes >= 0 && ctx.BlockLen >= 0 && ctx.BlockLen < ctx.Block.Length then
+        let offset = ctx.BlockLen
+        ctx.Block.[offset] <- b &&& 255
+        ctx.BlockLen <- ctx.BlockLen + 1
+        ctx.TotalBytes <- ctx.TotalBytes + 1
+        if ctx.BlockLen = 64 then
+            sha256Compress ctx
+            ctx.BlockLen <- 0
+    else ctx.TotalBytes <- -1
 
 let sha256UpdateSlice (ctx: Sha256Ctx) (buf: int array) (off: int) (len: int) : unit =
     if off >= 0 && len > 0 && off <= buf.Length && len <= buf.Length - off then
         let mutable i = 0
         while i < len do
-            ctx.Block.[ctx.BlockLen] <- buf.[off + i] &&& 255
-            ctx.BlockLen <- ctx.BlockLen + 1
-            ctx.TotalBytes <- ctx.TotalBytes + 1
-            if ctx.BlockLen = 64 then
-                sha256Compress ctx
-                ctx.BlockLen <- 0
+            sha256UpdateByte ctx buf.[off + i]
             i <- i + 1
 
 let sha256UpdateStr (ctx: Sha256Ctx) (s: string) : unit =
@@ -656,33 +659,31 @@ let sha256UpdateStr (ctx: Sha256Ctx) (s: string) : unit =
 let sha256FinalBytes (ctx: Sha256Ctx) : int array =
     let totalBits = ctx.TotalBytes * 8
     sha256UpdateByte ctx 0x80
-    while ctx.BlockLen <> 56 do
-        ctx.Block.[ctx.BlockLen] <- 0
-        ctx.BlockLen <- ctx.BlockLen + 1
-        if ctx.BlockLen = 64 then
-            sha256Compress ctx
-            ctx.BlockLen <- 0
-    ctx.Block.[56] <- (Bits.shrUnsigned totalBits 56) &&& 255
-    ctx.Block.[57] <- (Bits.shrUnsigned totalBits 48) &&& 255
-    ctx.Block.[58] <- (Bits.shrUnsigned totalBits 40) &&& 255
-    ctx.Block.[59] <- (Bits.shrUnsigned totalBits 32) &&& 255
-    ctx.Block.[60] <- (Bits.shrUnsigned totalBits 24) &&& 255
-    ctx.Block.[61] <- (Bits.shrUnsigned totalBits 16) &&& 255
-    ctx.Block.[62] <- (Bits.shrUnsigned totalBits 8) &&& 255
-    ctx.Block.[63] <- totalBits &&& 255
-    ctx.BlockLen <- 64
-    sha256Compress ctx
-    ctx.BlockLen <- 0
-    let out : int array = Array.zeroCreate 32
-    let mutable i = 0
-    while i < 8 do
-        let v = ctx.State.[i]
-        out.[i * 4]     <- (Bits.shrUnsigned v 24) &&& 255
-        out.[i * 4 + 1] <- (Bits.shrUnsigned v 16) &&& 255
-        out.[i * 4 + 2] <- (Bits.shrUnsigned v 8) &&& 255
-        out.[i * 4 + 3] <- v &&& 255
-        i <- i + 1
-    out
+    while ctx.BlockLen <> 56 && ctx.TotalBytes >= 0 do
+        sha256UpdateByte ctx 0
+    if ctx.TotalBytes < 0 || ctx.Block.Length < 64 || ctx.State.Length < 8 || ctx.W.Length < 64 then Array.zeroCreate 0
+    else
+        ctx.Block.[56] <- (Bits.shrUnsigned totalBits 56) &&& 255
+        ctx.Block.[57] <- (Bits.shrUnsigned totalBits 48) &&& 255
+        ctx.Block.[58] <- (Bits.shrUnsigned totalBits 40) &&& 255
+        ctx.Block.[59] <- (Bits.shrUnsigned totalBits 32) &&& 255
+        ctx.Block.[60] <- (Bits.shrUnsigned totalBits 24) &&& 255
+        ctx.Block.[61] <- (Bits.shrUnsigned totalBits 16) &&& 255
+        ctx.Block.[62] <- (Bits.shrUnsigned totalBits 8) &&& 255
+        ctx.Block.[63] <- totalBits &&& 255
+        ctx.BlockLen <- 64
+        sha256Compress ctx
+        ctx.BlockLen <- 0
+        let out : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 8 do
+            let v = ctx.State.[i]
+            out.[i * 4]     <- (Bits.shrUnsigned v 24) &&& 255
+            out.[i * 4 + 1] <- (Bits.shrUnsigned v 16) &&& 255
+            out.[i * 4 + 2] <- (Bits.shrUnsigned v 8) &&& 255
+            out.[i * 4 + 3] <- v &&& 255
+            i <- i + 1
+        out
 
 let oaHexDigit (v: int) : int =
     let n = v &&& 15
@@ -899,7 +900,7 @@ let oaSortIndicesByKey (order: int array) (keys: string array) (count: int) : un
                 let mutable i = left
                 let mutable j = mid
                 let mutable k = left
-                while i < mid && j < right do
+                while i < mid && j < right && k >= 0 && k < tmp.Length do
                     if oaStrCompare keys.[order.[i]] keys.[order.[j]] <= 0 then
                         tmp.[k] <- order.[i]
                         i <- i + 1
@@ -907,11 +908,11 @@ let oaSortIndicesByKey (order: int array) (keys: string array) (count: int) : un
                         tmp.[k] <- order.[j]
                         j <- j + 1
                     k <- k + 1
-                while i < mid do
+                while i < mid && k >= 0 && k < tmp.Length do
                     tmp.[k] <- order.[i]
                     i <- i + 1
                     k <- k + 1
-                while j < right do
+                while j < right && k >= 0 && k < tmp.Length do
                     tmp.[k] <- order.[j]
                     j <- j + 1
                     k <- k + 1
@@ -957,9 +958,9 @@ let oaStrMapRehash (m: OaStrMap) : unit =
     let oldUsed = m.Used
     let newCap = oldKeys.Length * 2
     let newMask = newCap - 1
-    let nKeys : string array = Array.create newCap ""
-    let nVals : int array = Array.create newCap (-1)
-    let nUsed : bool array = Array.create newCap false
+    let nKeys : string array = Array.create (max 0 newCap) ""
+    let nVals : int array = Array.create (max 0 newCap) (-1)
+    let nUsed : bool array = Array.create (max 0 newCap) false
     let mutable i = 0
     while i < oldKeys.Length do
         if oldUsed.[i] then

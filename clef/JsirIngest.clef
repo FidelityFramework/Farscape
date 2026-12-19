@@ -171,7 +171,7 @@ let findJsirFunction (m: JsirModule) (name: string) : int =
     let nb = String.toBytes name
     let mutable i = 0
     let mutable found = -1
-    while i < m.FnCount && found < 0 do
+    while i < m.FnCount && i < m.FnNameOff.Length && i < m.FnNameLen.Length && found < 0 do
         if slicesEqual m.NamePool m.FnNameOff.[i] m.FnNameLen.[i] nb 0 nb.Length then
             found <- i
         i <- i + 1
@@ -275,7 +275,7 @@ let findSsaSlot
     (src: int array)
     (off: int)
     (len: int) : int =
-    if off < 0 || len <= 0 then -1
+    if off < 0 || len <= 0 || ssaCount <= 0 || ssaCount > ssaNameOff.Length || ssaCount > ssaNameLen.Length then -1
     else
         let mutable i = ssaCount - 1
         let mutable found = -1
@@ -313,33 +313,39 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
     let src = String.toBytes mlirText
     let n = src.Length
 
-    let maxFns = 4096
-    let maxCalls = 16384
-    let maxSsa = 512
+    // Each input line contributes at most one declaration, call or SSA binding.
+    let mutable lines = 1
+    let mutable cursor = 0
+    while cursor < n do
+        if src.[cursor] = 10 then lines <- lines + 1
+        cursor <- cursor + 1
+    let maxFns = lines
+    let maxCalls = lines
+    let maxSsa = lines
     let namePool : int array = Array.zeroCreate (n + 16384)
     let namePoolPos : int array = Array.zeroCreate 1
 
-    let fnNameOff : int array = Array.zeroCreate maxFns
-    let fnNameLen : int array = Array.zeroCreate maxFns
-    let fnFacts : int array = Array.zeroCreate maxFns
-    let fnParamCount : int array = Array.zeroCreate maxFns
-    let fnReturnCount : int array = Array.zeroCreate maxFns
+    let fnNameOff : int array = Array.zeroCreate (max 0 maxFns)
+    let fnNameLen : int array = Array.zeroCreate (max 0 maxFns)
+    let fnFacts : int array = Array.zeroCreate (max 0 maxFns)
+    let fnParamCount : int array = Array.zeroCreate (max 0 maxFns)
+    let fnReturnCount : int array = Array.zeroCreate (max 0 maxFns)
     let mutable fnCount = 0
 
-    let callCallerIdx : int array = Array.zeroCreate maxCalls
-    let callCalleeIdx : int array = Array.zeroCreate maxCalls
-    let callIsReturn : int array = Array.zeroCreate maxCalls
-    let callNameOff : int array = Array.zeroCreate maxCalls
-    let callNameLen : int array = Array.zeroCreate maxCalls
+    let callCallerIdx : int array = Array.zeroCreate (max 0 maxCalls)
+    let callCalleeIdx : int array = Array.zeroCreate (max 0 maxCalls)
+    let callIsReturn : int array = Array.zeroCreate (max 0 maxCalls)
+    let callNameOff : int array = Array.zeroCreate (max 0 maxCalls)
+    let callNameLen : int array = Array.zeroCreate (max 0 maxCalls)
     let mutable callCount = 0
 
     // Per-function SSA table (reset at each function_declaration)
-    let ssaNameOff : int array = Array.zeroCreate maxSsa
-    let ssaNameLen : int array = Array.zeroCreate maxSsa
-    let ssaKind : int array = Array.zeroCreate maxSsa
-    let ssaIdentOff : int array = Array.zeroCreate maxSsa
-    let ssaIdentLen : int array = Array.zeroCreate maxSsa
-    let ssaCallEdge : int array = Array.zeroCreate maxSsa
+    let ssaNameOff : int array = Array.zeroCreate (max 0 maxSsa)
+    let ssaNameLen : int array = Array.zeroCreate (max 0 maxSsa)
+    let ssaKind : int array = Array.zeroCreate (max 0 maxSsa)
+    let ssaIdentOff : int array = Array.zeroCreate (max 0 maxSsa)
+    let ssaIdentLen : int array = Array.zeroCreate (max 0 maxSsa)
+    let ssaCallEdge : int array = Array.zeroCreate (max 0 maxSsa)
     let mutable ssaCount = 0
 
     let mutable curFn = -1
@@ -367,9 +373,9 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
             lineContains src ls le "\"jsir.function_declaration\""
             || lineContains src ls le "\"jshir.function_declaration\""
 
-        if isFnDecl && fnCount < maxFns then
+        if isFnDecl && fnCount >= 0 && fnCount < fnNameOff.Length && fnCount < fnNameLen.Length && fnCount < fnFacts.Length && fnCount < fnParamCount.Length && fnCount < fnReturnCount.Length then
             // Close previous function if somehow still open
-            if curFn >= 0 && not fnExhaustiveRet then
+            if curFn >= 0 && curFn < fnFacts.Length && not fnExhaustiveRet then
                 fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
 
             // Extract function name from `name = "..."` or `sym_name = "..."`
@@ -404,7 +410,7 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
             ssaCount <- 0
             braceDepth <- braceDepth + delta
         else
-            if curFn >= 0 then
+            if curFn >= 0 && curFn < fnFacts.Length && curFn < fnParamCount.Length && curFn < fnReturnCount.Length then
                 // Real Google `jsir_gen` wraps the function body in a top-level `jshir.block_statement` at `fnBaseDepth + 1`.
                 if braceDepth = fnBaseDepth + 1
                    && (lineContains src ls le "\"jshir.block_statement\"" || lineContains src ls le "\"jsir.block_statement\"") then
@@ -429,6 +435,12 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                 let argSlot =
                     if argLen > 0 then findSsaSlot ssaCount namePool ssaNameOff ssaNameLen src argOff argLen
                     else -1
+
+                // All operand facts come from the same populated SSA row.
+                let argKind = if argSlot >= 0 && argSlot < ssaCount && argSlot < ssaKind.Length then ssaKind.[argSlot] else SSA_UNKNOWN
+                let argIdentOff = if argSlot >= 0 && argSlot < ssaCount && argSlot < ssaIdentOff.Length then ssaIdentOff.[argSlot] else -1
+                let argIdentLen = if argSlot >= 0 && argSlot < ssaCount && argSlot < ssaIdentLen.Length then ssaIdentLen.[argSlot] else 0
+                let argCallEdge = if argSlot >= 0 && argSlot < ssaCount && argSlot < ssaCallEdge.Length then ssaCallEdge.[argSlot] else -1
 
                 let mutable resKind = SSA_UNKNOWN
                 let mutable resIdentOff = -1
@@ -484,16 +496,16 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                         else extractAttrQuotedRange src ls le "property ="
                     let isObjObject =
                         argSlot >= 0
-                        && ssaKind.[argSlot] = SSA_IDENT
-                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Object"
+                        && argKind = SSA_IDENT
+                        && sliceEqualsStr namePool argIdentOff argIdentLen "Object"
                     let isObjPromise =
                         argSlot >= 0
-                        && ssaKind.[argSlot] = SSA_IDENT
-                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Promise"
+                        && argKind = SSA_IDENT
+                        && sliceEqualsStr namePool argIdentOff argIdentLen "Promise"
                     let isObjReflect =
                         argSlot >= 0
-                        && ssaKind.[argSlot] = SSA_DYNAMIC_REF
-                        && sliceEqualsStr namePool ssaIdentOff.[argSlot] ssaIdentLen.[argSlot] "Reflect"
+                        && argKind = SSA_DYNAMIC_REF
+                        && sliceEqualsStr namePool argIdentOff argIdentLen "Reflect"
 
                     if isObjObject && propLen2 > 0 && sliceEqualsStr src propOff2 propLen2 "hasOwn" then
                         resKind <- SSA_OBJECT_HASOWN
@@ -518,20 +530,20 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                 // 9. Assignment / Update expression -> detect member property mutation (AccessLattice)
                 elif lineContains src ls le "\"jsir.assignment_expression\""
                      || lineContains src ls le "\"jsir.update_expression\"" then
-                    if argSlot >= 0 && ssaKind.[argSlot] = SSA_MEMBER_REF then
+                    if argSlot >= 0 && argKind = SSA_MEMBER_REF then
                         fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_MUTATES_PARAM
                     resKind <- SSA_DEFINED_VAL
 
                 // 10. New expression -> detect `new Function(...)` or `new Proxy(...)`
                 elif lineContains src ls le "\"jsir.new_expression\"" then
-                    if argSlot >= 0 && ssaKind.[argSlot] = SSA_DYNAMIC_REF then
+                    if argSlot >= 0 && argKind = SSA_DYNAMIC_REF then
                         fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
                     resKind <- SSA_DEFINED_VAL
 
                 // 11. Call expression -> Promise.reject, Object.hasOwn, eval/Proxy/Reflect, or call graph edge
                 elif lineContains src ls le "\"jsir.call_expression\"" then
                     if argSlot >= 0 then
-                        let k = ssaKind.[argSlot]
+                        let k = argKind
                         if k = SSA_PROMISE_REJ then
                             fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_REJECTS
                             resKind <- SSA_DEFINED_VAL
@@ -541,13 +553,13 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                         elif k = SSA_DYNAMIC_REF then
                             fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
                             resKind <- SSA_DEFINED_VAL
-                        elif k = SSA_IDENT && callCount < maxCalls then
+                        elif k = SSA_IDENT && callCount >= 0 && callCount < callCallerIdx.Length && callCount < callCalleeIdx.Length && callCount < callIsReturn.Length && callCount < callNameOff.Length && callCount < callNameLen.Length then
                             let edgeIdx = callCount
                             callCallerIdx.[edgeIdx] <- curFn
                             callCalleeIdx.[edgeIdx] <- -1
                             callIsReturn.[edgeIdx] <- 0
-                            callNameOff.[edgeIdx] <- ssaIdentOff.[argSlot]
-                            callNameLen.[edgeIdx] <- ssaIdentLen.[argSlot]
+                            callNameOff.[edgeIdx] <- argIdentOff
+                            callNameLen.[edgeIdx] <- argIdentLen
                             callCount <- callCount + 1
                             resKind <- SSA_CALL_RESULT
                             resCallEdge <- edgeIdx
@@ -558,10 +570,10 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                     else
                         // Fallback: check if callee name is given directly via attribute `callee = "..."`
                         let (cOff, cLen) = extractAttrQuotedRange src ls le "callee ="
-                        if cLen > 0 then
+                        if cLen > 0 && callCount >= 0 && callCount < callCallerIdx.Length && callCount < callCalleeIdx.Length && callCount < callIsReturn.Length && callCount < callNameOff.Length && callCount < callNameLen.Length then
                             if isDynamicEscapeName src cOff cLen then
                                 fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_DYNAMIC_ESCAPE
-                            elif callCount < maxCalls then
+                            else
                                 let pOff = appendToPool namePool namePoolPos src cOff cLen
                                 let edgeIdx = callCount
                                 callCallerIdx.[edgeIdx] <- curFn
@@ -588,20 +600,20 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                         // Bare `return;` -> returns undefined
                         fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
                     elif argSlot >= 0 then
-                        let k = ssaKind.[argSlot]
+                        let k = argKind
                         if k = SSA_NULL then
                             fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_NULL
                         elif k = SSA_UNDEF then
                             fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
                         elif k = SSA_CALL_RESULT then
-                            let e = ssaCallEdge.[argSlot]
-                            if e >= 0 && e < callCount then
+                            let e = argCallEdge
+                            if e >= 0 && e < callCount && e < callIsReturn.Length then
                                 callIsReturn.[e] <- 1
 
                 // Record LHS SSA binding if present
-                if lhsLen > 0 && ssaCount < maxSsa then
+                if lhsLen > 0 then
                     let pOff = appendToPool namePool namePoolPos src lhsOff lhsLen
-                    if pOff >= 0 then
+                    if pOff >= 0 && ssaCount >= 0 && ssaCount < ssaNameOff.Length && ssaCount < ssaNameLen.Length && ssaCount < ssaKind.Length && ssaCount < ssaIdentOff.Length && ssaCount < ssaIdentLen.Length && ssaCount < ssaCallEdge.Length then
                         ssaNameOff.[ssaCount] <- pOff
                         ssaNameLen.[ssaCount] <- lhsLen
                         ssaKind.[ssaCount] <- resKind
@@ -615,32 +627,32 @@ let ingestJsirMlir (mlirText: string) : JsirModule =
                 if topIfThenRet && topIfElseRet then
                     fnExhaustiveRet <- true
                 topIfActive <- false
-            if curFn >= 0 && braceDepth <= fnBaseDepth then
+            if curFn >= 0 && curFn < fnFacts.Length && braceDepth <= fnBaseDepth then
                 // Exiting function body: if no exhaustive return path was proved, JS can fall through and return undefined
                 if not fnExhaustiveRet then
                     fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
                 curFn <- -1
 
     // Close trailing function if file ended without final closing brace
-    if curFn >= 0 && not fnExhaustiveRet then
+    if curFn >= 0 && curFn < fnFacts.Length && not fnExhaustiveRet then
         fnFacts.[curFn] <- fnFacts.[curFn] ||| FACT_RET_UNDEF
 
     // Resolve call edges against the flat SoA function table.
     // Unknown external callees keep CallCalleeIdx = -1 and conservatively mark FACT_DYNAMIC_ESCAPE.
     let mutable e = 0
-    while e < callCount do
+    while e < callCount && e < callNameOff.Length && e < callNameLen.Length && e < callCalleeIdx.Length && e < callCallerIdx.Length do
         let cOff = callNameOff.[e]
         let cLen = callNameLen.[e]
         let mutable f = 0
         let mutable target = -1
-        while f < fnCount && target < 0 do
+        while f < fnCount && f < fnNameOff.Length && f < fnNameLen.Length && target < 0 do
             if slicesEqual namePool fnNameOff.[f] fnNameLen.[f] namePool cOff cLen then
                 target <- f
             f <- f + 1
         callCalleeIdx.[e] <- target
         if target < 0 then
             let caller = callCallerIdx.[e]
-            if caller >= 0 && caller < fnCount then
+            if caller >= 0 && caller < fnCount && caller < fnFacts.Length then
                 fnFacts.[caller] <- fnFacts.[caller] ||| FACT_DYNAMIC_ESCAPE
         e <- e + 1
 

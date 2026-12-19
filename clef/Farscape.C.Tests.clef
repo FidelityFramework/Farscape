@@ -265,11 +265,11 @@ let main (argv: string array) : int =
     let scannedDecls = scanCDeclarationsString offlineHeader (Array.zeroCreate 0)
     checkTest st (scannedDecls.Length = 19) "SpanScanner C prototype scanner extracted all 19 declarations"
     let cbIdx = findCDecl scannedDecls "compressBound"
-    checkTest st (cbIdx >= 0 && scannedDecls.[cbIdx].ReturnDesugaredType = "unsigned long" && scannedDecls.[cbIdx].Params.Length = 1 && scannedDecls.[cbIdx].Params.[0].DesugaredType = "unsigned long") "SpanScanner resolved typedef uLong -> unsigned long"
+    checkTest st (cbIdx >= 0 && cbIdx < scannedDecls.Length && scannedDecls.[cbIdx].ReturnDesugaredType = "unsigned long" && scannedDecls.[cbIdx].Params.Length = 1 && scannedDecls.[cbIdx].Params.[0].DesugaredType = "unsigned long") "SpanScanner resolved typedef uLong -> unsigned long"
     let varIdx = findCDecl scannedDecls "adv_variadic_fn"
-    checkTest st (varIdx >= 0 && scannedDecls.[varIdx].IsVariadic) "SpanScanner detected variadic C function"
+    checkTest st (varIdx >= 0 && varIdx < scannedDecls.Length && scannedDecls.[varIdx].IsVariadic) "SpanScanner detected variadic C function"
     let sortIdx = findCDecl scannedDecls "adv_sort_cb"
-    checkTest st (sortIdx >= 0 && scannedDecls.[sortIdx].Params.Length = 3 && strContains scannedDecls.[sortIdx].Params.[2].DesugaredType "(*)") "SpanScanner resolved function-pointer typedef adv_cmp_fn"
+    checkTest st (sortIdx >= 0 && sortIdx < scannedDecls.Length && scannedDecls.[sortIdx].Params.Length = 3 && strContains scannedDecls.[sortIdx].Params.[2].DesugaredType "(*)") "SpanScanner resolved function-pointer typedef adv_cmp_fn"
 
     // Clang JSON AST ingestion via Fidelity.Data.Json
     let sampleClangAstJson =
@@ -385,7 +385,8 @@ let main (argv: string array) : int =
         checkTest st (strContains gen.ClefSource "Fixed(4, OpaqueHandle, 0)" && strContains gen.ClefSource "Companion = \"sqlite3_column_bytes\"" && not (strContains gen.ClefSource "type CHandle<'T>")) "Emitted RFC 0008 Fixed/BorrowedFrom metadata and uses built-in CHandle<'T>"
         checkTest st (strContains gen.ClefSource "ppDb: outref<option<CHandle<SqliteDb>> array>") "Writable SQLite handle slot emits outref"
         // Verify BAREWire corruption detection: truncated stream and trailing byte both fail
-        let trunc : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length - 1)
+        checkTest st (gen.BareInterchangeBytes.Length > 0) "BAREWire truncation fixture contains a payload"
+        let trunc : int array = Array.zeroCreate (max 0 (gen.BareInterchangeBytes.Length - 1))
         Array.blit gen.BareInterchangeBytes 0 trunc 0 trunc.Length
         let trailing : int array = Array.zeroCreate (gen.BareInterchangeBytes.Length + 1)
         Array.blit gen.BareInterchangeBytes 0 trailing 0 gen.BareInterchangeBytes.Length

@@ -36,7 +36,7 @@ let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiMan
     let nodeCap = if srcLen / 8 + 1024 > 4096 then srcLen / 8 + 1024 else 4096
     let textCap = if srcLen * 2 + 1024 > 4096 then srcLen * 2 + 1024 else 4096
     let nodes = tomlNodeSoaCreate nodeCap
-    let tp : int array = Array.zeroCreate textCap
+    let tp : int array = Array.zeroCreate (max 0 textCap)
     let meta : int array = Array.zeroCreate 8
     let rc = tomlParseBytes src srcLen nodes tp meta
     if rc <> FD_OK then
@@ -84,14 +84,16 @@ let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiMan
                                     ovErr <- "Manifest [[overlay]] must be an array of tables"
                                 else
                                     ovCount <- tomlChildCount nodes ovArrId
-                            let overlays : PinnedFileRef array = Array.create ovCount { Path = ""; Sha256 = "" }
+                            let overlays : PinnedFileRef array = Array.create (max 0 ovCount) { Path = ""; Sha256 = "" }
                             if ovErr.Length = 0 && ovCount > 0 then
                                 let mutable cur = tomlFirstChild nodes ovArrId
                                 let mutable idx = 0
                                 while ovErr.Length = 0 && cur >= 0 && idx < ovCount do
                                     match oaRequirePinnedFile nodes tp cur $"overlay[{idx}]" with
                                     | Error e -> ovErr <- e
-                                    | Ok r -> overlays.[idx] <- r
+                                    | Ok r ->
+                                        if idx >= 0 && idx < overlays.Length then overlays.[idx] <- r
+                                        else ovErr <- "Invalid overlay table extent"
                                     cur <- tomlNextSibling nodes cur
                                     idx <- idx + 1
                             if ovErr.Length > 0 then Error ovErr
@@ -105,7 +107,7 @@ let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiMan
                                         projErr <- "Manifest [[projection]] must be an array of tables"
                                     else
                                         projCount <- tomlChildCount nodes projArrId
-                                let projections : ProjectionSpec array = Array.create projCount { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
+                                let projections : ProjectionSpec array = Array.create (max 0 projCount) { Name = ""; OperationId = ""; Fields = Array.create 0 "" }
                                 if projErr.Length = 0 && projCount > 0 then
                                     let mutable cur = tomlFirstChild nodes projArrId
                                     let mutable idx = 0
@@ -121,7 +123,7 @@ let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiMan
                                             projErr <- $"Manifest projection[{idx}] missing string array 'fields'"
                                         else
                                             let fc = tomlChildCount nodes fId
-                                            let fields : string array = Array.create fc ""
+                                            let fields : string array = Array.create (max 0 fc) ""
                                             let mutable fcur = tomlFirstChild nodes fId
                                             let mutable fi = 0
                                             while projErr.Length = 0 && fcur >= 0 && fi < fc do
@@ -132,11 +134,13 @@ let parseOpenApiManifestBytes (src: int array) (srcLen: int) : Result<OpenApiMan
                                                 fcur <- tomlNextSibling nodes fcur
                                                 fi <- fi + 1
                                             if projErr.Length = 0 then
-                                                projections.[idx] <- {
-                                                    Name = tomlAsString nodes tp nId
-                                                    OperationId = tomlAsString nodes tp oId
-                                                    Fields = fields
-                                                }
+                                                if idx >= 0 && idx < projections.Length then
+                                                    projections.[idx] <- {
+                                                        Name = tomlAsString nodes tp nId
+                                                        OperationId = tomlAsString nodes tp oId
+                                                        Fields = fields
+                                                    }
+                                                else projErr <- "Invalid projection table extent"
                                         cur <- tomlNextSibling nodes cur
                                         idx <- idx + 1
                                 if projErr.Length > 0 then Error projErr
@@ -177,7 +181,7 @@ let oaParseJsonBytes (src: int array) (srcLen: int) (extraNodes: int) (extraEsc:
         let escCap = (if baseEsc > 8192 then baseEsc else 8192) + (if extraEsc > 0 then extraEsc else 0)
         let nodes = jsonNodeSoaCreate nodeCap
         let spans = jsonSpanSoaCreate nodeCap
-        let escPool : int array = Array.zeroCreate escCap
+        let escPool : int array = Array.zeroCreate (max 0 escCap)
         let meta : int array = Array.zeroCreate 8
         let rc = jsonParseBorrowed src srcLen nodes spans escPool meta
         if rc <> FD_OK then

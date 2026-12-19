@@ -71,7 +71,7 @@ let oaSubstring (s: string) (start: int) (len: int) : string =
     if start < 0 || len <= 0 || start >= s.Length then ""
     else
         let actual = if start + len <= s.Length then len else s.Length - start
-        let buf : int array = Array.zeroCreate actual
+        let buf : int array = Array.zeroCreate (max 0 actual)
         let mutable i = 0
         while i < actual do
             buf.[i] <- (int s.[start + i]) &&& 255
@@ -191,11 +191,11 @@ let oaSchemaRegCreate (doc: OaJsonDoc) (cache: OaPatchCache) (compCount: int) : 
     let n2s : int array = Array.create (if nodeCnt > 0 then nodeCnt else 1) (-1)
     let emptyArr : int array = Array.zeroCreate 0
     {
-        Names = Array.create cap ""
-        NodeIds = Array.create cap (-1)
-        IsInline = Array.create cap false
-        MergedNodes = Array.create cap emptyArr
-        EncodingNodeIds = Array.create cap (-1)
+        Names = Array.create (max 0 cap) ""
+        NodeIds = Array.create (max 0 cap) (-1)
+        IsInline = Array.create (max 0 cap) false
+        MergedNodes = Array.create (max 0 cap) emptyArr
+        EncodingNodeIds = Array.create (max 0 cap) (-1)
         Count = 0
         NameToId = oaStrMapCreate cap
         NodeToSchemaId = n2s
@@ -204,12 +204,12 @@ let oaSchemaRegCreate (doc: OaJsonDoc) (cache: OaPatchCache) (compCount: int) : 
 
 let oaSchemaRegGrow (reg: OaSchemaReg) : unit =
     let newCap = reg.Names.Length * 2
-    let nNames : string array = Array.create newCap ""
-    let nNodes : int array = Array.create newCap (-1)
-    let nInl : bool array = Array.create newCap false
+    let nNames : string array = Array.create (max 0 newCap) ""
+    let nNodes : int array = Array.create (max 0 newCap) (-1)
+    let nInl : bool array = Array.create (max 0 newCap) false
     let emptyArr : int array = Array.zeroCreate 0
-    let nMerged : int array array = Array.create newCap emptyArr
-    let nEnc : int array = Array.create newCap (-1)
+    let nMerged : int array array = Array.create (max 0 newCap) emptyArr
+    let nEnc : int array = Array.create (max 0 newCap) (-1)
     let mutable i = 0
     while i < reg.Count do
         nNames.[i] <- reg.Names.[i]
@@ -325,8 +325,8 @@ let oaInlineAccCreate () : OaInlineAcc =
 let oaInlineAccAdd (acc: OaInlineAcc) (name: string) (nodeId: int) : unit =
     if acc.Count >= acc.Names.Length then
         let nc = acc.Names.Length * 2
-        let nn : string array = Array.create nc ""
-        let ni : int array = Array.create nc (-1)
+        let nn : string array = Array.create (max 0 nc) ""
+        let ni : int array = Array.create (max 0 nc) (-1)
         let mutable i = 0
         while i < acc.Count do
             nn.[i] <- acc.Names.[i]; ni.[i] <- acc.NodeIds.[i]; i <- i + 1
@@ -486,7 +486,7 @@ let oaPropBagAddOrUpdate (bag: OaPropBag) (name: string) (tmask: int) (hasEnum: 
     else
         if bag.Count >= bag.Items.Length then
             let nc = bag.Items.Length * 2
-            let next : OaPropConstraint array = Array.create nc { PropName = ""; TypeMask = 0; HasEnum = false; EnumVals = Array.create 0 ""; EnumCount = 0 }
+            let next : OaPropConstraint array = Array.create (max 0 nc) { PropName = ""; TypeMask = 0; HasEnum = false; EnumVals = Array.create 0 ""; EnumCount = 0 }
             let mutable i = 0
             while i < bag.Count do next.[i] <- bag.Items.[i]; i <- i + 1
             bag.Items <- next
@@ -503,7 +503,7 @@ let oaExtractEnumSet (doc: OaJsonDoc) (nodeId: int) : bool * string array * int 
     let eId = oaDocProp doc nodeId "enum"
     if eId >= 0 && oaDocKind doc eId = JSON_ARRAY && oaDocCount doc eId > 0 then
         let cnt = oaDocCount doc eId
-        let arr : string array = Array.create cnt ""
+        let arr : string array = Array.create (max 0 cnt) ""
         let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] eId
         let mutable i = 0
         while i < cnt && jsonCursorHasNext cur do
@@ -531,7 +531,7 @@ let oaEnumSetsDisjoint (a: string array) (ac: int) (b: string array) (bc: int) :
     not overlap
 
 let oaEnumIntersect (a: string array) (ac: int) (b: string array) (bc: int) : string array * int =
-    let out : string array = Array.create ac ""
+    let out : string array = Array.create (max 0 ac) ""
     let mutable cnt = 0
     let mutable i = 0
     while i < ac do
@@ -669,10 +669,10 @@ let oaAllOfNodeListAdd (nl: OaAllOfNodeList) (k: string) (nodeId: int) : unit =
     else
         if nl.KeyCount >= nl.Keys.Length then
             let nc = nl.Keys.Length * 2
-            let nk : string array = Array.create nc ""
+            let nk : string array = Array.create (max 0 nc) ""
             let emptyA : int array = Array.zeroCreate 0
-            let nli : int array array = Array.create nc emptyA
-            let ncn : int array = Array.zeroCreate nc
+            let nli : int array array = Array.create (max 0 nc) emptyA
+            let ncn : int array = Array.zeroCreate (max 0 nc)
             let mutable i = 0
             while i < nl.KeyCount do
                 nk.[i] <- nl.Keys.[i]; nli.[i] <- nl.Lists.[i]; ncn.[i] <- nl.Counts.[i]; i <- i + 1
@@ -779,12 +779,13 @@ let rec oaCheckAllOfConjNodes (doc: OaJsonDoc) (reg: OaSchemaReg) (nodes: int ar
                 ni <- ni + 1
             // Recursively validate every property defined in >= 2 contributing branches
             let mutable pi = 0
-            while err.Length = 0 && pi < propMap.KeyCount do
+            while err.Length = 0 && pi < propMap.KeyCount && pi < propMap.Counts.Length && pi < propMap.Lists.Length && pi < propMap.Keys.Length do
                 if propMap.Counts.[pi] >= 2 then
                     match oaCheckAllOfConjNodes doc reg propMap.Lists.[pi] propMap.Counts.[pi] (ptr + "/properties/" + propMap.Keys.[pi]) visited (depth + 1) with
                     | Error e -> err <- e
                     | Ok () -> ()
                 pi <- pi + 1
+            if pi <> propMap.KeyCount && err.Length = 0 then err <- "Invalid allOf property table extent"
             if err.Length = 0 && itemCntRef.[0] >= 2 then
                 match oaCheckAllOfConjNodes doc reg itemNodes itemCntRef.[0] (ptr + "/items") visited (depth + 1) with
                 | Error e -> err <- e
@@ -806,7 +807,7 @@ let oaCheckOneAllOfNode (doc: OaJsonDoc) (reg: OaSchemaReg) (ownerNodeId: int) (
         // Build flat list of top-level conjunction nodes: allOf branches (+ owner if it has sibling constraints)
         let hasOwnerDirect = ownerHasSiblingProps || ownerTypeMask <> TMASK_NONE || ownerHasTopE
         let total = cnt + (if hasOwnerDirect then 1 else 0)
-        let conjNodes : int array = Array.create total (-1)
+        let conjNodes : int array = Array.create (max 0 total) (-1)
         let mutable ci = 0
         let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] allOfArrId
         while ci < cnt && jsonCursorHasNext cur do
@@ -867,12 +868,13 @@ let oaCheckOneAllOfNode (doc: OaJsonDoc) (reg: OaSchemaReg) (ownerNodeId: int) (
                         oaCollectDirectAllOfLeaves doc reg brId propMap dummyI dummyIC dummyA dummyAC 0
                     bi <- bi + 1
                 let mutable pi = 0
-                while err.Length = 0 && pi < propMap.KeyCount do
+                while err.Length = 0 && pi < propMap.KeyCount && pi < propMap.Counts.Length && pi < propMap.Lists.Length && pi < propMap.Keys.Length do
                     if propMap.Counts.[pi] >= 2 then
                         match oaCheckAllOfConjNodes doc reg propMap.Lists.[pi] propMap.Counts.[pi] (ptr + "/properties/" + propMap.Keys.[pi]) visited 1 with
                         | Error e -> err <- e
                         | Ok () -> ()
                     pi <- pi + 1
+                if pi <> propMap.KeyCount && err.Length = 0 then err <- "Invalid allOf property table extent"
                 if err.Length > 0 then Error err else Ok ()
 
 let rec oaCheckAllOfSubtree (doc: OaJsonDoc) (reg: OaSchemaReg) (nodeId: int) (ptr: string) (inPropsMap: bool) (depth: int) : Result<unit, string> =
@@ -1067,7 +1069,7 @@ let rec oaCollectObjStrEnums (doc: OaJsonDoc) (reg: OaSchemaReg) (nodeId: int) (
                     let eId = oaDocProp doc pRes "enum"
                     if eId >= 0 && oaDocKind doc eId = JSON_ARRAY && oaDocCount doc eId > 0 then
                         let cnt = oaDocCount doc eId
-                        let arr : string array = Array.create cnt ""
+                        let arr : string array = Array.create (max 0 cnt) ""
                         let mutable ec = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] eId
                         let mutable i = 0
                         let mutable allStr = true
@@ -1183,45 +1185,52 @@ let oaClassifyUnion (doc: OaJsonDoc) (reg: OaSchemaReg) (schemaNodeId: int) : in
                 let bags : OaPropBag array = Array.create bi (oaPropBagCreate ())
                 let reqSets : OaStrMap array = Array.create bi (oaStrMapCreate 4)
                 let mutable i = 0
-                while i < bi do
+                while i < bi && i < reqSets.Length do
                     let b = oaPropBagCreate ()
                     let r = oaStrMapCreate 8
                     oaCollectObjStrEnums doc reg brNodes.[i] b r 0
                     bags.[i] <- b
                     reqSets.[i] <- r
                     i <- i + 1
-                let firstBag = bags.[0]
-                if firstBag.Count > 0 then
+                let firstBag = if bags.Length > 0 then bags.[0] else oaPropBagCreate ()
+                if firstBag.Count > 0 && firstBag.Count <= firstBag.Items.Length && i = bi then
                     // Sort candidate keys from branch 0 deterministically
                     let candKeys : string array = Array.create firstBag.Count ""
                     let candOrd : int array = Array.zeroCreate firstBag.Count
                     let mutable ci = 0
-                    while ci < firstBag.Count do
+                    while ci < firstBag.Count && ci < firstBag.Items.Length do
                         candKeys.[ci] <- firstBag.Items.[ci].PropName
                         candOrd.[ci] <- ci
                         ci <- ci + 1
                     oaSortIndicesByKey candOrd candKeys firstBag.Count
                     let mutable kIdx = 0
-                    while bestTag.Length = 0 && kIdx < firstBag.Count do
+                    while bestTag.Length = 0 && kIdx < firstBag.Count && kIdx < candOrd.Length && candOrd.[kIdx] >= 0 && candOrd.[kIdx] < candKeys.Length do
                         let kName = candKeys.[candOrd.[kIdx]]
                         // Verify REQUIRED, present & non-empty in EVERY branch, and pairwise disjoint across all branches
                         let mutable allPresent = true
                         let mutable bIdx = 0
-                        while allPresent && bIdx < bi do
+                        while allPresent && bIdx < bi && bIdx < reqSets.Length do
                             let pIdx = oaPropBagFind bags.[bIdx] kName
-                            if pIdx < 0 || bags.[bIdx].Items.[pIdx].EnumCount <= 0 || oaStrMapTryGet reqSets.[bIdx] kName < 0 then
+                            if pIdx < 0 || pIdx >= bags.[bIdx].Items.Length || bags.[bIdx].Items.[pIdx].EnumCount <= 0 || oaStrMapTryGet reqSets.[bIdx] kName < 0 then
                                 allPresent <- false
                             bIdx <- bIdx + 1
-                        if allPresent then
+                        if allPresent && bIdx = bi then
                             let mutable disjoint = true
                             let mutable a = 0
                             while disjoint && a < bi do
-                                let pa = bags.[a].Items.[oaPropBagFind bags.[a] kName]
+                                let aProps = bags.[a].Items
+                                let aIdx = oaPropBagFind bags.[a] kName
                                 let mutable b2 = a + 1
                                 while disjoint && b2 < bi do
-                                    let pb = bags.[b2].Items.[oaPropBagFind bags.[b2] kName]
-                                    if not (oaEnumSetsDisjoint pa.EnumVals pa.EnumCount pb.EnumVals pb.EnumCount) then
+                                    let bProps = bags.[b2].Items
+                                    let bIdx2 = oaPropBagFind bags.[b2] kName
+                                    if aIdx < 0 || aIdx >= aProps.Length || bIdx2 < 0 || bIdx2 >= bProps.Length then
                                         disjoint <- false
+                                    else
+                                        let pa = aProps.[aIdx]
+                                        let pb = bProps.[bIdx2]
+                                        if not (oaEnumSetsDisjoint pa.EnumVals pa.EnumCount pb.EnumVals pb.EnumCount) then
+                                            disjoint <- false
                                     b2 <- b2 + 1
                                 a <- a + 1
                             if disjoint then bestTag <- kName
@@ -1235,7 +1244,7 @@ let oaClassifyUnion (doc: OaJsonDoc) (reg: OaSchemaReg) (schemaNodeId: int) : in
                 let mutable j = 0
                 while allDistinct && j < bi do
                     let vk = oaInferStrictWireKind doc reg brNodes.[j] 0
-                    if vk = VKIND_UNKNOWN then
+                    if vk = VKIND_UNKNOWN || vk < 0 || vk >= 64 then
                         allDistinct <- false
                     else
                         let bit = 1 <<< vk
@@ -1290,7 +1299,7 @@ let oaLoadTaxonomyRules (buf: int array) (len: int) : Result<OaTaxRule array, st
             Error "Taxonomy override missing 'rules' array"
         else
             let cnt = oaDocCount doc rulesId
-            let arr : OaTaxRule array = Array.create cnt { IsExact = false; NormPath = ""; Family = ""; SdkGroup = ""; AllowOverride = false }
+            let arr : OaTaxRule array = Array.create (max 0 cnt) { IsExact = false; NormPath = ""; Family = ""; SdkGroup = ""; AllowOverride = false }
             let mutable cur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] rulesId
             let mutable i = 0
             let mutable err = ""
@@ -1402,11 +1411,11 @@ let oaParseProjectionFieldSpec (rawSpec: string) : Result<OaProjFieldStep array 
             while j < pathPart.Length do
                 if int pathPart.[j] = 46 then segCnt <- segCnt + 1
                 j <- j + 1
-            let steps : OaProjFieldStep array = Array.create segCnt { PropName = ""; IsArrayElem = false }
+            let steps : OaProjFieldStep array = Array.create (max 0 segCnt) { PropName = ""; IsArrayElem = false }
             let mutable si = 0
             let mutable pos = 0
             let mutable err = ""
-            while err.Length = 0 && si < segCnt do
+            while err.Length = 0 && si < segCnt && si < steps.Length do
                 let start = pos
                 while pos < pathPart.Length && int pathPart.[pos] <> 46 do
                     pos <- pos + 1
@@ -1421,6 +1430,7 @@ let oaParseProjectionFieldSpec (rawSpec: string) : Result<OaProjFieldStep array 
                 si <- si + 1
                 if pos < pathPart.Length then pos <- pos + 1
             if err.Length > 0 then Error err
+            elif segCnt <= 0 || segCnt > steps.Length then Error "Invalid projection step extent"
             else
                 let lastProp = steps.[segCnt - 1].PropName
                 Ok (steps, leafType, oaSanitizeClefIdent lastProp)
@@ -1654,10 +1664,10 @@ let oaMergedPropsPut (mp: OaMergedProps) (k: string) (nodeId: int) : unit =
     else
         if mp.Count >= mp.Keys.Length then
             let nc = mp.Keys.Length * 2
-            let nk : string array = Array.create nc ""
+            let nk : string array = Array.create (max 0 nc) ""
             let emptyA : int array = Array.zeroCreate 0
-            let nl : int array array = Array.create nc emptyA
-            let ncn : int array = Array.zeroCreate nc
+            let nl : int array array = Array.create (max 0 nc) emptyA
+            let ncn : int array = Array.zeroCreate (max 0 nc)
             let mutable i = 0
             while i < mp.Count do
                 nk.[i] <- mp.Keys.[i]; nl.[i] <- mp.NodeLists.[i]; ncn.[i] <- mp.NodeCounts.[i]; i <- i + 1
@@ -1798,7 +1808,7 @@ let rec oaCollectDisplayEnumsNode (doc: OaJsonDoc) (reg: OaSchemaReg) (nodeId: i
             let eId = oaDocProp doc rNode "enum"
             if eId >= 0 && oaDocKind doc eId = JSON_ARRAY && oaDocCount doc eId > 0 then
                 let cnt = oaDocCount doc eId
-                let arr : string array = Array.create cnt ""
+                let arr : string array = Array.create (max 0 cnt) ""
                 let mutable eCur = jsonChildrenBeginBounded doc.Nodes doc.Meta.[0] eId
                 let mutable i = 0
                 while i < cnt && jsonCursorHasNext eCur do
@@ -1977,22 +1987,24 @@ let oaDrainSchemaEntries (specDoc: OaJsonDoc) (cache: OaPatchCache) (reg: OaSche
                 while pri < mp.Count do pOrd.[pri] <- pri; pri <- pri + 1
                 oaSortIndicesByKey pOrd mp.Keys mp.Count
                 let mutable prj = 0
-                while prj < mp.Count do
+                while prj < mp.Count && prj < pOrd.Length do
                     let pix = pOrd.[prj]
-                    let pname = mp.Keys.[pix]
-                    let pNodes = mp.NodeLists.[pix]
-                    let pCnt = mp.NodeCounts.[pix]
-                    let (po, pl) = oaPoolAddStr pool pname
-                    let mutable eFlags = 0
-                    if oaStrMapTryGet reqMap pname >= 0 then eFlags <- eFlags ||| EDGE_FLAG_REQUIRED
-                    let mutable pi2 = 0
-                    while pi2 < pCnt do
-                        if oaIsSensitiveSchema specDoc reg pNodes.[pi2] then eFlags <- eFlags ||| EDGE_FLAG_SENSITIVE
-                        if oaIsBinaryFormat specDoc reg pNodes.[pi2] then eFlags <- eFlags ||| EDGE_FLAG_BINARY
-                        pi2 <- pi2 + 1
-                    let targetSid = oaEnsureMergedSchemaId specDoc cache reg pNodes pCnt
-                    let _ = oaStrMapSet propNameToTarget pname targetSid
-                    oaEmitStatePushEdge st { Kind = EDGE_PROP; Flags = eFlags; NameOff = po; NameLen = pl; TargetSchemaId = targetSid }
+                    if pix >= 0 && pix < mp.Keys.Length && pix < mp.NodeLists.Length && pix < mp.NodeCounts.Length then
+                        let pname = mp.Keys.[pix]
+                        let pNodes = mp.NodeLists.[pix]
+                        let pCnt = mp.NodeCounts.[pix]
+                        let (po, pl) = oaPoolAddStr pool pname
+                        let mutable eFlags = 0
+                        if oaStrMapTryGet reqMap pname >= 0 then eFlags <- eFlags ||| EDGE_FLAG_REQUIRED
+                        let mutable pi2 = 0
+                        while pi2 < pCnt do
+                            if oaIsSensitiveSchema specDoc reg pNodes.[pi2] then eFlags <- eFlags ||| EDGE_FLAG_SENSITIVE
+                            if oaIsBinaryFormat specDoc reg pNodes.[pi2] then eFlags <- eFlags ||| EDGE_FLAG_BINARY
+                            pi2 <- pi2 + 1
+                        let targetSid = oaEnsureMergedSchemaId specDoc cache reg pNodes pCnt
+                        let _ = oaStrMapSet propNameToTarget pname targetSid
+                        oaEmitStatePushEdge st { Kind = EDGE_PROP; Flags = eFlags; NameOff = po; NameLen = pl; TargetSchemaId = targetSid }
+                    else st.UnionErr <- "Invalid property index"
                     prj <- prj + 1
 
             // Emit EDGE_MULTIPART part-encoding contracts (e.g., `metadata=application/json` on createWatermark)
@@ -2053,7 +2065,7 @@ let oaDrainSchemaEntries (specDoc: OaJsonDoc) (cache: OaPatchCache) (reg: OaSche
             if si >= st.Schemas.Length then
                 let nextS : OaSchemaEntry array = Array.create (st.Schemas.Length * 2) emptySchema
                 let mutable q = 0
-                while q < si do nextS.[q] <- st.Schemas.[q]; q <- q + 1
+                while q < si && q < nextS.Length && q < st.Schemas.Length do nextS.[q] <- st.Schemas.[q]; q <- q + 1
                 st.Schemas <- nextS
             let mutable sFlags = if reg.IsInline.[si] then SCHEMA_FLAG_INLINE else 0
             let mutable isBin = false
@@ -2071,20 +2083,22 @@ let oaDrainSchemaEntries (specDoc: OaJsonDoc) (cache: OaPatchCache) (reg: OaSche
                 isNull <- oaIsSchemaNullable specDoc reg sNode 0
             if isBin then sFlags <- sFlags ||| SCHEMA_FLAG_BINARY
             if isNull then sFlags <- sFlags ||| SCHEMA_FLAG_NULLABLE
-            st.Schemas.[si] <- {
-                Id = si
-                NameOff = nOff
-                NameLen = nLen
-                Kind = sKind
-                UnionClass = uClass
-                Flags = sFlags
-                DiscPropOff = dOff
-                DiscPropLen = dLen
-                EdgeStart = edgeStart
-                EdgeCount = st.EdgeCount - edgeStart
-                ItemSchemaId = itemSid
-                AddlSchemaId = addlSid
-            }
+            if si >= 0 && si < st.Schemas.Length then
+                st.Schemas.[si] <- {
+                    Id = si
+                    NameOff = nOff
+                    NameLen = nLen
+                    Kind = sKind
+                    UnionClass = uClass
+                    Flags = sFlags
+                    DiscPropOff = dOff
+                    DiscPropLen = dLen
+                    EdgeStart = edgeStart
+                    EdgeCount = st.EdgeCount - edgeStart
+                    ItemSchemaId = itemSid
+                    AddlSchemaId = addlSid
+                }
+            else st.UnionErr <- "Invalid schema table extent"
         st.NextIdx <- si + 1
 
 let oaExtractGroupStr (doc: OaJsonDoc) (nodeId: int) : string =
@@ -2196,9 +2210,9 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                 else
                                                     // 4. Enumerate & sort all (path, method) ops and verify exact lifecycle accounting
                                                     let pathCnt = oaDocCount specDoc pathsId
-                                                    let pathKeys : string array = Array.create pathCnt ""
-                                                    let pathNodeIds : int array = Array.create pathCnt (-1)
-                                                    let pathOrd : int array = Array.zeroCreate pathCnt
+                                                    let pathKeys : string array = Array.create (max 0 pathCnt) ""
+                                                    let pathNodeIds : int array = Array.create (max 0 pathCnt) (-1)
+                                                    let pathOrd : int array = Array.zeroCreate (max 0 pathCnt)
                                                     let mutable pCur = jsonChildrenBeginBounded specDoc.Nodes specDoc.Meta.[0] pathsId
                                                     let mutable pi = 0
                                                     while pi < pathCnt && jsonCursorHasNext pCur do
@@ -2212,11 +2226,11 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
 
                                                     // Count ops and collect eligible (path, method, opNodeId, pathItemId)
                                                     let maxOps = pi * 8 + 16
-                                                    let eligPaths : string array = Array.create maxOps ""
-                                                    let eligMethods : int array = Array.zeroCreate maxOps
-                                                    let eligMethodStrs : string array = Array.create maxOps ""
-                                                    let eligOpNodes : int array = Array.create maxOps (-1)
-                                                    let eligPathItems : int array = Array.create maxOps (-1)
+                                                    let eligPaths : string array = Array.create (max 0 maxOps) ""
+                                                    let eligMethods : int array = Array.zeroCreate (max 0 maxOps)
+                                                    let eligMethodStrs : string array = Array.create (max 0 maxOps) ""
+                                                    let eligOpNodes : int array = Array.create (max 0 maxOps) (-1)
+                                                    let eligPathItems : int array = Array.create (max 0 maxOps) (-1)
                                                     let mutable totalOps = 0
                                                     let mutable eligibleOps = 0
                                                     let mutable retiredOps = 0
@@ -2243,24 +2257,26 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                         if disp = DISP_RETIRED then retiredOps <- retiredOps + 1
                                                                         elif disp = DISP_INTERNAL then internalOps <- internalOps + 1
                                                                         else
+                                                                            if eligibleOps >= 0 && eligibleOps < eligPaths.Length && eligibleOps < eligMethods.Length && eligibleOps < eligMethodStrs.Length && eligibleOps < eligOpNodes.Length && eligibleOps < eligPathItems.Length then
+                                                                                eligPaths.[eligibleOps] <- pStr
+                                                                                eligMethods.[eligibleOps] <- oaParseHttpMethod mStr
+                                                                                eligMethodStrs.[eligibleOps] <- mStr
+                                                                                eligOpNodes.[eligibleOps] <- opNode
+                                                                                eligPathItems.[eligibleOps] <- pItem
+                                                                                eligibleOps <- eligibleOps + 1
+                                                                    else
+                                                                        if eligibleOps >= 0 && eligibleOps < eligPaths.Length && eligibleOps < eligMethods.Length && eligibleOps < eligMethodStrs.Length && eligibleOps < eligOpNodes.Length && eligibleOps < eligPathItems.Length then
                                                                             eligPaths.[eligibleOps] <- pStr
                                                                             eligMethods.[eligibleOps] <- oaParseHttpMethod mStr
                                                                             eligMethodStrs.[eligibleOps] <- mStr
                                                                             eligOpNodes.[eligibleOps] <- opNode
                                                                             eligPathItems.[eligibleOps] <- pItem
                                                                             eligibleOps <- eligibleOps + 1
-                                                                    else
-                                                                        eligPaths.[eligibleOps] <- pStr
-                                                                        eligMethods.[eligibleOps] <- oaParseHttpMethod mStr
-                                                                        eligMethodStrs.[eligibleOps] <- mStr
-                                                                        eligOpNodes.[eligibleOps] <- opNode
-                                                                        eligPathItems.[eligibleOps] <- pItem
-                                                                        eligibleOps <- eligibleOps + 1
                                                                 mi <- mi + 1
                                                         idxP <- idxP + 1
 
                                                     // Verify every policy entry actually matched an operation in the spec
-                                                    let mutable polErr = ""
+                                                    let mutable polErr = if totalOps = eligibleOps + retiredOps + internalOps then "" else "Operation table extent mismatch"
                                                     let mutable pei = 0
                                                     while polErr.Length = 0 && pei < policy.EntryCount do
                                                         if oaStrMapTryGet policyMatched policy.EntryKeys.[pei] < 0 then
@@ -2348,9 +2364,10 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                             while ii < inlAcc.Count do iOrd.[ii] <- ii; ii <- ii + 1
                                                             oaSortIndicesByKey iOrd inlAcc.Names inlAcc.Count
                                                             let mutable ij = 0
-                                                            while ij < inlAcc.Count do
+                                                            while ij < inlAcc.Count && ij < iOrd.Length do
                                                                 let ix = iOrd.[ij]
-                                                                let _ = oaSchemaRegAdd reg inlAcc.Names.[ix] inlAcc.NodeIds.[ix] true
+                                                                if ix >= 0 && ix < inlAcc.Names.Length && ix < inlAcc.NodeIds.Length then
+                                                                    let _ = oaSchemaRegAdd reg inlAcc.Names.[ix] inlAcc.NodeIds.[ix] true
                                                                 ij <- ij + 1
                                                         let inlineUnionCount = reg.Count - compSchemaCount
 
@@ -2438,8 +2455,8 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                     DiscPropOff = 0; DiscPropLen = 0; EdgeStart = 0; EdgeCount = 0; ItemSchemaId = -1; AddlSchemaId = -1
                                                                 }
                                                                 let schemaEmitSt : OaSchemaEmitState = {
-                                                                    Schemas = Array.create (reg.Count * 2 + 1024) emptySchema
-                                                                    Edges = Array.create (reg.Count * 4 + 1024) { Kind = 0; Flags = 0; NameOff = 0; NameLen = 0; TargetSchemaId = -1 }
+                                                                    Schemas = Array.create (max 0 (reg.Count * 2 + 1024)) emptySchema
+                                                                    Edges = Array.create (max 0 (reg.Count * 4 + 1024)) { Kind = 0; Flags = 0; NameOff = 0; NameLen = 0; TargetSchemaId = -1 }
                                                                     EdgeCount = 0
                                                                     NextIdx = 0
                                                                     TagCount = 0
@@ -2453,7 +2470,7 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                 if schemaEmitSt.UnionErr.Length > 0 then Error schemaEmitSt.UnionErr
                                                                 else
                                                                     // 9. Pass 6: Extract all eligible operations, params, responses, taxonomy, auth, status, pagination, collisions
-                                                                    let opEntries : OaOpEntry array = Array.create eligibleOps {
+                                                                    let opEntries : OaOpEntry array = Array.create (max 0 eligibleOps) {
                                                                         Id = 0; Method = 0; PathOff = 0; PathLen = 0; OpIdOff = 0; OpIdLen = 0
                                                                         ClefIdentOff = 0; ClefIdentLen = 0; GroupOff = 0; GroupLen = 0
                                                                         MethodNameOff = 0; MethodNameLen = 0; FamilyOff = 0; FamilyLen = 0
@@ -2465,28 +2482,28 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                         ReqMediaOff = 0; ReqMediaLen = 0; ReqSchemaId = -1; ReqBodyOnly = false
                                                                     }
                                                                     let mutable paramCap = eligibleOps * 4 + 256
-                                                                    let mutable paramsBuf : OaParamEntry array = Array.create paramCap {
+                                                                    let mutable paramsBuf : OaParamEntry array = Array.create (max 0 paramCap) {
                                                                         OpId = 0; NameOff = 0; NameLen = 0; FlagOff = 0; FlagLen = 0
                                                                         Location = 0; Required = false; Sensitive = false; QueryEncoding = 0; SchemaId = -1
                                                                     }
                                                                     let mutable paramCount = 0
                                                                     let mutable respCap = eligibleOps * 3 + 256
-                                                                    let mutable respsBuf : OaResponseEntry array = Array.create respCap {
+                                                                    let mutable respsBuf : OaResponseEntry array = Array.create (max 0 respCap) {
                                                                         OpId = 0; StatusClass = 0; ExactCode = 0; MediaOff = 0; MediaLen = 0; SchemaId = -1
                                                                     }
                                                                     let mutable respCount = 0
 
                                                                     let opIdToDense = oaStrMapCreate (eligibleOps + 16)
                                                                     let opIdentOwner = oaStrMapCreate (eligibleOps + 16)
-                                                                    let opRawIds : string array = Array.create eligibleOps ""
+                                                                    let opRawIds : string array = Array.create (max 0 eligibleOps) ""
                                                                     // Track ALL 2xx JSON response schema nodes per operation (not just first!)
-                                                                    let op2xxStart : int array = Array.zeroCreate eligibleOps
-                                                                    let op2xxCount : int array = Array.zeroCreate eligibleOps
-                                                                    let mutable all2xxSchemas : int array = Array.create (eligibleOps * 2 + 32) (-1)
+                                                                    let op2xxStart : int array = Array.zeroCreate (max 0 eligibleOps)
+                                                                    let op2xxCount : int array = Array.zeroCreate (max 0 eligibleOps)
+                                                                    let mutable all2xxSchemas : int array = Array.create (max 0 (eligibleOps * 2 + 32)) (-1)
                                                                     let mutable all2xxLen = 0
                                                                     let mutable opErr = ""
                                                                     let mutable oi2 = 0
-                                                                    while opErr.Length = 0 && oi2 < eligibleOps do
+                                                                    while opErr.Length = 0 && oi2 < eligibleOps && oi2 >= 0 && oi2 < eligPaths.Length && oi2 < eligMethods.Length && oi2 < eligMethodStrs.Length && oi2 < eligOpNodes.Length && oi2 < eligPathItems.Length && oi2 < opRawIds.Length && oi2 < opEntries.Length do
                                                                         let pStr = eligPaths.[oi2]
                                                                         let mVal = eligMethods.[oi2]
                                                                         let mStr = eligMethodStrs.[oi2]
@@ -2504,7 +2521,7 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                         // Post-sanitization Clef identifier collision check (Negative Control g)
                                                                         let clefIdent = oaSanitizeClefIdent rawOpId
                                                                         let prevOwner = oaStrMapTryGet opIdentOwner clefIdent
-                                                                        if prevOwner >= 0 then
+                                                                        if prevOwner >= 0 && prevOwner < opRawIds.Length then
                                                                             opErr <- $"Post-sanitization identifier collision '{clefIdent}' between operations '{opRawIds.[prevOwner]}' and '{rawOpId}'"
                                                                         else
                                                                             let _ = oaStrMapSet opIdentOwner clefIdent oi2
@@ -2598,7 +2615,7 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                                     let paramLists : int array = [ oaDocProp specDoc opNode "parameters"; oaDocProp specDoc pItem "parameters" ]
                                                                                     let seenParams = oaStrMapCreate 16
                                                                                     let mutable pli = 0
-                                                                                    while opErr.Length = 0 && pli < 2 do
+                                                                                    while pli >= 0 && pli < paramLists.Length && opErr.Length = 0 do
                                                                                         let pArr = paramLists.[pli]
                                                                                         if pArr >= 0 && oaDocKind specDoc pArr = JSON_ARRAY then
                                                                                             let mutable pmCur = jsonChildrenBeginBounded specDoc.Nodes specDoc.Meta.[0] pArr
@@ -2696,9 +2713,9 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                                         let contentId = if rbNode >= 0 then oaDocProp specDoc rbNode "content" else -1
                                                                                         if contentId >= 0 && oaDocKind specDoc contentId = JSON_OBJECT && oaDocCount specDoc contentId > 0 then
                                                                                             let mtCnt = oaDocCount specDoc contentId
-                                                                                            let mtKeys : string array = Array.create mtCnt ""
-                                                                                            let mtNodes : int array = Array.create mtCnt (-1)
-                                                                                            let mtOrd : int array = Array.zeroCreate mtCnt
+                                                                                            let mtKeys : string array = Array.create (max 0 mtCnt) ""
+                                                                                            let mtNodes : int array = Array.create (max 0 mtCnt) (-1)
+                                                                                            let mtOrd : int array = Array.zeroCreate (max 0 mtCnt)
                                                                                             let mutable mc = jsonChildrenBeginBounded specDoc.Nodes specDoc.Meta.[0] contentId
                                                                                             let mutable mti = 0
                                                                                             while mti < mtCnt && jsonCursorHasNext mc do
@@ -2735,15 +2752,15 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                                                             oaEnsureSchemaId specDoc freshCache reg schNode 0
                                                                                                     let baseReqSid = oaEnsureSchemaId specDoc freshCache reg schNode 0
                                                                                                     let mutable hasPreservedReqUnion = false
-                                                                                                    if mName = primaryName && baseReqSid >= 0 && baseReqSid < schemaEmitSt.NextIdx then
+                                                                                                    if mName = primaryName && baseReqSid >= 0 && baseReqSid < schemaEmitSt.NextIdx && baseReqSid < schemaEmitSt.Schemas.Length then
                                                                                                         let bs = schemaEmitSt.Schemas.[baseReqSid]
                                                                                                         if bs.UnionClass = UNION_PRESERVED_JSON then
                                                                                                             hasPreservedReqUnion <- true
                                                                                                         else
                                                                                                             let mutable eIdx = bs.EdgeStart
-                                                                                                            while not hasPreservedReqUnion && eIdx < bs.EdgeStart + bs.EdgeCount do
+                                                                                                            while not hasPreservedReqUnion && eIdx < bs.EdgeStart + bs.EdgeCount && eIdx >= 0 && eIdx < schemaEmitSt.Edges.Length do
                                                                                                                 let ed = schemaEmitSt.Edges.[eIdx]
-                                                                                                                if ed.Kind = EDGE_UNION_BRANCH && ed.TargetSchemaId >= 0 && ed.TargetSchemaId < schemaEmitSt.NextIdx then
+                                                                                                                if ed.Kind = EDGE_UNION_BRANCH && ed.TargetSchemaId >= 0 && ed.TargetSchemaId < schemaEmitSt.NextIdx && ed.TargetSchemaId < schemaEmitSt.Schemas.Length then
                                                                                                                     if schemaEmitSt.Schemas.[ed.TargetSchemaId].UnionClass = UNION_PRESERVED_JSON then
                                                                                                                         hasPreservedReqUnion <- true
                                                                                                                 eIdx <- eIdx + 1
@@ -2819,9 +2836,9 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                                                     if rCont >= 0 && oaDocKind specDoc rCont = JSON_OBJECT && oaDocCount specDoc rCont > 0 then
                                                                                                         // Emit ONE response entry per declared media type (sorted deterministically so e.g. both application/json and text/event-stream are preserved!)
                                                                                                         let mtCnt = oaDocCount specDoc rCont
-                                                                                                        let mtKeys : string array = Array.create mtCnt ""
-                                                                                                        let mtNodes : int array = Array.create mtCnt (-1)
-                                                                                                        let mtOrd : int array = Array.zeroCreate mtCnt
+                                                                                                        let mtKeys : string array = Array.create (max 0 mtCnt) ""
+                                                                                                        let mtNodes : int array = Array.create (max 0 mtCnt) (-1)
+                                                                                                        let mtOrd : int array = Array.zeroCreate (max 0 mtCnt)
                                                                                                         let mutable mCur = jsonChildrenBeginBounded specDoc.Nodes specDoc.Meta.[0] rCont
                                                                                                         let mutable mti = 0
                                                                                                         while mti < mtCnt && jsonCursorHasNext mCur do
@@ -2949,22 +2966,22 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                                             ReqBodyOnly = reqBodyOnly
                                                                                         }
                                                                         oi2 <- oi2 + 1
-
+                                                                    if oi2 <> eligibleOps && opErr.Length = 0 then opErr <- "Invalid operation table extent"
                                                                     if opErr.Length = 0 then
                                                                         // Drain any inline parameter/request/response schemas registered during Pass 6
                                                                         oaDrainSchemaEntries specDoc freshCache reg preserveSet pool schemaEmitSt
                                                                         // Propagate OP_FLAG_BODY_ONLY across ALL operations AFTER draining inline request schemas!
                                                                         if schemaEmitSt.UnionErr.Length = 0 then
                                                                             let mutable boi = 0
-                                                                            while boi < eligibleOps do
+                                                                            while boi < eligibleOps && boi < opEntries.Length do
                                                                                 let op = opEntries.[boi]
-                                                                                if not op.ReqBodyOnly && op.ReqSchemaId >= 0 && op.ReqSchemaId < schemaEmitSt.NextIdx then
+                                                                                if not op.ReqBodyOnly && op.ReqSchemaId >= 0 && op.ReqSchemaId < schemaEmitSt.NextIdx && op.ReqSchemaId < schemaEmitSt.Schemas.Length then
                                                                                     let rs = schemaEmitSt.Schemas.[op.ReqSchemaId]
                                                                                     let mutable hasPres = (rs.UnionClass = UNION_PRESERVED_JSON)
                                                                                     let mutable eIdx = rs.EdgeStart
-                                                                                    while not hasPres && eIdx < rs.EdgeStart + rs.EdgeCount do
+                                                                                    while not hasPres && eIdx < rs.EdgeStart + rs.EdgeCount && eIdx >= 0 && eIdx < schemaEmitSt.Edges.Length do
                                                                                         let ed = schemaEmitSt.Edges.[eIdx]
-                                                                                        if ed.Kind = EDGE_UNION_BRANCH && ed.TargetSchemaId >= 0 && ed.TargetSchemaId < schemaEmitSt.NextIdx then
+                                                                                        if ed.Kind = EDGE_UNION_BRANCH && ed.TargetSchemaId >= 0 && ed.TargetSchemaId < schemaEmitSt.NextIdx && ed.TargetSchemaId < schemaEmitSt.Schemas.Length then
                                                                                             if schemaEmitSt.Schemas.[ed.TargetSchemaId].UnionClass = UNION_PRESERVED_JSON then
                                                                                                 hasPres <- true
                                                                                         eIdx <- eIdx + 1
@@ -2991,7 +3008,7 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                             else
                                                                                 let _ = oaStrMapSet seenProjNames recIdent 1
                                                                                 let opDense = oaStrMapTryGet opIdToDense ps.OperationId
-                                                                                if opDense < 0 then
+                                                                                if opDense < 0 || opDense >= op2xxCount.Length || opDense >= op2xxStart.Length then
                                                                                     projErr <- $"Projection '{ps.Name}' references nonexistent or excluded operation '{ps.OperationId}'"
                                                                                 elif op2xxCount.[opDense] <= 0 then
                                                                                     projErr <- $"Projection '{ps.Name}' operation '{ps.OperationId}' has no 2xx JSON response schema"
@@ -3071,26 +3088,26 @@ let oaCompileBundle (bundle: OpenApiInputBundle) : Result<OaCatalog, string> =
                                                                         if projErr.Length > 0 then Error projErr
                                                                         else
                                                                             // Trim schemas, params, responses, edges to exact lengths
-                                                                            let finalSchemas : OaSchemaEntry array = Array.create schemaEmitSt.NextIdx emptySchema
+                                                                            let finalSchemas : OaSchemaEntry array = Array.create (max 0 schemaEmitSt.NextIdx) emptySchema
                                                                             let mutable fs = 0
-                                                                            while fs < schemaEmitSt.NextIdx do finalSchemas.[fs] <- schemaEmitSt.Schemas.[fs]; fs <- fs + 1
+                                                                            while fs < schemaEmitSt.NextIdx && fs < schemaEmitSt.Schemas.Length && fs < finalSchemas.Length do finalSchemas.[fs] <- schemaEmitSt.Schemas.[fs]; fs <- fs + 1
 
-                                                                            let finalParams : OaParamEntry array = Array.create paramCount {
+                                                                            let finalParams : OaParamEntry array = Array.create (max 0 paramCount) {
                                                                                 OpId = 0; NameOff = 0; NameLen = 0; FlagOff = 0; FlagLen = 0
                                                                                 Location = 0; Required = false; Sensitive = false; QueryEncoding = 0; SchemaId = -1
                                                                             }
                                                                             let mutable fp = 0
-                                                                            while fp < paramCount do finalParams.[fp] <- paramsBuf.[fp]; fp <- fp + 1
+                                                                            while fp < paramCount && fp < paramsBuf.Length && fp < finalParams.Length do finalParams.[fp] <- paramsBuf.[fp]; fp <- fp + 1
 
-                                                                            let finalResps : OaResponseEntry array = Array.create respCount {
+                                                                            let finalResps : OaResponseEntry array = Array.create (max 0 respCount) {
                                                                                 OpId = 0; StatusClass = 0; ExactCode = 0; MediaOff = 0; MediaLen = 0; SchemaId = -1
                                                                             }
                                                                             let mutable fr = 0
-                                                                            while fr < respCount do finalResps.[fr] <- respsBuf.[fr]; fr <- fr + 1
+                                                                            while fr < respCount && fr < respsBuf.Length && fr < finalResps.Length do finalResps.[fr] <- respsBuf.[fr]; fr <- fr + 1
 
-                                                                            let finalEdges : OaEdgeEntry array = Array.create schemaEmitSt.EdgeCount { Kind = 0; Flags = 0; NameOff = 0; NameLen = 0; TargetSchemaId = -1 }
+                                                                            let finalEdges : OaEdgeEntry array = Array.create (max 0 schemaEmitSt.EdgeCount) { Kind = 0; Flags = 0; NameOff = 0; NameLen = 0; TargetSchemaId = -1 }
                                                                             let mutable fe = 0
-                                                                            while fe < schemaEmitSt.EdgeCount do finalEdges.[fe] <- schemaEmitSt.Edges.[fe]; fe <- fe + 1
+                                                                            while fe < schemaEmitSt.EdgeCount && fe < schemaEmitSt.Edges.Length && fe < finalEdges.Length do finalEdges.[fe] <- schemaEmitSt.Edges.[fe]; fe <- fe + 1
 
                                                                             let genBuildDigest =
                                                                                 if bundle.GeneratorBuildSha256.Length = 64 then bundle.GeneratorBuildSha256

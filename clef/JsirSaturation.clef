@@ -103,40 +103,75 @@ let checkReceiverAccess (callerGrantedPerm: int) (hostRequiredPerm: int) : bool 
 prove (for child in 0 .. 3 -> ((1 &&& (~~~3)) = 0) && ((3 &&& (~~~1)) <> 0) && (((1 &&& child) &&& 2) = 0))
 
 /// Run monotonic fixpoint saturation over the flat SoA call graph in `m`.
-/// Guaranteed finite termination: at most `7 * FnCount + 1` bit-flip transitions.
+/// Each new bit schedules only incoming edges. A function enters the next
+/// frontier at most once per round and each bit can be added only once.
+/// @spec-rule: rule.saturation.delta@0239, rule.saturation.closure@0239
 /// @spec-rule: rule.js-boundary.profile-scoped@0180, rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.absence-mapping@0180
 let saturateJsir (m: JsirModule) : JsirSatResult =
     let n = m.FnCount
-    let sat : int array = Array.zeroCreate n
-    let access : int array = Array.zeroCreate n
+    let mutable valid = n >= 0 && n <= m.FnFacts.Length && m.CallCount >= 0 && m.CallCount <= m.CallCallerIdx.Length && m.CallCount <= m.CallCalleeIdx.Length && m.CallCount <= m.CallIsReturn.Length
+    let sat : int array = Array.zeroCreate (max 0 n)
+    let access : int array = Array.zeroCreate (max 0 n)
 
     let mutable i = 0
-    while i < n do
+    while i < n && i < m.FnFacts.Length do
         sat.[i] <- m.FnFacts.[i] &&& FACT_ALL_MASK
         i <- i + 1
 
-    let mutable changed = true
-    let mutable iters = 0
-    let maxIters = n * 8 + 8
+    let heads : int array = Array.create (max 0 n) (-1)
+    let next : int array = Array.create (max 0 m.CallCount) (-1)
+    let mutable edge = 0
+    while edge < m.CallCount && edge < m.CallCallerIdx.Length && edge < m.CallCalleeIdx.Length && edge < next.Length do
+        let caller = m.CallCallerIdx.[edge]
+        let callee = m.CallCalleeIdx.[edge]
+        if caller >= 0 && caller < n then
+            if callee < 0 || callee >= n || callee >= heads.Length then
+                sat.[caller] <- sat.[caller] ||| FACT_DYNAMIC_ESCAPE
+            else
+                next.[edge] <- heads.[callee]
+                heads.[callee] <- edge
+        else valid <- false
+        edge <- edge + 1
 
-    while changed && iters < maxIters do
-        changed <- false
-        let mutable e = 0
-        while e < m.CallCount do
-            let caller = m.CallCallerIdx.[e]
-            let callee = m.CallCalleeIdx.[e]
-            if caller >= 0 && caller < n then
-                let before = sat.[caller]
-                let delta =
-                    if callee < 0 || callee >= n then FACT_DYNAMIC_ESCAPE
-                    elif m.CallIsReturn.[e] <> 0 then sat.[callee] &&& PROP_RET_MASK
-                    else sat.[callee] &&& PROP_CALL_MASK
-                let after = (before ||| delta) &&& FACT_ALL_MASK
-                if after <> before then
-                    sat.[caller] <- after
-                    changed <- true
-            e <- e + 1
+    let mutable current : int array = Array.zeroCreate (max 0 n)
+    let mutable pending : int array = Array.zeroCreate (max 0 n)
+    let queued : int array = Array.zeroCreate (max 0 n)
+    let mutable count = 0
+    while count < n do
+        current.[count] <- count
+        count <- count + 1
+    let mutable iters = 0
+    while count > 0 && valid do
         iters <- iters + 1
+        let mutable changed = 0
+        let mutable j = 0
+        while j < count && j < current.Length && valid do
+            let callee = current.[j]
+            if callee < 0 || callee >= heads.Length || callee >= sat.Length then valid <- false
+            else
+                let mutable e = heads.[callee]
+                while e >= 0 && e < next.Length && e < m.CallCallerIdx.Length && e < m.CallIsReturn.Length && valid do
+                    let caller = m.CallCallerIdx.[e]
+                    if caller < 0 || caller >= sat.Length || caller >= queued.Length then valid <- false
+                    else
+                        let mask = if m.CallIsReturn.[e] <> 0 then PROP_RET_MASK else PROP_CALL_MASK
+                        let delta = sat.[callee] &&& mask &&& (~~~sat.[caller])
+                        if delta <> 0 then
+                            sat.[caller] <- sat.[caller] ||| delta
+                            if queued.[caller] <> iters then
+                                if changed < 0 || changed >= pending.Length then valid <- false
+                                else
+                                    queued.[caller] <- iters
+                                    pending.[changed] <- caller
+                                    changed <- changed + 1
+                    e <- next.[e]
+                if e >= 0 then valid <- false
+            j <- j + 1
+        if j < count then valid <- false
+        let old = current
+        current <- pending
+        pending <- old
+        count <- changed
 
     let mutable k = 0
     while k < n do
@@ -148,7 +183,7 @@ let saturateJsir (m: JsirModule) : JsirSatResult =
         SatFacts = sat
         AccessModes = access
         Iterations = iters
-        Converged = not changed
+        Converged = valid && count = 0
     }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +427,9 @@ let encodeWitnessTableBARE
     (perms: int array)
     (contrs: int array)
     (count: int) : int =
-    if count < 0 || count > fnNames.Length then Fault
+    if count < 0 || count > fnNames.Length || count > hasImpls.Length || count > declFlags.Length ||
+       count > satFacts.Length || count > tiers.Length || count > shapes.Length || count > perms.Length ||
+       count > contrs.Length then Fault
     else
         let o1 = writeU32 buf off JSIR_WITNESS_MAGIC
         let o2 = writeU8 buf o1 JSIR_WITNESS_VERSION
@@ -422,7 +459,7 @@ let decodeWitnessTableBARE (buf: int array) (off: int) : JsirWitnessTable * int 
     let (magic, o1) = readU32 buf off
     let (ver, o2) = readU8 buf o1
     let (count, o3) = readUInt buf o2
-    if isFault o3 || magic <> JSIR_WITNESS_MAGIC || ver <> JSIR_WITNESS_VERSION || count < 0 || count > 4096 then
+    if isFault o3 || magic <> JSIR_WITNESS_MAGIC || ver <> JSIR_WITNESS_VERSION || count < 0 || o3 > buf.Length || count > (buf.Length - o3) / 8 then
         (emptyTbl, Fault)
     else
         let fnNames : string array = Array.zeroCreate count

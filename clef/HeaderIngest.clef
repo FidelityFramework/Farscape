@@ -169,9 +169,10 @@ let tryInferFieldRepr (fieldKey: string) (size: int) (align: int) (elemSizeMeasu
 /// Validate a measured C struct or union layout against `BAREWire.Hardware.validateLayout`.
 /// @spec-rule: rule.ntu.alignment-resolution@0232, rule.barewire.untagged-and-sticky@0172
 let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit, string> =
-    if not (isPowerOfTwo ms.Align) then
+    let align = ms.Align
+    if align <= 0 || not (isPowerOfTwo align) then
         Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': alignment {ms.Align} is not a positive power of two"
-    elif ms.Size < 0 || (ms.Size % ms.Align) <> 0 then
+    elif ms.Size < 0 || (ms.Size % align) <> 0 then
         Error $"BAREWire.Hardware rejected struct '{ms.ClefName}': size {ms.Size} is not a non-negative multiple of alignment {ms.Align}"
     else
         let n = ms.Fields.Length
@@ -195,7 +196,7 @@ let validateMeasuredStruct (abi: AbiProfile) (ms: MeasuredStruct) : Result<unit,
                     err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': size {mf.Size} incompatible with Repr {mf.Repr}"
                 elif (not mf.IsArray) && mf.Align <> elemAlign then
                     err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': alignment {mf.Align} disagrees with ABI alignment {elemAlign}"
-                elif mf.IsArray && (mf.Align < elemAlign || (mf.Align % elemAlign) <> 0) then
+                elif mf.IsArray && (elemAlign <= 0 || mf.Align < elemAlign || (mf.Align % elemAlign) <> 0) then
                     err <- $"BAREWire.Hardware rejected struct '{ms.ClefName}' field '{mf.ClefName}': array alignment {mf.Align} incompatible with element alignment {elemAlign}"
                 else
                     fNames.[i] <- mf.ClefName
@@ -461,18 +462,16 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
             else
                 // Pass 1 & 2 over top-level `"inner"` elements using bounded reusable Fidelity.Data.Json arena!
                 let tdCap = 16384
-                let tdNames : string array = Array.zeroCreate tdCap
-                let tdTargets : string array = Array.zeroCreate tdCap
+                let mutable tdNames : string array = Array.zeroCreate tdCap
+                let mutable tdTargets : string array = Array.zeroCreate tdCap
                 let mutable tdCount = 0
 
-                let fnCap = 1024
-                let fnDecls : CFunctionDecl array = Array.zeroCreate fnCap
                 let mutable fnCount = 0
 
                 // Collect byte ranges of top-level FunctionDecl elements for Pass 2 (after all typedefs collected)
                 let fnSpanCap = 16384
-                let fnOffs : int array = Array.zeroCreate fnSpanCap
-                let fnLens : int array = Array.zeroCreate fnSpanCap
+                let mutable fnOffs : int array = Array.zeroCreate fnSpanCap
+                let mutable fnLens : int array = Array.zeroCreate fnSpanCap
                 let mutable fnSpanCount = 0
 
                 // Reusable arena for Fidelity.Data.Json.jsonParseBytes per AST element
@@ -493,7 +492,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                         if isTypedef then
                             if elemLen > arenaTextCap then
                                 arenaTextCap <- elemLen + 4096
-                                jText <- Array.zeroCreate arenaTextCap
+                                jText <- Array.zeroCreate (max 0 arenaTextCap)
                             if elemLen / 4 + 256 > arenaNodeCap then
                                 arenaNodeCap <- elemLen / 4 + 256
                                 jNodes <- jsonNodeSoaCreate arenaNodeCap
@@ -504,12 +503,27 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                 if jsonAsString jNodes jText (jsonProp jNodes jText root "kind") = "TypedefDecl" then
                                     let tdName = jsonAsString jNodes jText (jsonProp jNodes jText root "name")
                                     let (_, tdDesug) = extractJsonQualAndDesugared jNodes jText root
-                                    if tdName.Length > 0 && tdDesug.Length > 0 && tdDesug <> tdName && tdCount < tdCap then
-                                        tdNames.[tdCount] <- tdName
-                                        tdTargets.[tdCount] <- tdDesug
-                                        tdCount <- tdCount + 1
+                                    if tdName.Length > 0 && tdDesug.Length > 0 && tdDesug <> tdName then
+                                        if tdCount = tdNames.Length then
+                                            let names : string array = Array.zeroCreate (tdCount * 2)
+                                            let targets : string array = Array.zeroCreate (tdCount * 2)
+                                            Array.blit tdNames 0 names 0 tdCount
+                                            Array.blit tdTargets 0 targets 0 tdCount
+                                            tdNames <- names
+                                            tdTargets <- targets
+                                        if tdCount >= 0 && tdCount < tdNames.Length && tdCount < tdTargets.Length then
+                                            tdNames.[tdCount] <- tdName
+                                            tdTargets.[tdCount] <- tdDesug
+                                            tdCount <- tdCount + 1
                         elif isFunc then
-                            if fnSpanCount < fnSpanCap then
+                            if fnSpanCount = fnOffs.Length then
+                                let starts : int array = Array.zeroCreate (fnSpanCount * 2)
+                                let lengths : int array = Array.zeroCreate (fnSpanCount * 2)
+                                Array.blit fnOffs 0 starts 0 fnSpanCount
+                                Array.blit fnLens 0 lengths 0 fnSpanCount
+                                fnOffs <- starts
+                                fnLens <- lengths
+                            if fnSpanCount >= 0 && fnSpanCount < fnOffs.Length && fnSpanCount < fnLens.Length then
                                 fnOffs.[fnSpanCount] <- elemStart
                                 fnLens.[fnSpanCount] <- elemLen
                                 fnSpanCount <- fnSpanCount + 1
@@ -518,17 +532,18 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                         p <- fdSkipWs jsonBytes (p + 1) safeLen
 
                 // Pass 2: parse candidate FunctionDecl elements with Fidelity.Data.Json & resolve typedefs
+                let fnDecls : CFunctionDecl array = Array.zeroCreate (max 0 fnSpanCount)
                 let mutable fi = 0
-                while fi < fnSpanCount do
+                while fi < fnSpanCount && fi < fnOffs.Length && fi < fnLens.Length do
                     let eStart = fnOffs.[fi]
                     let eLen = fnLens.[fi]
                     if eLen > arenaTextCap then
                         arenaTextCap <- eLen + 4096
-                        jText <- Array.zeroCreate arenaTextCap
+                        jText <- Array.zeroCreate (max 0 arenaTextCap)
                     if eLen / 4 + 256 > arenaNodeCap then
                         arenaNodeCap <- eLen / 4 + 256
                         jNodes <- jsonNodeSoaCreate arenaNodeCap
-                    let slice : int array = Array.zeroCreate eLen
+                    let slice : int array = Array.zeroCreate (max 0 eLen)
                     Array.blit jsonBytes eStart slice 0 eLen
                     if jsonParseBytes slice eLen jNodes jText jMeta = FD_OK then
                         let root = jMeta.[4]
@@ -547,7 +562,7 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                         if jsonAsString jNodes jText (jsonProp jNodes jText cur "kind") = "ParmVarDecl" then
                                             pCount <- pCount + 1
                                         cur <- jNodes.NextSib.[cur]
-                                let paramsArr : CParamDecl array = Array.zeroCreate pCount
+                                let paramsArr : CParamDecl array = Array.zeroCreate (max 0 pCount)
                                 if pCount > 0 && chArr >= 0 && chArr < jNodes.Data0.Length then
                                     let mutable cur = jNodes.Data0.[chArr]
                                     let mutable pi = 0
@@ -570,19 +585,19 @@ let parseClangAstJsonBytes (jsonBytes: int array) (jsonLen: int) (wantedFns: str
                                 // Replace existing decl if duplicate prototype, else append
                                 let mutable existing = -1
                                 let mutable k = 0
-                                while k < fnCount && existing < 0 do
+                                while k < fnCount && existing < 0 && k < fnDecls.Length do
                                     if fnDecls.[k].Name = name then existing <- k
                                     k <- k + 1
-                                if existing >= 0 then
+                                if existing >= 0 && existing < fnDecls.Length then
                                     fnDecls.[existing] <- decl
-                                elif fnCount < fnCap then
+                                elif fnCount >= 0 && fnCount < fnDecls.Length then
                                     fnDecls.[fnCount] <- decl
                                     fnCount <- fnCount + 1
                     fi <- fi + 1
 
-                let outFns : CFunctionDecl array = Array.zeroCreate fnCount
+                let outFns : CFunctionDecl array = Array.zeroCreate (max 0 fnCount)
                 let mutable j = 0
-                while j < fnCount do
+                while j < fnCount && j < fnDecls.Length do
                     outFns.[j] <- fnDecls.[j]
                     j <- j + 1
                 Ok outFns
@@ -687,11 +702,16 @@ let splitCParamDecl (rawParam: string) (idx: int) (tdNames: string array) (tdTar
 /// @spec-rule: rule.platform-bindings.backend-independent@0201
 let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string array) : CFunctionDecl array =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
-    let tdNames : string array = Array.zeroCreate 512
-    let tdTargets : string array = Array.zeroCreate 512
+    let mutable declSlots = 1
+    let mutable cursor = 0
+    while cursor < safeLen do
+        if src.[cursor] = 59 || src.[cursor] = 125 then declSlots <- declSlots + 1
+        cursor <- cursor + 1
+    let tdNames : string array = Array.zeroCreate (max 0 declSlots)
+    let tdTargets : string array = Array.zeroCreate (max 0 declSlots)
     let mutable tdCount = 0
 
-    let fnDecls : CFunctionDecl array = Array.zeroCreate 512
+    let fnDecls : CFunctionDecl array = Array.zeroCreate (max 0 declSlots)
     let mutable fnCount = 0
 
     let mutable p = skipCWsAndComments src 0 safeLen
@@ -759,28 +779,30 @@ let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string arr
                     while ns < rn && fdIsWs rbs.[ns] do ns <- ns + 1
                     let mutable ne = ns
                     while ne < rn && isCIdentChar rbs.[ne] do ne <- ne + 1
-                    if ne > ns && tdCount < 512 then
+                    if ne > ns then
                         let tdNm = fdSliceToStr rbs ns (ne - ns)
                         let prefix = trimAscii (fdSliceToStr rbs 0 fpIdx)
                         let mutable cp = ne
                         while cp < rn && rbs.[cp] <> 41 do cp <- cp + 1
                         let suffix = if cp + 1 < rn then fdSliceToStr rbs (cp + 1) (rn - cp - 1) else "()"
-                        tdNames.[tdCount] <- tdNm
-                        tdTargets.[tdCount] <- String.concat2 prefix (String.concat2 " (*)" suffix)
-                        tdCount <- tdCount + 1
+                        if tdCount >= 0 && tdCount < tdNames.Length && tdCount < tdTargets.Length then
+                            tdNames.[tdCount] <- tdNm
+                            tdTargets.[tdCount] <- String.concat2 prefix (String.concat2 " (*)" suffix)
+                            tdCount <- tdCount + 1
                 else
                     // Regular typedef: `typedef <target> <alias>`
                     let mutable ne = rn
                     while ne > 0 && fdIsWs rbs.[ne - 1] do ne <- ne - 1
                     let mutable ns = ne
                     while ns > 0 && isCIdentChar rbs.[ns - 1] do ns <- ns - 1
-                    if ns > 0 && ne > ns && tdCount < 512 then
+                    if ns > 0 && ne > ns then
                         let tdNm = fdSliceToStr rbs ns (ne - ns)
                         let tdTgt = trimAscii (fdSliceToStr rbs 0 ns)
                         if tdTgt.Length > 0 then
-                            tdNames.[tdCount] <- tdNm
-                            tdTargets.[tdCount] <- tdTgt
-                            tdCount <- tdCount + 1
+                            if tdCount >= 0 && tdCount < tdNames.Length && tdCount < tdTargets.Length then
+                                tdNames.[tdCount] <- tdNm
+                                tdTargets.[tdCount] <- tdTgt
+                                tdCount <- tdCount + 1
             else
                 // Function prototype: `[extern] RetType fnName(params)`
                 let sbs = fdStrToBytes stmt
@@ -813,23 +835,22 @@ let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string arr
                                     // Split params at top-level commas
                                     let pbs = fdStrToBytes paramListStr
                                     let pn = paramListStr.Length
-                                    let pStarts : int array = Array.zeroCreate 64
-                                    let pLens : int array = Array.zeroCreate 64
+                                    let pStarts : int array = Array.zeroCreate (pn + 1)
+                                    let pLens : int array = Array.zeroCreate (pn + 1)
                                     let mutable pCnt = 0
                                     let mutable curS = 0
                                     let mutable pd = 0
                                     let mutable j = 0
                                     while j <= pn do
                                         if j = pn || (pbs.[j] = 44 && pd = 0) then
-                                            if pCnt < 64 then
-                                                pStarts.[pCnt] <- curS
-                                                pLens.[pCnt] <- j - curS
-                                                pCnt <- pCnt + 1
+                                            pStarts.[pCnt] <- curS
+                                            pLens.[pCnt] <- j - curS
+                                            pCnt <- pCnt + 1
                                             curS <- j + 1
                                         elif pbs.[j] = 40 then pd <- pd + 1
                                         elif pbs.[j] = 41 && pd > 0 then pd <- pd - 1
                                         j <- j + 1
-                                    let tmp : CParamDecl array = Array.zeroCreate pCnt
+                                    let tmp : CParamDecl array = Array.zeroCreate (max 0 pCnt)
                                     let mutable actual = 0
                                     let mutable pi = 0
                                     while pi < pCnt do
@@ -844,7 +865,7 @@ let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string arr
                                     else
                                         let exact : CParamDecl array = Array.zeroCreate actual
                                         let mutable m = 0
-                                        while m < actual do
+                                        while m < actual && m < tmp.Length do
                                             exact.[m] <- tmp.[m]
                                             m <- m + 1
                                         exact
@@ -857,19 +878,19 @@ let scanCDeclarationsBytes (src: int array) (srcLen: int) (wantedFns: string arr
                             }
                             let mutable existing = -1
                             let mutable ei = 0
-                            while ei < fnCount && existing < 0 do
+                            while ei < fnCount && existing < 0 && ei < fnDecls.Length do
                                 if fnDecls.[ei].Name = fnName then existing <- ei
                                 ei <- ei + 1
-                            if existing >= 0 then
+                            if existing >= 0 && existing < fnDecls.Length then
                                 fnDecls.[existing] <- decl
-                            elif fnCount < 512 then
+                            elif fnCount >= 0 && fnCount < fnDecls.Length then
                                 fnDecls.[fnCount] <- decl
                                 fnCount <- fnCount + 1
         p <- skipCWsAndComments src p safeLen
 
-    let result : CFunctionDecl array = Array.zeroCreate fnCount
+    let result : CFunctionDecl array = Array.zeroCreate (max 0 fnCount)
     let mutable ri = 0
-    while ri < fnCount do
+    while ri < fnCount && ri < fnDecls.Length do
         result.[ri] <- fnDecls.[ri]
         ri <- ri + 1
     result
@@ -887,19 +908,27 @@ let hiIsWindows () : bool =
     w_get_module_filename 0 buf 512 > 0
 
 let hiWriteU32LE (buf: int array) (off: int) (v: int) : unit =
+    require (off >= 0)
+    require (off <= buf.Length - 4)
     buf.[off] <- v &&& 255
     buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
     buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
     buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
 
 let hiWriteU64LE (buf: int array) (off: int) (v: int) : unit =
+    require (off >= 0)
+    require (off <= buf.Length - 8)
     hiWriteU32LE buf off (v &&& 0xFFFFFFFF)
     hiWriteU32LE buf (off + 4) (Bits.shrUnsigned v 32)
 
 let hiReadU32LE (buf: int array) (off: int) : int =
+    require (off >= 0)
+    require (off <= buf.Length - 4)
     (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| ((buf.[off + 2] &&& 255) <<< 16) ||| ((buf.[off + 3] &&& 255) <<< 24)
 
 let hiReadU64LE (buf: int array) (off: int) : int =
+    require (off >= 0)
+    require (off <= buf.Length - 8)
     (hiReadU32LE buf off) ||| ((hiReadU32LE buf (off + 4)) <<< 32)
 
 let hiAppendWinArg (buf: int array) (pos: int array) (arg: string) : unit =
@@ -952,7 +981,7 @@ let hiRunExec (file: string) (args: string array) (stdinFile: string) (stdoutFil
             fdEmitByte cmdBuf cmdPos 32
             hiAppendWinArg cmdBuf cmdPos args.[ai]
             ai <- ai + 1
-        let exactCmd : int array = Array.zeroCreate (cmdPos.[0] + 1)
+        let exactCmd : int array = Array.zeroCreate (max 0 (cmdPos.[0] + 1))
         Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
         exactCmd.[cmdPos.[0]] <- 0
         let si : int array = Array.zeroCreate 104
@@ -1151,7 +1180,7 @@ let resolveOverlayCSymbol (overlay: FarscapeOverlay) (entryKey: string) : string
 
 let collectOverlayEntryKeys (overlay: FarscapeOverlay) : string array =
     let total = overlay.IncludeFunctions.Length + overlay.Functions.Length
-    let tmp : string array = Array.zeroCreate total
+    let tmp : string array = Array.zeroCreate (max 0 total)
     let mutable cnt = 0
     let mutable i = 0
     while i < overlay.IncludeFunctions.Length do
@@ -1177,7 +1206,7 @@ let collectOverlayEntryKeys (overlay: FarscapeOverlay) : string array =
             tmp.[cnt] <- nm
             cnt <- cnt + 1
         j <- j + 1
-    let exact : string array = Array.zeroCreate cnt
+    let exact : string array = Array.zeroCreate (max 0 cnt)
     let mutable m = 0
     while m < cnt do
         exact.[m] <- tmp.[m]
@@ -1193,16 +1222,16 @@ let collectWantedFunctions (overlay: FarscapeOverlay) : string array =
         let cSym = resolveOverlayCSymbol overlay keys.[i]
         let mutable dup = false
         let mutable k = 0
-        while k < cnt && not dup do
+        while k < cnt && not dup && k < tmp.Length do
             if tmp.[k] = cSym then dup <- true
             k <- k + 1
-        if not dup then
+        if not dup && cnt >= 0 && cnt < tmp.Length then
             tmp.[cnt] <- cSym
             cnt <- cnt + 1
         i <- i + 1
-    let exact : string array = Array.zeroCreate cnt
+    let exact : string array = Array.zeroCreate (max 0 cnt)
     let mutable m = 0
-    while m < cnt do
+    while m < cnt && m < tmp.Length do
         exact.[m] <- tmp.[m]
         m <- m + 1
     exact
@@ -1371,17 +1400,22 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
             let outBytes = res.Bytes
             let outLen = res.Len
             // Parse `STRUCT|name|sz|al` and `FIELD|sname|fname|off|sz|al|kind|elem_sz` lines
-            let sNames : string array = Array.zeroCreate 256
-            let sSizes : int array = Array.zeroCreate 256
-            let sAligns : int array = Array.zeroCreate 256
+            let mutable rows = 1
+            let mutable cursor = 0
+            while cursor < outLen do
+                if outBytes.[cursor] = 10 then rows <- rows + 1
+                cursor <- cursor + 1
+            let sNames : string array = Array.zeroCreate (max 0 rows)
+            let sSizes : int array = Array.zeroCreate (max 0 rows)
+            let sAligns : int array = Array.zeroCreate (max 0 rows)
             let mutable sCnt = 0
 
-            let fKeys : string array = Array.zeroCreate 1024
-            let fOffs : int array = Array.zeroCreate 1024
-            let fSizes : int array = Array.zeroCreate 1024
-            let fAligns : int array = Array.zeroCreate 1024
-            let fKinds : string array = Array.zeroCreate 1024
-            let fElemSizes : int array = Array.zeroCreate 1024
+            let fKeys : string array = Array.zeroCreate (max 0 rows)
+            let fOffs : int array = Array.zeroCreate (max 0 rows)
+            let fSizes : int array = Array.zeroCreate (max 0 rows)
+            let fAligns : int array = Array.zeroCreate (max 0 rows)
+            let fKinds : string array = Array.zeroCreate (max 0 rows)
+            let fElemSizes : int array = Array.zeroCreate (max 0 rows)
             let mutable fCnt = 0
 
             let numOut : int array = Array.zeroCreate 1
@@ -1406,12 +1440,12 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                                 pc <- pc + 1
                             cs <- k + 1
                         k <- k + 1
-                    if pc >= 4 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "STRUCT" && sCnt < 256 then
+                    if pc >= 4 && sCnt >= 0 && sCnt < sNames.Length && sCnt < sSizes.Length && sCnt < sAligns.Length && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "STRUCT" then
                         sNames.[sCnt] <- fdSliceToStr outBytes pStarts.[1] pLens.[1]
                         if fdTryParseInt64Slice outBytes pStarts.[2] pLens.[2] numOut <> 0 then sSizes.[sCnt] <- numOut.[0]
                         if fdTryParseInt64Slice outBytes pStarts.[3] pLens.[3] numOut <> 0 then sAligns.[sCnt] <- numOut.[0]
                         sCnt <- sCnt + 1
-                    elif pc >= 8 && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "FIELD" && fCnt < 1024 then
+                    elif pc >= 8 && fCnt >= 0 && fCnt < fKeys.Length && fCnt < fOffs.Length && fCnt < fSizes.Length && fCnt < fAligns.Length && fCnt < fKinds.Length && fCnt < fElemSizes.Length && fdBytesEqStr outBytes pStarts.[0] pLens.[0] "FIELD" then
                         let sn = fdSliceToStr outBytes pStarts.[1] pLens.[1]
                         let fnm = fdSliceToStr outBytes pStarts.[2] pLens.[2]
                         fKeys.[fCnt] <- $"{sn}.{fnm}"
@@ -1430,10 +1464,10 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                 let sp = overlay.Structs.[i]
                 let mutable sIdx = -1
                 let mutable sk = 0
-                while sk < sCnt && sIdx < 0 do
+                while sk < sCnt && sIdx < 0 && sk < sNames.Length do
                     if sNames.[sk] = sp.CName then sIdx <- sk
                     sk <- sk + 1
-                if sIdx < 0 then
+                if sIdx < 0 || sIdx >= sSizes.Length || sIdx >= sAligns.Length then
                     vErr <- $"Missing probe output for struct '{sp.CName}'"
                 else
                     let mFields : MeasuredField array = Array.zeroCreate sp.Fields.Length
@@ -1443,10 +1477,10 @@ let probeAndValidateStructsLive (overlay: FarscapeOverlay) : Result<MeasuredStru
                         let key = $"{sp.CName}.{fm.CName}"
                         let mutable fIdx = -1
                         let mutable fk = 0
-                        while fk < fCnt && fIdx < 0 do
+                        while fk < fCnt && fIdx < 0 && fk < fKeys.Length do
                             if fKeys.[fk] = key then fIdx <- fk
                             fk <- fk + 1
-                        if fIdx < 0 then
+                        if fIdx < 0 || fIdx >= fSizes.Length || fIdx >= fAligns.Length || fIdx >= fElemSizes.Length || fIdx >= fKinds.Length || fIdx >= fOffs.Length then
                             vErr <- $"Missing probe output for field '{key}'"
                         else
                             match tryInferFieldRepr key fSizes.[fIdx] fAligns.[fIdx] fElemSizes.[fIdx] fKinds.[fIdx] fm.NestedStructName with

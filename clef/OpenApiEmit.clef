@@ -73,7 +73,7 @@ let oaBufPushJsonEscaped (b: OaByteBuf) (s: string) : unit =
     oaBufPushByte b 34
 
 let oaBufToExact (b: OaByteBuf) : int array =
-    let out : int array = Array.zeroCreate b.Len
+    let out : int array = Array.zeroCreate (max 0 b.Len)
     let mutable i = 0
     while i < b.Len do out.[i] <- b.Data.[i]; i <- i + 1
     out
@@ -106,9 +106,9 @@ let oaBuildBm25Index (cat: OaCatalog) (emitPool: OaStringPool) : OaBm25Index =
     // Collect (term, opId) pairs across all eligible operations (incl. OpenAPI tags!),
     // never mutating `cat.Pool` and growing per-op token buffers dynamically.
     let mutable pairCap = cat.Ops.Length * 16 + 128
-    let mutable pairTermIds : int array = Array.zeroCreate pairCap
-    let mutable pairOpIds : int array = Array.zeroCreate pairCap
-    let mutable pairTfs : int array = Array.zeroCreate pairCap
+    let mutable pairTermIds : int array = Array.zeroCreate (max 0 pairCap)
+    let mutable pairOpIds : int array = Array.zeroCreate (max 0 pairCap)
+    let mutable pairTfs : int array = Array.zeroCreate (max 0 pairCap)
     let mutable pairCount = 0
 
     let mutable termCap = 1024
@@ -137,35 +137,37 @@ let oaBuildBm25Index (cat: OaCatalog) (emitPool: OaStringPool) : OaBm25Index =
                 if tid < 0 then
                     if termCount >= termStrs.Length then
                         let nc = termStrs.Length * 2
-                        let next : string array = Array.create nc ""
+                        let next : string array = Array.create (max 0 nc) ""
                         let mutable q = 0
-                        while q < termCount do next.[q] <- termStrs.[q]; q <- q + 1
+                        while q < termCount && q < next.Length && q < termStrs.Length do next.[q] <- termStrs.[q]; q <- q + 1
                         termStrs <- next
                     tid <- termCount
-                    termStrs.[tid] <- tok
-                    termCount <- termCount + 1
-                    let _ = oaStrMapSet termMap tok tid
+                    if tid >= 0 && tid < termStrs.Length then
+                        termStrs.[tid] <- tok
+                        termCount <- termCount + 1
+                        let _ = oaStrMapSet termMap tok tid
                     ()
                 // Increment per-op tf (grow dynamically — zero silent 256-token truncation!)
                 let curCnt = opTokCntRef.[0]
                 let mutable foundSlot = -1
                 let mutable s = 0
-                while foundSlot < 0 && s < curCnt do
+                while foundSlot < 0 && s < curCnt && s < opTokIds.Length do
                     if opTokIds.[s] = tid then foundSlot <- s
                     s <- s + 1
-                if foundSlot >= 0 then
+                if foundSlot >= 0 && foundSlot < opTokTfs.Length then
                     opTokTfs.[foundSlot] <- opTokTfs.[foundSlot] + 1
                 else
                     if curCnt >= opTokIds.Length then
                         let nc = opTokIds.Length * 2
-                        let nIds : int array = Array.zeroCreate nc
-                        let nTfs : int array = Array.zeroCreate nc
+                        let nIds : int array = Array.zeroCreate (max 0 nc)
+                        let nTfs : int array = Array.zeroCreate (max 0 nc)
                         let mutable q = 0
-                        while q < curCnt do nIds.[q] <- opTokIds.[q]; nTfs.[q] <- opTokTfs.[q]; q <- q + 1
+                        while q < curCnt && q < nIds.Length && q < nTfs.Length && q < opTokIds.Length && q < opTokTfs.Length do nIds.[q] <- opTokIds.[q]; nTfs.[q] <- opTokTfs.[q]; q <- q + 1
                         opTokIds <- nIds; opTokTfs <- nTfs
-                    opTokIds.[curCnt] <- tid
-                    opTokTfs.[curCnt] <- 1
-                    opTokCntRef.[0] <- curCnt + 1
+                    if curCnt >= 0 && curCnt < opTokIds.Length && curCnt < opTokTfs.Length then
+                        opTokIds.[curCnt] <- tid
+                        opTokTfs.[curCnt] <- 1
+                        opTokCntRef.[0] <- curCnt + 1
 
     let opTokCntRef : int array = Array.zeroCreate 1
     let mutable oi = 0
@@ -181,25 +183,26 @@ let oaBuildBm25Index (cat: OaCatalog) (emitPool: OaStringPool) : OaBm25Index =
         addTokensFromSlice cat.Pool.Buf op.SummaryOff op.SummaryLen opTokCntRef
         let cnt = opTokCntRef.[0]
         let mutable j = 0
-        while j < cnt do
+        while j < cnt && j < opTokIds.Length && j < opTokTfs.Length do
             if pairCount >= pairTermIds.Length then
                 let nc = pairTermIds.Length * 2
-                let nt : int array = Array.zeroCreate nc
-                let no : int array = Array.zeroCreate nc
-                let nf : int array = Array.zeroCreate nc
+                let nt : int array = Array.zeroCreate (max 0 nc)
+                let no : int array = Array.zeroCreate (max 0 nc)
+                let nf : int array = Array.zeroCreate (max 0 nc)
                 let mutable q = 0
                 while q < pairCount do
                     nt.[q] <- pairTermIds.[q]; no.[q] <- pairOpIds.[q]; nf.[q] <- pairTfs.[q]; q <- q + 1
                 pairTermIds <- nt; pairOpIds <- no; pairTfs <- nf
-            pairTermIds.[pairCount] <- opTokIds.[j]
-            pairOpIds.[pairCount] <- oi
-            pairTfs.[pairCount] <- opTokTfs.[j]
-            pairCount <- pairCount + 1
+            if pairCount >= 0 && pairCount < pairTermIds.Length && pairCount < pairOpIds.Length && pairCount < pairTfs.Length then
+                pairTermIds.[pairCount] <- opTokIds.[j]
+                pairOpIds.[pairCount] <- oi
+                pairTfs.[pairCount] <- opTokTfs.[j]
+                pairCount <- pairCount + 1
             j <- j + 1
         oi <- oi + 1
 
     // Sort terms lexicographically for 100% deterministic BM25 table
-    let termOrd : int array = Array.zeroCreate termCount
+    let termOrd : int array = Array.zeroCreate (max 0 termCount)
     let mutable ti = 0
     while ti < termCount do termOrd.[ti] <- ti; ti <- ti + 1
     oaSortIndicesByKey termOrd termStrs termCount
@@ -207,37 +210,44 @@ let oaBuildBm25Index (cat: OaCatalog) (emitPool: OaStringPool) : OaBm25Index =
     let oldToSorted : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
     let mutable si = 0
     while si < termCount do
-        oldToSorted.[termOrd.[si]] <- si
+        let old = termOrd.[si]
+        if old >= 0 && old < oldToSorted.Length then oldToSorted.[old] <- si
         si <- si + 1
 
     // Counting-sort postings by sortedTermId (preserves ascending opId order within each term!)
     let dfCounts : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
     let mutable pi = 0
     while pi < pairCount do
-        let st = oldToSorted.[pairTermIds.[pi]]
-        dfCounts.[st] <- dfCounts.[st] + 1
+        let term = pairTermIds.[pi]
+        let st = if term >= 0 && term < oldToSorted.Length then oldToSorted.[term] else -1
+        if st >= 0 && st < dfCounts.Length then
+            dfCounts.[st] <- dfCounts.[st] + 1
         pi <- pi + 1
 
-    let terms : OaBm25Term array = Array.create termCount { StrOff = 0; StrLen = 0; PostStart = 0; PostCount = 0 }
+    let terms : OaBm25Term array = Array.create (max 0 termCount) { StrOff = 0; StrLen = 0; PostStart = 0; PostCount = 0 }
     let writeCursor : int array = Array.zeroCreate (if termCount > 0 then termCount else 1)
     let mutable offset = 0
     let mutable k = 0
-    while k < termCount do
+    while k < termCount && k < dfCounts.Length && k < terms.Length && k < writeCursor.Length do
         let origTid = termOrd.[k]
-        let (so, sl) = oaPoolAddStr emitPool termStrs.[origTid]
-        let df = dfCounts.[k]
-        terms.[k] <- { StrOff = so; StrLen = sl; PostStart = offset; PostCount = df }
-        writeCursor.[k] <- offset
-        offset <- offset + df
+        if origTid >= 0 && origTid < termStrs.Length then
+            let (so, sl) = oaPoolAddStr emitPool termStrs.[origTid]
+            let df = dfCounts.[k]
+            terms.[k] <- { StrOff = so; StrLen = sl; PostStart = offset; PostCount = df }
+            writeCursor.[k] <- offset
+            offset <- offset + df
         k <- k + 1
 
-    let postings : OaBm25Posting array = Array.create pairCount { OpId = 0; Tf = 0 }
+    let postings : OaBm25Posting array = Array.create (max 0 pairCount) { OpId = 0; Tf = 0 }
     let mutable pi2 = 0
-    while pi2 < pairCount do
-        let st = oldToSorted.[pairTermIds.[pi2]]
-        let pos = writeCursor.[st]
-        postings.[pos] <- { OpId = pairOpIds.[pi2]; Tf = pairTfs.[pi2] }
-        writeCursor.[st] <- pos + 1
+    while pi2 < pairCount && pi2 < pairTermIds.Length && pi2 < pairOpIds.Length && pi2 < pairTfs.Length do
+        let term = pairTermIds.[pi2]
+        let st = if term >= 0 && term < oldToSorted.Length then oldToSorted.[term] else -1
+        if st >= 0 && st < writeCursor.Length then
+            let pos = writeCursor.[st]
+            if pos >= 0 && pos < postings.Length then
+                postings.[pos] <- { OpId = pairOpIds.[pi2]; Tf = pairTfs.[pi2] }
+                writeCursor.[st] <- pos + 1
         pi2 <- pi2 + 1
 
     { Terms = terms; Postings = postings }
@@ -295,7 +305,7 @@ let oaEncodeOpcat (cat: OaCatalog) : int array =
         let offBm25   = offEdges + lenEdges
         let totalLen  = offBm25 + lenBm25
 
-        let out : int array = Array.zeroCreate totalLen
+        let out : int array = Array.zeroCreate (max 0 totalLen)
 
         // 1. Fixed header (280 bytes)
         let mutable p = 0
@@ -900,7 +910,7 @@ let oaSearchBm25Token (v: OpcatView) (token: string) : int array =
         let pStart = oaReadU32At v.Bytes (tOff + 8)
         let pCount = oaReadU32At v.Bytes (tOff + 12)
         let postsBase = v.Bm25Off + 8 + v.Bm25TermCount * 16
-        let out : int array = Array.zeroCreate pCount
+        let out : int array = Array.zeroCreate (max 0 pCount)
         let mutable i = 0
         while i < pCount do
             out.[i] <- oaReadU32At v.Bytes (postsBase + (pStart + i) * 8)
