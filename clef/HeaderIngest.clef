@@ -1017,26 +1017,29 @@ let hiRunExec (file: string) (args: string array) (stdinFile: string) (stdoutFil
                 hiWriteU64LE si 88 hOut
                 hiWriteU64LE si 96 hErr
         if not openOk then
-            if closeIn then let _ = w_close_handle hIn in ()
-            if closeOut then let _ = w_close_handle hOut in ()
-            if closeErr then let _ = w_close_handle hErr in ()
+            if closeIn then let _ = winCloseHandle hIn in ()
+            if closeOut then let _ = winCloseHandle hOut in ()
+            if closeErr then let _ = winCloseHandle hErr in ()
             126
         else
             let inh = if needRedir then 1 else 0
             let ok = w_create_process 0 exactCmd 0 0 inh 0 0 0 si pi
-            if closeIn then let _ = w_close_handle hIn in ()
-            if closeOut then let _ = w_close_handle hOut in ()
-            if closeErr then let _ = w_close_handle hErr in ()
+            if closeIn then let _ = winCloseHandle hIn in ()
+            if closeOut then let _ = winCloseHandle hOut in ()
+            if closeErr then let _ = winCloseHandle hErr in ()
             if ok = 0 then 127
             else
                 let hProc = hiReadU64LE pi 0
                 let hThread = hiReadU64LE pi 8
-                let _ = w_close_handle hThread
-                let _ = w_wait_for_single_object hProc 0xFFFFFFFF
-                let codeBuf : int array = Array.zeroCreate 4
-                let gotCode = w_get_exit_code_process hProc codeBuf
-                let _ = w_close_handle hProc
-                if gotCode = 0 then -1 else hiReadU32LE codeBuf 0
+                let _ = winCloseHandle hThread
+                // @spec-rule: rule.width-inference.boundary-coverage@0170
+                if hProc > 0 && hProc <= 9223372036854775807 then
+                    let waited = w_wait_for_single_object hProc 0xFFFFFFFF
+                    let codeBuf : int array = Array.zeroCreate 4
+                    let gotCode = if waited = 0 then w_get_exit_code_process hProc codeBuf else 0
+                    let _ = winCloseHandle hProc
+                    if gotCode = 0 then -1 else hiReadU32LE codeBuf 0
+                else -1
     else
         let pid = c_fork ()
         if pid < 0 then -1
